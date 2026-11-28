@@ -126,7 +126,7 @@ git reset --hard --quiet "origin/$BRANCH" || die "reset failed" 1
 export APP_REVISION="$REMOTE_SHA"
 
 log "validating compose file"
-if ! docker compose -f "$COMPOSE_FILE" config --quiet; then
+if ! APP_REVISION="$REMOTE_SHA" docker compose -f "$COMPOSE_FILE" config --quiet; then
   log "compose file invalid at $REMOTE_SHA"
   rollback
   exit 1
@@ -192,10 +192,10 @@ log "promoting candidate to akl-train-map:local"
 docker tag "$CAND_TAG" akl-train-map:local
 
 log "recreating live container"
-if ! docker compose -f "$COMPOSE_FILE" up -d; then
+if ! APP_REVISION="$REMOTE_SHA" docker compose -f "$COMPOSE_FILE" up -d; then
   log "compose up FAILED; attempting restart on previous code"
   rollback
-  docker compose -f "$COMPOSE_FILE" up -d || log "restart FAILED -- SITE IS DOWN, manual action required"
+  APP_REVISION="$LOCAL_SHA" docker compose -f "$COMPOSE_FILE" up -d || log "restart FAILED -- SITE IS DOWN, manual action required"
   exit 1
 fi
 
@@ -214,7 +214,7 @@ if [ "$LIVE_OK" = 0 ]; then
   docker logs --tail 40 akl-train-map 2>&1 | sed 's/^/    /'
   rollback
   if docker build --quiet -t akl-train-map:local -f Dockerfile . \
-     && docker compose -f "$COMPOSE_FILE" up -d; then
+     && APP_REVISION="$LOCAL_SHA" docker compose -f "$COMPOSE_FILE" up -d; then
     log "rolled back to $LOCAL_SHA and restarted"
   else
     log "ROLLBACK REBUILD FAILED -- SITE MAY BE DOWN, manual action required"
