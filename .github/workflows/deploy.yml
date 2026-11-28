@@ -171,11 +171,24 @@ jobs:
           # and the step could look like a plain assertion failure instead of
           # a missing gate.
           test -f src/shot_px.py && test -f src/shot_ui4.py \
+            && test -f src/stage_fleet_dev.py && test -f tests/fixtures/parity_caps.json \
             && test -f src/shot_fleet.py \
             || { echo "render suites missing from the checkout -- check .gitignore"; exit 1; }
+          # Seed a synthetic archive + one fault report + one praise report so
+          # shot_fleet has idle units and both glyph states. The CI container
+          # otherwise starts empty and the list then depends on whatever the
+          # live feed shows at that moment.
+          mkdir -p "$RUNNER_TEMP/stage" && chmod 777 "$RUNNER_TEMP/stage"
+          docker run --rm -v "$RUNNER_TEMP/stage:/stage" \
+            -v "$PWD/src/stage_fleet_dev.py:/app/src/stage_fleet_dev.py:ro" \
+            -v "$PWD/tests/fixtures:/app/tests/fixtures:ro" \
+            akl-trains:ci python src/stage_fleet_dev.py /stage
           docker run -d --name akl-ci -e PORT=8080 -e ADMIN_TOKEN=ci \
             -e AT_API_KEY="$AT_API_KEY" \
-            -e FEEDBACK_DB=/data/feedback.db akl-trains:ci
+            -v "$RUNNER_TEMP/stage:/stage" \
+            -e ARCHIVE_DB=/stage/archive.db \
+            -e FEEDBACK_DB=/stage/feedback.db \
+            -e TRAINS_CACHE=/stage/last_trains.json akl-trains:ci
           sleep 10
           docker run -d --name shotci --network container:akl-ci \
             -e PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \

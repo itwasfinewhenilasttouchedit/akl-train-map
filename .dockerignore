@@ -23,6 +23,7 @@ src/probe*.py
 src/shot*.py
 src/test_*.py
 src/seed_feedback.py
+src/stage_*.py
 src/cr_*.mjs
 __pycache__/
 *.pyc
