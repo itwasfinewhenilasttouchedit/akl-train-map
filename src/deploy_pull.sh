@@ -123,6 +123,7 @@ rollback() {
 
 log "resetting working tree to origin/$BRANCH"
 git reset --hard --quiet "origin/$BRANCH" || die "reset failed" 1
+export APP_REVISION="$REMOTE_SHA"
 
 log "validating compose file"
 if ! docker compose -f "$COMPOSE_FILE" config --quiet; then
@@ -161,6 +162,7 @@ log "smoke-testing candidate on :$SMOKE_PORT"
 docker run -d --name "$SMOKE_NAME" \
   -p "127.0.0.1:$SMOKE_PORT:8080" \
   -e PORT=8080 \
+  -e APP_REVISION="$REMOTE_SHA" \
   -e FEEDBACK_DB=/data/feedback.db \
   -e ARCHIVE_DB=off \
   -e ORDER_LATCH=/data/order_latch.json \

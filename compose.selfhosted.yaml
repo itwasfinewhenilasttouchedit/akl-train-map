@@ -32,6 +32,7 @@ services:
     env_file: .env
     environment:
       PORT: 8080
+      APP_REVISION: ${APP_REVISION:?deploy_pull.sh must set APP_REVISION}
       # Service Info (vehicles/byTripId) ONLY accepts AT's public Journey
       # Planner key -- a registered dev-portal key 401s with "not subscribed
       # to Service Info", which silently drops consist detection back to
