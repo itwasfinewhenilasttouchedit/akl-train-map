@@ -4039,7 +4039,7 @@ function flRow(u) {
   const sn = u.set_no ? (u.set_no | 0) : '';
   return `<button type="button" class="flrow${live ? ' live' : ''}" data-set="${sn}"
             aria-label="${esc(name)}, ${esc(lineTitle)}, ${esc(spdTitle)}, ${esc(glabel)}">
-            <span class="flu">${esc(name)}</span>
+            <span class="flu">${esc(name)}${u.name ? ' · ' + esc(u.name) : ''}</span>
             <span class="flline" title="${esc(lineTitle)}">${esc(line)}</span>
             <span class="flspd" title="${esc(spdTitle)}">${esc(spd)}</span>
             <span class="flst ${gcls}" role="img" title="${esc(glabel)}"
@@ -4169,7 +4169,7 @@ function fuRender() {
   if (!sub || !cov || !body) return;
   const d = FUNIT;
   if (!d) { sub.textContent = 'Loading…'; cov.textContent = ''; body.innerHTML = ''; return; }
-  document.getElementById('futitle').textContent = d.unit || ('AM ' + d.set_no);
+  document.getElementById('futitle').textContent = (d.unit || ('AM ' + d.set_no)) + (d.name ? ' \u00b7 ' + d.name : '');
 
   const a = d.archive || {};
   const live = d.live;
