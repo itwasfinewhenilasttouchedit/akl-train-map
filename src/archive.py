@@ -174,6 +174,12 @@ CREATE TABLE IF NOT EXISTS alert_poll(
 
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 
+CREATE TABLE IF NOT EXISTS unit_meta(set_no INTEGER PRIMARY KEY, name TEXT, logo TEXT, note TEXT, updated TEXT);
+
+INSERT OR IGNORE INTO unit_meta(set_no, name, logo, note, updated) VALUES (958, 'Mallard', NULL, NULL, NULL);
+INSERT OR IGNORE INTO unit_meta(set_no, name, logo, note, updated) VALUES (321, 'Lance Armstrong', NULL, NULL, NULL);
+INSERT OR IGNORE INTO unit_meta(set_no, name, logo, note, updated) VALUES (524, 'Josephine', NULL, NULL, NULL);
+
 -- ---- DERIVED VIEWS (no stored data changes; safe to add/drop) -------------
 -- Vocabulary: a UNIT is the 3-car set, "AM 701"; its cars are AMP/AMT/AMA 701.
 -- A TRAIN (service) is one unit, or two coupled units when consist = 6.
@@ -865,6 +871,41 @@ class Archive:
                 "obs": n or 0, "first_ts": t0, "last_ts": t1,
                 "trips": nt or 0, "days": days, "days_active": len(days),
                 "top_speed": top_out, "coverage": self._coverage()}
+
+    def get_unit_meta(self, set_no: int) -> dict | None:
+        """Return unit_meta dict for set_no, or None if not found."""
+        assert self._db is not None
+        cur = self._db.execute(
+            "SELECT set_no, name, logo, note, updated FROM unit_meta WHERE set_no=?", (set_no,)
+        ).fetchone()
+        if cur is None:
+            return None
+        return {"set_no": cur[0], "name": cur[1], "logo": cur[2], "note": cur[3], "updated": cur[4]}
+
+    def all_unit_meta(self) -> dict:
+        """Return all unit_meta dicts keyed by int set_no."""
+        assert self._db is not None
+        rows = self._db.execute("SELECT set_no, name, logo, note, updated FROM unit_meta").fetchall()
+        return {r[0]: {"set_no": r[0], "name": r[1], "logo": r[2], "note": r[3], "updated": r[4]} for r in rows}
+
+    def set_unit_meta(self, set_no: int, name: str | None, note: str | None) -> None:
+        """Upsert unit_meta and set updated to current UTC ISO string.
+
+        Raises ValueError if name over 60 chars, note over 500 chars, or either is not str or None.
+        """
+        import datetime
+        if name is not None and (not isinstance(name, str) or len(name) > 60):
+            raise ValueError(f"name must be str or None, got {type(name).__name__} with len {len(name) if isinstance(name, str) else 'N/A'}")
+        if note is not None and (not isinstance(note, str) or len(note) > 500):
+            raise ValueError(f"note must be str or None, got {type(note).__name__} with len {len(note) if isinstance(note, str) else 'N/A'}")
+        now = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+        assert self._db is not None
+        self._db.execute("""
+            INSERT INTO unit_meta(set_no, name, logo, note, updated)
+            VALUES(?, ?, NULL, ?, ?)
+            ON CONFLICT(set_no) DO UPDATE SET name=excluded.name, note=excluded.note, updated=excluded.updated
+        """, (set_no, name, note, now))
+        self._db.commit()
 
     def _coverage(self) -> dict:
         """The archive's own window, so no page can imply more history than

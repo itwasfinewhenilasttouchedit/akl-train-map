@@ -447,6 +447,11 @@ async def api_fleet() -> JSONResponse:
     # Only the ARCHIVE half is cached. Live annotation below is re-applied from
     # STATE on every request, so Fleet is never staler than the map itself.
     arch = await _fleet_archive(a)
+    meta = {}
+    if a is not None:
+        rows = await asyncio.get_running_loop().run_in_executor(
+            None, a.all_unit_meta)
+        meta = {int(k): v for k, v in rows.items()}
 
     # set_no -> entry. Folded by the single set-number implementation.
     by_set: dict[int, dict] = {}
@@ -459,13 +464,17 @@ async def api_fleet() -> JSONResponse:
                             "labels": [row["label"]], "obs": row["obs"],
                             "first_ts": row["first_ts"],
                             "last_ts": row["last_ts"],
-                            "source": "archive", "live": None})
+                            "source": "archive", "live": None,
+                            "name": None, "note": None})
             continue
         e = by_set.get(sn)
         if e is None:
             e = by_set[sn] = {"set_no": sn, "unit": f"AM {sn}", "labels": [],
                               "obs": 0, "first_ts": None, "last_ts": None,
                               "source": "archive", "live": None}
+        if sn in meta and meta[sn] is not None:
+            e["name"] = meta[sn].get("name")
+            e["note"] = meta[sn].get("note")
         if row["label"] not in e["labels"]:
             e["labels"].append(row["label"])
         e["obs"] += row["obs"]
@@ -617,6 +626,11 @@ async def api_fleet_unit(set_no: int) -> JSONResponse:
         stats = await asyncio.get_running_loop().run_in_executor(
             None, a.unit_stats, labels)
 
+    unit_meta = None
+    if a is not None:
+        unit_meta = await asyncio.get_running_loop().run_in_executor(
+            None, a.get_unit_meta, set_no)
+
     d = STATE.get("data") or {}
     by_id = {t.get("id"): t for t in (d.get("trains") or [])}
     live = None
@@ -648,6 +662,11 @@ async def api_fleet_unit(set_no: int) -> JSONResponse:
 
     reports = await asyncio.get_running_loop().run_in_executor(
         None, feedback.list_reports, set_no, 20)
+    name = None
+    note = None
+    if unit_meta is not None:
+        name = unit_meta.get("name")
+        note = unit_meta.get("note")
     return JSONResponse({
         "set_no": set_no,
         "unit": f"AM {set_no}",
@@ -660,6 +679,8 @@ async def api_fleet_unit(set_no: int) -> JSONResponse:
         "live": live,
         "reports": reports,
         "ts": d.get("ts"),
+        "name": name,
+        "note": note,
     })
 
 
@@ -1330,6 +1351,39 @@ async def api_admin_delete(report_id: int, request: Request) -> JSONResponse:
         return JSONResponse({"error": "no such report"}, status_code=404)
     LOG.info("report %s deleted by admin", report_id)
     return JSONResponse({"ok": True, "id": report_id, "deleted": True})
+
+
+@app.put("/api/admin/unit/{set_no}")
+async def api_admin_unit(set_no: int, request: Request) -> JSONResponse:
+    if not admin_ok(request):
+        return JSONResponse({"error": "not authorised"}, status_code=401)
+    if set_no < 1 or set_no > 9999:
+        return JSONResponse({"error": "set_no out of range 1..9999"}, status_code=400)
+    a = archive.get()
+    if a is None:
+        return JSONResponse({"error": "archive unavailable"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "expected a JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "expected a JSON object"}, status_code=400)
+    name = body.get("name")
+    note = body.get("note")
+    if name is not None and not isinstance(name, str):
+        return JSONResponse({"error": "name must be str or null"}, status_code=400)
+    if note is not None and not isinstance(note, str):
+        return JSONResponse({"error": "note must be str or null"}, status_code=400)
+    try:
+        await asyncio.get_running_loop().run_in_executor(
+            None, a.set_unit_meta, set_no, name, note)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    row = await asyncio.get_running_loop().run_in_executor(
+        None, a.get_unit_meta, set_no)
+    if row is None:
+        return JSONResponse({"error": "unit not found"}, status_code=404)
+    return JSONResponse(dict(row))
 
 
 @app.get("/admin")
