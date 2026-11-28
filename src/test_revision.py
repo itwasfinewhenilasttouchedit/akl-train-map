@@ -60,6 +60,25 @@ rev = server._revision()
 head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
                       capture_output=True, text=True).stdout.strip()
 
+deploy_text = (ROOT / "src" / "deploy_pull.sh").read_text()
+compose_lines = [line for line in deploy_text.splitlines()
+                 if "docker compose" in line]
+forward_compose = [line for line in compose_lines
+                   if 'APP_REVISION="$REMOTE_SHA" docker compose' in line]
+rollback_compose = [line for line in compose_lines
+                    if 'APP_REVISION="$LOCAL_SHA" docker compose' in line]
+ok("all forward Compose invocations use REMOTE_SHA",
+   len(forward_compose) == 2
+   and any("config --quiet" in line for line in forward_compose)
+   and any("up -d" in line for line in forward_compose), repr(forward_compose))
+ok("all rollback restart Compose invocations use LOCAL_SHA",
+   len(rollback_compose) == 2 and all("up -d" in line for line in rollback_compose),
+   repr(rollback_compose))
+ok("Compose invocation count is limited to two forward and two rollback restarts",
+   len(compose_lines) == 4, repr(compose_lines))
+ok("candidate smoke environment still receives APP_REVISION",
+   '-e APP_REVISION="$REMOTE_SHA"' in deploy_text)
+
 ok("a revision is resolved at all", bool(rev), repr(rev))
 ok("it is a 40-char hex sha, not a ref name",
    bool(rev and re.fullmatch(r"[0-9a-f]{40}", rev)), repr(rev))
