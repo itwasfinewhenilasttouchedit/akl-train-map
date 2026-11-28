@@ -1203,6 +1203,7 @@
 <div id="fuwrap" role="dialog" aria-modal="true" aria-labelledby="futitle">
   <div id="fu" class="panel">
     <h2 id="futitle">Unit</h2>
+    <div class="hint" id="funote" hidden></div>
     <div class="hint" id="fusub"></div>
     <div id="fucover"></div>
     <div id="fubody"></div>
@@ -4164,12 +4165,15 @@ function fuWhenIso(s) {
 
 function fuRender() {
   const sub = document.getElementById('fusub');
+  const note = document.getElementById('funote');
   const cov = document.getElementById('fucover');
   const body = document.getElementById('fubody');
-  if (!sub || !cov || !body) return;
+  if (!sub || !note || !cov || !body) return;
   const d = FUNIT;
-  if (!d) { sub.textContent = 'Loading…'; cov.textContent = ''; body.innerHTML = ''; return; }
+  if (!d) { note.textContent = ''; note.hidden = true; sub.textContent = 'Loading…'; cov.textContent = ''; body.innerHTML = ''; return; }
   document.getElementById('futitle').textContent = (d.unit || ('AM ' + d.set_no)) + (d.name ? ' \u00b7 ' + d.name : '');
+  note.textContent = d.note || '';
+  note.hidden = !d.note;
 
   const a = d.archive || {};
   const live = d.live;
