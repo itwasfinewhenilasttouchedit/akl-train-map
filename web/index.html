@@ -879,6 +879,8 @@
    meaning and the line-through is reinforcement only. */
 .brow.cancelled { opacity:.75; }
 .brow.cancelled .dtime { text-decoration:line-through; }
+.brow.walk-too-soon { border-left:3px dashed var(--fg); }
+.brow.first-catchable { outline:2px solid var(--fg); outline-offset:-2px; }
 .cx {
   display:inline-block; background:#9e2b26; color:#fff; border-radius:4px;
   padding:1px 6px; font-size:11px; font-weight:700; letter-spacing:.04em;
@@ -1148,6 +1150,34 @@
   <div id="st" class="panel">
     <h2 id="sttitle">Station</h2>
     <div class="hint">Next departures</div>
+    <div id="stwalks" class="hint" hidden>
+      <div id="stwalkhome" class="stwalkslot" hidden>
+        <label for="stwalkhomeselect">Home walk time before departure</label>
+        <select id="stwalkhomeselect" data-slot="home">
+          <option value="">No walk-time filter</option>
+          <option value="0">0 minutes</option>
+          <option value="5">5 minutes</option>
+          <option value="10">10 minutes</option>
+          <option value="15">15 minutes</option>
+          <option value="20">20 minutes</option>
+          <option value="30">30 minutes</option>
+        </select>
+        <span id="stwalkhomestatus" role="status"></span>
+      </div>
+      <div id="stwalkaway" class="stwalkslot" hidden>
+        <label for="stwalkawayselect">Away walk time before departure</label>
+        <select id="stwalkawayselect" data-slot="away">
+          <option value="">No walk-time filter</option>
+          <option value="0">0 minutes</option>
+          <option value="5">5 minutes</option>
+          <option value="10">10 minutes</option>
+          <option value="15">15 minutes</option>
+          <option value="20">20 minutes</option>
+          <option value="30">30 minutes</option>
+        </select>
+        <span id="stwalkawaystatus" role="status"></span>
+      </div>
+    </div>
     <div class="msg" id="stmsg"></div>
     <div id="stres"></div>
     <div class="acts"><button class="btn" id="stclose">Close</button></div>
@@ -3275,14 +3305,62 @@ function toast(text) {
 // risk annotation, so a board and a planned journey never contradict.
 let BOARD = null;          // station currently shown, for the refresh tick
 
+function boardWalkTimes() {
+  const f = favs();
+  return ['home', 'away'].reduce((out, slot) => {
+    if (f[slot] && f[slot].station === BOARD) {
+      const n = f[slot].walkTime;
+      out[slot] = [0, 5, 10, 15, 20, 30].includes(n) ? n : null;
+    }
+    return out;
+  }, {});
+}
+
+function syncWalkTimeControls(statuses) {
+  const times = boardWalkTimes();
+  const wrap = document.getElementById('stwalks');
+  if (!wrap) return;
+  const slots = Object.keys(times);
+  wrap.hidden = !slots.length;
+  for (const slot of ['home', 'away']) {
+    const row = document.getElementById('stwalk' + slot);
+    const select = document.getElementById('stwalk' + slot + 'select');
+    const status = document.getElementById('stwalk' + slot + 'status');
+    if (!row || !select || !status) continue;
+    const present = Object.prototype.hasOwnProperty.call(times, slot);
+    row.hidden = !present;
+    if (!present) continue;
+    select.value = times[slot] == null ? '' : String(times[slot]);
+    status.textContent = statuses && statuses[slot]
+      ? statuses[slot]
+      : times[slot] == null
+        ? 'No walk-time filter selected.'
+        : `Departures in ${times[slot]} minutes or less are too soon; the first later non-cancelled departure is catchable.`;
+  }
+}
+
 async function openBoard(name) {
   BOARD = name;
   document.getElementById('sttitle').textContent = name;
+  syncWalkTimeControls();
   document.getElementById('stres').innerHTML = '';
   document.getElementById('stmsg').className = 'msg';
   document.getElementById('stmsg').textContent = 'loading departures…';
   document.getElementById('stwrap').classList.add('on');
   await loadBoard();
+}
+
+for (const select of document.querySelectorAll('#stwalks select')) {
+  select.addEventListener('change', e => {
+    const slot = e.target.dataset.slot;
+    const g = favs();
+    if (!g[slot]) return;
+    if (e.target.value === '') delete g[slot].walkTime;
+    else g[slot].walkTime = Number(e.target.value);
+    saveFavs(g);
+    syncWalkTimeControls();
+    loadBoard();
+  });
 }
 
 async function loadBoard() {
@@ -3316,6 +3394,31 @@ async function loadBoard() {
     // not re-fetched, so opening it cannot disagree with the board behind it.
     BOARD_DEPS = d.departures;
     BOARD_SOURCE = d.source;
+    const walkTimes = boardWalkTimes();
+    const walkInfo = {};
+    const walkStatuses = {};
+    for (const slot of Object.keys(walkTimes)) {
+      const time = walkTimes[slot];
+      let foundCatchable = false;
+      let tooSoonCount = 0;
+      let catchableCount = 0;
+      walkInfo[slot] = d.departures.map(x => {
+        if (time == null || x.cancelled) return '';
+        const mins = (x.eta_s != null) ? Math.max(0, Math.round(x.eta_s / 60))
+                                       : (x.mins_away | 0);
+        if (mins <= time) { tooSoonCount++; return 'too soon for selected walk time'; }
+        if (!foundCatchable) {
+          foundCatchable = true;
+          catchableCount++;
+          return 'first catchable departure';
+        }
+        return '';
+      });
+      walkStatuses[slot] = time == null
+        ? 'No walk-time filter selected.'
+        : `${tooSoonCount} departure${tooSoonCount === 1 ? '' : 's'} too soon for selected walk time; ${catchableCount ? 'first catchable departure marked.' : 'No catchable departure in the loaded board.'}`;
+    }
+    syncWalkTimeControls(walkStatuses);
     res.innerHTML = d.departures.map((x, i) => {
       const r = x.risk || {};
       // The same three honest states as the planner. A set number appears only
@@ -3356,13 +3459,21 @@ async function loadBoard() {
         : '<span class="bsched"></span>';
       const mins = (x.eta_s != null) ? Math.max(0, Math.round(x.eta_s / 60))
                                      : (x.mins_away | 0);
+      const walkStates = Object.keys(walkInfo)
+        .map(slot => walkInfo[slot][i] ? `${slot === 'home' ? 'Home' : 'Away'}: ${walkInfo[slot][i]}` : '')
+        .filter(Boolean);
+      const walkAria = walkStates.length ? `; ${walkStates.join('; ')}` : '';
+      const walkClass = Object.keys(walkInfo).some(slot => walkInfo[slot][i] === 'too soon for selected walk time')
+        ? ' walk-too-soon' : '';
+      const catchableClass = Object.keys(walkInfo).some(slot => walkInfo[slot][i] === 'first catchable departure')
+        ? ' first-catchable' : '';
       // AT has cancelled this run. The WORD carries the meaning; the
       // strike-through is reinforcement only, because styling alone is not a
       // signal (and is invisible to a screen reader). The minutes column is
       // replaced rather than struck out: "CANCELLED ... 4m" invites someone to
       // turn up anyway.
       if (x.cancelled) {
-        return `<div class="brow cancelled" role="button" tabindex="0"
+        return `<div class="brow cancelled${walkClass}${catchableClass}" role="button" tabindex="0"
              data-dep="${i}"
              aria-label="${esc(x.dep)} to ${esc(x.dest || '')}, cancelled — open service">
           <span class="btime dtime">${esc(x.dep)}</span>
@@ -3376,8 +3487,8 @@ async function loadBoard() {
       const skip = (x.skipped_stops && x.skipped_stops.length)
         ? `<div class="muted" style="grid-column:1/-1;font-size:11px">
              Not stopping at ${esc(x.skipped_stops.join(', '))}</div>` : '';
-      return `<div class="brow" role="button" tabindex="0" data-dep="${i}"
-        aria-label="${esc(x.dep)} to ${esc(x.dest || '')}, ${mins} minutes — open service">
+      return `<div class="brow${walkClass}${catchableClass}" role="button" tabindex="0" data-dep="${i}"
+        aria-label="${esc(x.dep)} to ${esc(x.dest || '')}, ${mins} minutes${esc(walkAria)} — open service">
         <span class="btime">${liveTag}${esc(x.dep)}</span>
         ${slip}
         <span class="bdest">${esc(x.dest || '')}</span>
