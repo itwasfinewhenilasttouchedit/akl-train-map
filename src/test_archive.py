@@ -495,6 +495,37 @@ def test_day_summary_quiet_day_flags_nothing():
     print("quiet day flags nothing ok")
 
 
+def test_eventfinda_success_dedupes_and_empty_is_healthy():
+    a = _fresh()
+    row = {"source_url": "https://eventfinda.co.nz/e/1", "title": "Show",
+           "venue": "Eden Park", "station": "Kingsland",
+           "start": 1795003600, "end": 1795007200}
+    assert a.record_eventfinda([row], ts=1795000000) == 1
+    row["title"] = "Updated show"
+    assert a.record_eventfinda([row], ts=1795008640) == 1
+    assert a.record_eventfinda([], ts=1795095040) == 0
+    db = sqlite3.connect(str(a.path))
+    assert db.execute("SELECT count(*) FROM eventfinda_event").fetchone()[0] == 1
+    assert db.execute("SELECT title, first_seen, last_seen FROM eventfinda_event").fetchone() == ("Updated show", 1795000000, 1795008640)
+    assert db.execute("SELECT ok, relevant_events FROM eventfinda_poll ORDER BY ts DESC LIMIT 1").fetchone() == (1, 0)
+    a.close()
+    print("Eventfinda success and dedupe ok")
+
+
+def test_eventfinda_failure_is_distinct_and_does_not_refresh_events():
+    a = _fresh()
+    row = {"source_url": "https://eventfinda.co.nz/e/1", "title": "Show",
+           "venue": "Spark Arena", "station": "Waitemata",
+           "start": 1795003600, "end": None}
+    a.record_eventfinda([row], ts=1795000000)
+    a.record_eventfinda_failure("HTTPError: 503", ts=1795086400)
+    db = sqlite3.connect(str(a.path))
+    assert db.execute("SELECT last_seen FROM eventfinda_event").fetchone()[0] == 1795000000
+    assert db.execute("SELECT ok, relevant_events, error FROM eventfinda_poll ORDER BY ts DESC").fetchone() == (0, None, "HTTPError: 503")
+    a.close()
+    print("Eventfinda failure state ok")
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for f in fns:

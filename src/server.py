@@ -35,6 +35,7 @@ import consist_at   # noqa: E402
 import order_latch  # noqa: E402
 import journey   # noqa: E402
 import feedback  # noqa: E402
+import events    # noqa: E402
 import pages     # noqa: E402
 import service   # noqa: E402
 
@@ -176,6 +177,28 @@ async def alert_poller() -> None:
         await asyncio.sleep(ALERT_POLL_SECONDS)
 
 
+async def eventfinda_poller() -> None:
+    """Pull Eventfinda daily into the private archive; never affect the map."""
+    password = os.environ.get("EVENTFINDA_API")
+    if not password:
+        return
+    while True:
+        try:
+            rows = await events.fetch_eventfinda("wwwhokiconz", password)
+            a = archive.get()
+            if a is not None:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, a.record_eventfinda, rows)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Eventfinda poll failed: %s", exc)
+            a = archive.get()
+            if a is not None:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, a.record_eventfinda_failure,
+                    f"{type(exc).__name__}: {exc}")
+        await asyncio.sleep(86400)
+
+
 async def poller() -> None:
     while True:
         try:
@@ -270,6 +293,8 @@ async def _startup() -> None:
     _load_cache()
     asyncio.create_task(poller())
     asyncio.create_task(alert_poller())
+    if os.environ.get("EVENTFINDA_API"):
+        asyncio.create_task(eventfinda_poller())
 
 
 @app.get("/api/trains")
