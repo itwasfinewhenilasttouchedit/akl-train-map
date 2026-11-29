@@ -172,6 +172,26 @@ CREATE TABLE IF NOT EXISTS alert_poll(
   rail_soon  INTEGER,
   error      TEXT);
 
+-- Eventfinda snapshots are private archive data, not a frontend feed. Source
+-- URL is the stable identity; last_seen advances only after a successful poll.
+CREATE TABLE IF NOT EXISTS eventfinda_event(
+  event_pk    INTEGER PRIMARY KEY,
+  source_url  TEXT UNIQUE NOT NULL,
+  title       TEXT NOT NULL,
+  venue       TEXT NOT NULL,
+  station     TEXT NOT NULL,
+  start_ts    INTEGER NOT NULL,
+  end_ts      INTEGER,
+  first_seen  INTEGER NOT NULL,
+  last_seen   INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS eventfinda_event_seen ON eventfinda_event(last_seen);
+
+CREATE TABLE IF NOT EXISTS eventfinda_poll(
+  ts              INTEGER PRIMARY KEY,
+  ok              INTEGER NOT NULL,
+  relevant_events INTEGER,
+  error           TEXT);
+
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 
 CREATE TABLE IF NOT EXISTS unit_meta(set_no INTEGER PRIMARY KEY, name TEXT, logo TEXT, note TEXT, updated TEXT);
@@ -503,6 +523,56 @@ class Archive:
             self._db.commit()
         except Exception as exc:  # noqa: BLE001
             LOG.warning("archive: failure-row write failed: %s", exc)
+
+    def record_eventfinda(self, rows: list[dict], ts: int | None = None) -> int:
+        """Archive one successful Eventfinda poll, including an empty result."""
+        if self._db is None:
+            return 0
+        now = int(ts or time.time())
+        try:
+            for row in rows:
+                url = str(row.get("source_url") or "")
+                title = str(row.get("title") or "")
+                venue = str(row.get("venue") or "")
+                station = str(row.get("station") or "")
+                start = self._i(row.get("start"))
+                end = self._i(row.get("end"))
+                if not url or not title or not venue or not station or start is None:
+                    continue
+                cur = self._db.execute(
+                    "UPDATE eventfinda_event SET title=?, venue=?, station=?, "
+                    "start_ts=?, end_ts=?, last_seen=? WHERE source_url=?",
+                    (title, venue, station, start, end, now, url))
+                if not cur.rowcount:
+                    self._db.execute(
+                        "INSERT OR IGNORE INTO eventfinda_event("
+                        "source_url,title,venue,station,start_ts,end_ts,first_seen,last_seen) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (url, title, venue, station, start, end, now, now))
+            self._db.execute(
+                "INSERT OR REPLACE INTO eventfinda_poll(ts,ok,relevant_events,error) "
+                "VALUES(?,?,?,NULL)", (now, 1, len(rows)))
+            self._db.commit()
+            return len(rows)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("archive: Eventfinda write failed: %s", exc)
+            try:
+                self._db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            return 0
+
+    def record_eventfinda_failure(self, error: str, ts: int | None = None) -> None:
+        """Record an Eventfinda outage without changing event last_seen values."""
+        if self._db is None:
+            return
+        try:
+            self._db.execute(
+                "INSERT OR REPLACE INTO eventfinda_poll(ts,ok,relevant_events,error) "
+                "VALUES(?,0,NULL,?)", (int(ts or time.time()), str(error)[:500]))
+            self._db.commit()
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("archive: Eventfinda failure-row write failed: %s", exc)
 
     # -- service alerts ----------------------------------------------------
     @staticmethod
