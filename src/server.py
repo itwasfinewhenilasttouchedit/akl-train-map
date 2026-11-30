@@ -1881,17 +1881,37 @@ LOG.info("HEAD enabled on %d GET route(s)", _head_added)
 
 
 # --------------------------------------------------------------- canonical host
-# Set CANONICAL_HOST to send every visitor to another origin with a 301.
-# Used on Fly (akl-trains.fly.dev) to redirect to the self-hosted site; unset
-# on the host that actually serves, so one image does both jobs.
-#
-# /api/health is DELIBERATELY EXEMPT. Fly's own health check
-# (fly.toml [[http_service.checks]] path = "/api/health") follows no
-# redirects: 301 it and the platform marks the machine unhealthy, replaces it,
-# and the redirect takes itself down. Any monitor pointed at a /api/ path
-# likewise wants a real answer, not a hop.
-CANONICAL_HOST = os.environ.get("CANONICAL_HOST", "").strip()
-_NO_REDIRECT_PREFIXES = ("/api/",)
+# The reverse proxy preserves the original scheme in one of these headers. Do
+# not infer HTTP from an absent header: local probes and direct uvicorn traffic
+# must remain usable, and an inferred redirect would loop behind a proxy.
+_CANONICAL_HOST = "hoki.co.nz"
+
+def _original_scheme(request: Request) -> str | None:
+    forwarded = request.headers.get("x-forwarded-proto", "").strip().lower()
+    try:
+        cf = json.loads(request.headers.get("cf-visitor", ""))
+        cf_scheme = str(cf.get("scheme", "")).lower()
+    except (TypeError, ValueError, AttributeError):
+        cf_scheme = ""
+    # Either trusted proxy signal explicitly saying HTTP is sufficient. This
+    # preserves the intended OR semantics if a proxy sends both headers.
+    if forwarded == "http" or cf_scheme == "http":
+        return "http"
+    if forwarded == "https" or cf_scheme == "https":
+        return "https"
+    return None
+
+
+def _canonical_target(request: Request) -> str | None:
+    host = request.headers.get("host", "").split(":", 1)[0].lower()
+    path = request.url.path
+    if host == "trains.hoki.co.nz" or (host == _CANONICAL_HOST
+                                       and _original_scheme(request) == "http"):
+        target = f"https://{_CANONICAL_HOST}{path}"
+        if request.url.query:
+            target += "?" + request.url.query
+        return target
+    return None
 
 
 # --------------------------------------------------------------- access log
@@ -1915,14 +1935,9 @@ async def _access_log(request: Request, call_next):
 
 @app.middleware("http")
 async def _canonical_redirect(request: Request, call_next):
-    if CANONICAL_HOST:
-        path = request.url.path
-        if not path.startswith(_NO_REDIRECT_PREFIXES):
-            # Preserve path and query: a shared deep link must survive the hop.
-            target = f"https://{CANONICAL_HOST}{path}"
-            if request.url.query:
-                target += "?" + request.url.query
-            return RedirectResponse(target, status_code=301)
+    target = _canonical_target(request)
+    if target:
+        return RedirectResponse(target, status_code=301)
     return await call_next(request)
 
 

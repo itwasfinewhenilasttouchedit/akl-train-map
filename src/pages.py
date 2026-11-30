@@ -250,12 +250,21 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
 <title>{_esc(title)}</title>
 <meta name="description" content="{_esc(desc)}">
 <link rel="canonical" href="{_esc(canonical)}">
+<link rel="icon" type="image/png" href="/static/favicon.png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="manifest" href="/static/manifest.webmanifest">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Hoki Trains">
+<meta property="og:locale" content="en_NZ">
 <meta property="og:title" content="{_esc(title)}">
 <meta property="og:description" content="{_esc(desc)}">
 <meta property="og:url" content="{_esc(canonical)}">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="{SITE}/static/share-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Hoki Trains — Auckland live train map">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="{SITE}/static/share-card.png">
 {jsonld}
 <style>
   :root {{ --bg:#0d1117; --panel:#161c24; --fg:#e8edf2; --muted:#8a97a6;
@@ -303,6 +312,20 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
 """
 
 
+def _breadcrumb(items: list[tuple[str, str]]) -> str:
+    rows = [{"@type": "ListItem", "position": i,
+             "name": name, "item": url}
+            for i, (name, url) in enumerate(items, 1)]
+    return ('<script type="application/ld+json">' + _json_obj({
+        "@context": "https://schema.org", "@type": "BreadcrumbList",
+        "itemListElement": rows}) + '</script>')
+
+
+def _json_obj(value: dict) -> str:
+    import json as _j
+    return _j.dumps(value, separators=(",", ":")).replace("</", "<\\/")
+
+
 def station_page(station: dict, summary: dict, couples: dict) -> str:
     # `couples` is accepted but unused: the page reports an AGGREGATE, and
     # front/back carriage placement needs the live train in front of you.
@@ -323,8 +346,10 @@ def station_page(station: dict, summary: dict, couples: dict) -> str:
     body.append('    <p class="sub">Auckland train station'
                 + (f' &middot; {_esc(", ".join(rnames))}' if rnames else '')
                 + '</p>')
-    body.append('    <p>Live departures, which carriages riders are avoiding, '
-                'and where every train on the network is right now.</p>')
+    body.append('    <p>Find scheduled services calling at this station, then open the '
+                'live map for current departures and rider carriage reports. '
+                'The station location and line links below come from the baked '
+                'Auckland Transport timetable.</p>')
     body.append('    <a class="mapcta" href="/?station=' + _esc(slug)
                 + '">Open live departures</a>')
     body.append('  </div>')
@@ -347,21 +372,28 @@ def station_page(station: dict, summary: dict, couples: dict) -> str:
                     f'{_esc(n_)}</a></li>')
     body.append('  </ul>')
 
+    breadcrumb_line = line_links[0] if line_links else None
+    crumbs = [("Home", f"{SITE}/")]
+    if breadcrumb_line:
+        crumbs.append((breadcrumb_line[1], f"{SITE}/line/{breadcrumb_line[0]}"))
+    crumbs.append((name, f"{SITE}/station/{slug}"))
     jsonld = (
         '<script type="application/ld+json">'
-        '{"@context":"https://schema.org","@type":"TrainStation",'
-        f'"name":{_json(name + " Train Station")},'
-        f'"url":{_json(f"{SITE}/station/{slug}")},'
-        '"address":{"@type":"PostalAddress","addressLocality":"Auckland",'
-        '"addressCountry":"NZ"},'
-        f'"geo":{{"@type":"GeoCoordinates","latitude":{float(station["lat"])},'
-        f'"longitude":{float(station["lon"])}}}}}'
-        '</script>'
+        + _json_obj({
+            "@context": "https://schema.org", "@type": "TrainStation",
+            "name": name + " Train Station",
+            "url": f"{SITE}/station/{slug}",
+            "address": {"@type": "PostalAddress", "addressLocality": "Auckland",
+                        "addressCountry": "NZ"},
+            "geo": {"@type": "GeoCoordinates", "latitude": float(station["lat"]),
+                    "longitude": float(station["lon"])}
+        })
+        + '</script>' + _breadcrumb(crumbs)
     )
     return _shell(
-        title=f"{name} Train Station — live departures and carriage reports",
-        desc=(f"Live train departures from {name}, Auckland. See which carriages "
-              "riders are avoiding and where every train is right now."),
+        title=f"{name} Station — live departures",
+        desc=(f"Live Auckland train departures from {name}. See station lines, "
+              "rider carriage reports, and the live map."),
         canonical=f"{SITE}/station/{slug}",
         h1=f"{name} Train Station",
         body="\n".join(body),
@@ -378,9 +410,10 @@ def line_page(slug: str, summary: dict, couples: dict) -> str:
 
     body = ['  <div class="card">']
     body.append(f'    <p class="sub">Auckland rail &middot; {len(sts)} stations</p>')
-    body.append('    <p>Where every train on this line is right now, live '
-                'departures from each station, and which carriages riders are '
-                'avoiding.</p>')
+    body.append('    <p>See every timetable station served by this route, with links to '
+                'station departures and the live map. Station membership is '
+                'derived from the baked Auckland Transport timetable; occasional '
+                'services are listed separately where the data shows a branch.</p>')
     body.append('    <a class="mapcta" href="/">Open the live map</a>')
     body.append('  </div>')
 
@@ -415,12 +448,14 @@ def line_page(slug: str, summary: dict, couples: dict) -> str:
     body.append('  </ul>')
 
     return _shell(
-        title=f"{name} — live trains, stations and carriage reports",
-        desc=(f"Live map of trains on Auckland's {name}. Stations, departures, "
-              "and which carriages riders are avoiding."),
+        title=f"{name} — live trains & stations",
+        desc=(f"Auckland {name} live map: stations, departures, and rider carriage "
+              "reports for this route."),
         canonical=f"{SITE}/line/{slug}",
         h1=name,
         body="\n".join(body),
+        jsonld=_breadcrumb([("Home", f"{SITE}/"),
+                           (name, f"{SITE}/line/{slug}")]),
     )
 
 
@@ -430,13 +465,16 @@ def _json(s: str) -> str:
     return _j.dumps(s).replace("</", "<\\/")
 
 
+SITEMAP_LASTMOD = "2026-11-30"
+
+
 def sitemap() -> str:
-    """Every crawlable URL. `/` stays the canonical home of the map itself."""
+    """Every crawlable URL with a stable page-data revision date."""
     urls = [f"{SITE}/"]
     urls += [f"{SITE}/line/{s}" for s in LINES]
     urls += [f"{SITE}/station/{station_slug(s['name'])}" for s in stations()]
     rows = "\n".join(
-        f"<url><loc>{u}</loc><changefreq>"
+        f"<url><loc>{u}</loc><lastmod>{SITEMAP_LASTMOD}</lastmod><changefreq>"
         f"{'daily' if u.endswith('/') else 'weekly'}</changefreq></url>"
         for u in urls)
     return ('<?xml version="1.0" encoding="UTF-8"?>\n'

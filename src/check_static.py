@@ -45,6 +45,8 @@ def main() -> int:
             glob.glob(os.path.join(ROOT, "src/*.py")):
         if not os.path.isfile(f):
             continue
+        if os.path.splitext(f)[1].lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff2"}:
+            continue
         if pat.search(open(f, encoding="utf-8", errors="ignore").read()):
             bad.append(os.path.basename(f))
     print(f"CJK files: {bad or 'NONE'}")
