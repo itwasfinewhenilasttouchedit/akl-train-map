@@ -1,1 +1,1 @@
-{"name":"Hoki Trains","short_name":"Hoki Trains","start_url":"/","display":"standalone","background_color":"#0d1117","theme_color":"#1f5bd7","icons":[{"src":"/static/apple-touch-icon.png","sizes":"1200x630","type":"image/png"}]}
+{"name":"Hoki Trains","short_name":"Hoki Trains","start_url":"/","display":"standalone","background_color":"#fcfcf9","theme_color":"#1f5bd7","icons":[{"src":"/static/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/static/icon-512.png","sizes":"512x512","type":"image/png"}]}

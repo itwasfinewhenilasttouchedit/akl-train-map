@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import unittest
@@ -104,6 +105,30 @@ class TestSEO(unittest.TestCase):
         self.assertIn("Fleet", about)
         self.assertIn("GPS-verified ride", about)
         self.assertIn("not stored", about)
+
+    def test_icon_dimensions_and_manifest(self):
+        def png_size(blob):
+            self.assertEqual(blob[:8], b"\x89PNG\r\n\x1a\n")
+            return struct.unpack(">II", blob[16:24])
+
+        expected = {
+            "/static/favicon.png": (32, 32),
+            "/static/apple-touch-icon.png": (180, 180),
+            "/static/icon-192.png": (192, 192),
+            "/static/icon-512.png": (512, 512),
+        }
+        share = self.c.get("/static/share-card.png").content
+        self.assertEqual(png_size(share), (1200, 630))
+        for path, dimensions in expected.items():
+            blob = self.c.get(path).content
+            self.assertEqual(png_size(blob), dimensions, path)
+            self.assertNotEqual(blob, share, path)
+
+        manifest = self.c.get("/static/manifest.webmanifest").json()
+        self.assertEqual({icon["sizes"] for icon in manifest["icons"]}, {"192x192", "512x512"})
+        for icon in manifest["icons"]:
+            self.assertEqual(png_size(self.c.get(icon["src"]).content),
+                             tuple(map(int, icon["sizes"].split("x"))))
 
     def test_robots_unchanged(self):
         expected = "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n\nSitemap: https://hoki.co.nz/sitemap.xml\n"

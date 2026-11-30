@@ -31,6 +31,14 @@ class TestCanonicalRedirect(unittest.TestCase):
         self.assertEqual(r.status_code, 301)
         self.assertEqual(r.headers["location"], "https://hoki.co.nz/")
 
+    def test_trains_host_api_is_exempt(self):
+        r = self.c.get("/api/health", headers={"host": "trains.hoki.co.nz"})
+        self.assertEqual(r.status_code, 200)
+
+    def test_http_api_is_exempt(self):
+        r = self.c.get("/api/trains", headers={"host": "hoki.co.nz", "x-forwarded-proto": "http"})
+        self.assertNotEqual(r.status_code, 301)
+
     def test_cf_visitor_http_redirects(self):
         r = self.c.get("/sitemap.xml", headers={"host": "hoki.co.nz", "cf-visitor": '{"scheme":"http"}'})
         self.assertEqual(r.status_code, 301)

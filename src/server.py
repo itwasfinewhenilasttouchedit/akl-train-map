@@ -1884,7 +1884,7 @@ LOG.info("HEAD enabled on %d GET route(s)", _head_added)
 # The reverse proxy preserves the original scheme in one of these headers. Do
 # not infer HTTP from an absent header: local probes and direct uvicorn traffic
 # must remain usable, and an inferred redirect would loop behind a proxy.
-_CANONICAL_HOST = "hoki.co.nz"
+_CANONICAL_DOMAIN = "hoki.co.nz"
 
 def _original_scheme(request: Request) -> str | None:
     forwarded = request.headers.get("x-forwarded-proto", "").strip().lower()
@@ -1905,9 +1905,11 @@ def _original_scheme(request: Request) -> str | None:
 def _canonical_target(request: Request) -> str | None:
     host = request.headers.get("host", "").split(":", 1)[0].lower()
     path = request.url.path
-    if host == "trains.hoki.co.nz" or (host == _CANONICAL_HOST
+    if path.startswith("/api/"):
+        return None
+    if host == "trains.hoki.co.nz" or (host == _CANONICAL_DOMAIN
                                        and _original_scheme(request) == "http"):
-        target = f"https://{_CANONICAL_HOST}{path}"
+        target = f"https://{_CANONICAL_DOMAIN}{path}"
         if request.url.query:
             target += "?" + request.url.query
         return target
