@@ -327,6 +327,26 @@
   .flrow.live .flu { color:var(--accent); font-weight:700; }
   #flcount { color:var(--muted); font-size:11px; margin-top:8px; }
   #flwrap .acts { display:flex; gap:8px; justify-content:flex-end; margin-top:11px; }
+  /* ---- account screen, opened from the menu ----
+     Account is deliberately separate from Fleet: Fleet remains a unit browser,
+     while this panel is the single place for identity and verified-ride state. */
+  #acwrap { position:absolute; inset:0; z-index:960; background:rgba(5,8,12,.62);
+            display:none; align-items:center; justify-content:center; }
+  #acwrap.on { display:flex; }
+  #ac { width:360px; max-width:92vw; box-sizing:border-box; padding:16px 18px;
+        max-height:88vh; overflow:auto; }
+  #ac h2 { margin:0 0 3px; font-size:15px; }
+  #ac .hint { color:var(--muted); font-size:11px; margin-bottom:11px; }
+  #acstatus { color:var(--accent); font-size:12px; margin:3px 0 11px; }
+  #acidentity { font-size:14px; margin:4px 0 7px; }
+  #acprogress { color:var(--accent); font-size:12px; font-variant-numeric:tabular-nums;
+                margin:2px 0 9px; }
+  #acemail, #acusername { width:100%; box-sizing:border-box; background:#0f141b;
+    color:var(--fg); border:1px solid var(--edge); border-radius:7px; min-height:44px;
+    padding:11px 10px; font:inherit; font-size:14px; margin-top:7px; }
+  #acleaderboard { border-top:1px solid var(--line); margin-top:12px; padding-top:10px; }
+  #ac .acts { display:flex; gap:8px; justify-content:flex-end; margin-top:13px; flex-wrap:wrap; }
+  #ac .acts .left { margin-right:auto; }
   /* ---- unit detail, opened from a fleet row ----
      Sits at 961, one above #flwrap: it is opened FROM the fleet list and the
      list stays mounted behind it, so a rider can go back to where they were.
@@ -986,6 +1006,7 @@
     <button id="skinbtn" type="button" aria-pressed="true"
             aria-label="Turn off pixel art skin" title="Pixel art skin">P</button>
   </div>
+  <button id="accountbtn" type="button" class="mitem">Account</button>
   <button id="fleetbtn" type="button" class="mitem">Fleet</button>
 </div>
 <!-- Falling blossom. Purely decorative, hidden from assistive tech, and
@@ -1215,12 +1236,7 @@
     <div class="hint" id="flsub">Every unit seen</div>
     <div id="flprogress" aria-live="polite">Sign in to see your verified progress</div>
     <div id="flleaderboard" aria-live="polite"></div>
-    <div id="flauth" class="hint">
-      <input id="flemail" type="email" placeholder="Email for sign-in" autocomplete="email">
-      <input id="flusername" type="text" placeholder="Username (shown with @)" autocomplete="nickname">
-      <button class="btn ghost" id="flsignin" type="button">Email me a sign-in link</button>
-      <button class="btn ghost" id="fllogout" type="button" hidden>Sign out</button>
-    </div>
+    <div id="flauth" class="hint">Sign in from Account to track verified rides.</div>
     <label class="sr-only" for="flq">Search unit numbers</label>
     <input id="flq" type="search" inputmode="numeric" autocomplete="off"
            placeholder="Search unit number, e.g. 701">
@@ -1230,6 +1246,31 @@
     <div id="flcount" aria-live="polite"></div>
     <div id="fllist"></div>
     <div class="acts"><button class="btn" id="flclose">Close</button></div>
+  </div>
+</div>
+
+<!-- Account screen. Identity and authentication live here rather than in the
+     Fleet browser, so both paths remain independently discoverable. -->
+<div id="acwrap" role="dialog" aria-modal="true" aria-labelledby="actitle">
+  <div id="ac" class="panel">
+    <h2 id="actitle">Account</h2>
+    <div class="hint">Sign in with an email link to keep your verified rides.</div>
+    <div id="acstatus" aria-live="polite">Checking account…</div>
+    <div id="acform">
+      <label class="sr-only" for="acemail">Email address</label>
+      <input id="acemail" type="email" placeholder="Email address" autocomplete="email">
+      <label class="sr-only" for="acusername">Public username</label>
+      <input id="acusername" type="text" placeholder="Public username (shown with @)" autocomplete="nickname">
+      <button class="btn ghost" id="acsignin" type="button">Email me a sign-in link</button>
+    </div>
+    <div id="acidentity"></div>
+    <div id="acprogress" aria-live="polite"></div>
+    <div id="acleaderboard" aria-live="polite"></div>
+    <div class="acts">
+      <button class="btn ghost left" id="acfleet" type="button">Browse Fleet</button>
+      <button class="btn ghost" id="aclogout" type="button" hidden>Sign out</button>
+      <button class="btn" id="acclose" type="button">Close</button>
+    </div>
   </div>
 </div>
 
@@ -4135,7 +4176,7 @@ document.addEventListener('click', (e) => {
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || panel.hidden) return;
     // Only when nothing deeper is open: Esc must close the innermost thing.
-    if (document.querySelector('#flwrap.on, #fuwrap.on, #stwrap.on, #svwrap.on, #fbwrap.on, #jpwrap.on')) return;
+    if (document.querySelector('#flwrap.on, #acwrap.on, #fuwrap.on, #stwrap.on, #svwrap.on, #fbwrap.on, #jpwrap.on')) return;
     setOpen(false);
     btn.focus();
   });
@@ -4178,8 +4219,8 @@ function renderFleetProgress() {
   const count = units.filter(u => validSetNo(u.set_no) && RIDDEN_REMOTE.has(String(u.set_no))).length;
   el.textContent = `${count} / ${total} units ridden`;
 }
-async function requestLeaderboard() {
-  const el = document.getElementById('flleaderboard');
+async function requestLeaderboard(targetId = 'flleaderboard') {
+  const el = document.getElementById(targetId);
   if (!el) return;
   try {
     const d = await (await fetch('/api/fleet/leaderboard', {cache:'no-store'})).json();
@@ -4194,12 +4235,35 @@ async function refreshFleetAuth() {
     const d = await (await fetch('/api/auth/me', {cache:'no-store'})).json();
     const signed = !!d.authenticated;
     FLEET_AUTHENTICATED = signed;
-    document.getElementById('flemail').hidden = signed;
-    document.getElementById('flusername').hidden = signed;
-    document.getElementById('flsignin').hidden = signed;
-    document.getElementById('fllogout').hidden = !signed;
-    if (!signed) document.getElementById('flprogress').textContent = 'Sign in to see your verified progress';
+    const status = document.getElementById('acstatus');
+    const form = document.getElementById('acform');
+    const identity = document.getElementById('acidentity');
+    const logout = document.getElementById('aclogout');
+    if (form) form.hidden = signed;
+    if (logout) logout.hidden = !signed;
+    if (status) status.textContent = signed ? 'Signed in' : 'Not signed in';
+    if (identity) identity.textContent = signed ? `Public username: ${d.username}` : '';
+    const fleetAuth = document.getElementById('flauth');
+    if (fleetAuth) fleetAuth.textContent = signed
+      ? `Signed in as ${d.username}. Verified rides are shown above.`
+      : 'Sign in from Account to track verified rides.';
+    if (!signed) {
+      const progress = document.getElementById('flprogress');
+      if (progress) progress.textContent = 'Sign in via Account to see your verified progress';
+    }
+    renderAccountProgress();
   } catch (e) {}
+}
+async function renderAccountProgress() {
+  const el = document.getElementById('acprogress');
+  if (!el) return;
+  try {
+    const r = await fetch('/api/fleet/progress', {cache:'no-store'});
+    const d = await r.json();
+    el.textContent = d.authenticated
+      ? `${d.ridden || 0} / ${d.total || 0} units ridden with verified GPS`
+      : 'Sign in to see your verified progress';
+  } catch (e) { el.textContent = 'Progress is unavailable right now.'; }
 }
 async function redeemMagicFragment() {
   const hash = location.hash.replace(/^#/, '');
@@ -4215,9 +4279,10 @@ async function redeemMagicFragment() {
     await refreshFleetAuth();
   } catch (e) { alert('Could not redeem the sign-in link.'); }
 }
+
 async function requestSignIn() {
-  const email = document.getElementById('flemail').value;
-  const username = document.getElementById('flusername').value;
+  const email = document.getElementById('acemail').value;
+  const username = document.getElementById('acusername').value;
   const r = await fetch('/api/auth/request', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({email, username})});
   const d = await r.json();
@@ -4383,10 +4448,6 @@ function closeFleet() {
 (function () {
   const open = document.getElementById('fleetbtn');
   if (open) open.addEventListener('click', openFleet);
-  const sign = document.getElementById('flsignin');
-  if (sign) sign.addEventListener('click', requestSignIn);
-  const logout = document.getElementById('fllogout');
-  if (logout) logout.addEventListener('click', async () => { await fetch('/api/auth/logout', {method:'POST'}); await refreshFleetAuth(); });
   refreshFleetAuth();
   redeemMagicFragment();
   const q = document.getElementById('flq');
@@ -4411,6 +4472,47 @@ function closeFleet() {
     if (!row || !row.dataset.set) return;
     openUnit(row.dataset.set);
   });
+})();
+
+// ---- account screen ---------------------------------------------------------
+(function () {
+  const wrap = document.getElementById('acwrap');
+  const open = document.getElementById('accountbtn');
+  if (!wrap || !open) return;
+  let opener = null;
+  function openAccount() {
+    if (window.closeMenu) window.closeMenu();
+    opener = document.activeElement;
+    wrap.classList.add('on');
+    refreshFleetAuth();
+    renderAccountProgress();
+    requestLeaderboard('acleaderboard');
+    document.getElementById('acclose').focus();
+  }
+  function closeAccount() {
+    wrap.classList.remove('on');
+    if (opener && opener.focus) opener.focus();
+  }
+  open.addEventListener('click', openAccount);
+  document.getElementById('acsignin').addEventListener('click', requestSignIn);
+  document.getElementById('aclogout').addEventListener('click', async () => {
+    await fetch('/api/auth/logout', {method:'POST'});
+    await refreshFleetAuth();
+    renderAccountProgress();
+    requestLeaderboard('acleaderboard');
+  });
+  document.getElementById('acfleet').addEventListener('click', () => {
+    closeAccount();
+    openFleet();
+  });
+  document.getElementById('acclose').addEventListener('click', closeAccount);
+  wrap.addEventListener('click', e => { if (e.target === wrap) closeAccount(); });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && wrap.classList.contains('on')) {
+      e.stopPropagation();
+      closeAccount();
+    }
+  }, true);
 })();
 
 // ---- unit detail -----------------------------------------------------------
