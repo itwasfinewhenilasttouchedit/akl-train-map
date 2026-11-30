@@ -4147,6 +4147,7 @@ document.addEventListener('click', (e) => {
 // is a wrong fact, not a slightly old one.
 let FLEET = null;
 let FLOPENER = null;
+let FLEET_AUTHENTICATED = false;
 
 // Ridden state is account-backed. A ride can only be recorded by the server
 // after an explicit browser GPS verification action; no localStorage/manual mark.
@@ -4156,6 +4157,11 @@ function validSetNo(v) {
 }
 function riddenUnits() { return RIDDEN_REMOTE; }
 async function requestFleetProgress() {
+  if (!FLEET_AUTHENTICATED) {
+    RIDDEN_REMOTE = new Set();
+    renderFleetProgress();
+    return;
+  }
   try {
     const r = await fetch('/api/fleet/progress', {cache:'no-store'});
     const d = await r.json();
@@ -4187,6 +4193,7 @@ async function refreshFleetAuth() {
   try {
     const d = await (await fetch('/api/auth/me', {cache:'no-store'})).json();
     const signed = !!d.authenticated;
+    FLEET_AUTHENTICATED = signed;
     document.getElementById('flemail').hidden = signed;
     document.getElementById('flusername').hidden = signed;
     document.getElementById('flsignin').hidden = signed;
@@ -4357,6 +4364,7 @@ async function openFleet() {
     document.getElementById('flsub').textContent = d.archive
       ? 'Every unit seen, by set number'
       : 'Archive off: only units running right now';
+    await refreshFleetAuth();
     await requestFleetProgress();
     await requestLeaderboard();
     flRender();
