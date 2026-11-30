@@ -16,6 +16,7 @@ import hashlib
 import secrets
 import asyncio
 import logging
+import ipaddress
 from pathlib import Path
 from datetime import datetime
 
@@ -38,6 +39,7 @@ import feedback  # noqa: E402
 import events    # noqa: E402
 import pages     # noqa: E402
 import service   # noqa: E402
+import auth      # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -289,6 +291,7 @@ app = FastAPI(title="Auckland live train map")
 @app.on_event("startup")
 async def _startup() -> None:
     feedback.init_db()
+    auth.init_db()
     archive.init()
     _load_cache()
     asyncio.create_task(poller())
@@ -555,6 +558,7 @@ async def api_fleet() -> JSONResponse:
                 "to": lead.get("to") or None,
                 "trip_id": str(lead["trip_id"]) if lead.get("trip_id") else None,
                 "speed_kmh": lead.get("speed_kmh"),
+                "bearing": lead.get("bearing"),
                 "lat": lead.get("lat"), "lon": lead.get("lon"),
             }
             if e["source"] == "archive":
@@ -602,6 +606,43 @@ async def api_fleet() -> JSONResponse:
         "ts": d.get("ts"),
         "units": units,
     })
+
+
+@app.get("/api/fleet/progress")
+async def api_fleet_progress(request: Request) -> JSONResponse:
+    user = _fleet_user(request)
+    if not user:
+        return JSONResponse({"authenticated": False, "total": 0, "ridden": 0, "set_nos": []}, status_code=401)
+    fleet = json.loads(bytes((await api_fleet()).body).decode())
+    available = {int(u["set_no"]) for u in fleet.get("units", []) if u.get("set_no")}
+    ridden = auth.ridden_for_user(user["id"]) & available
+    return JSONResponse({"authenticated": True, "username": user["username"],
+                         "total": len(available), "ridden": len(ridden),
+                         "set_nos": sorted(ridden)})
+
+
+@app.get("/api/fleet/leaderboard")
+async def api_fleet_leaderboard(request: Request, limit: int = 20) -> JSONResponse:
+    """Public counts only; no email, GPS, timestamps, or verification telemetry."""
+    limit = max(1, min(int(limit or 20), 100))
+    user = _fleet_user(request)
+    with auth._conn() as c:
+        rows = c.execute("""SELECT u.username, COUNT(DISTINCT r.set_no) AS count
+          FROM fleet_user u JOIN fleet_ride r ON r.user_id=u.id
+          GROUP BY u.id ORDER BY count DESC, u.username_cf ASC LIMIT ?""", (limit,)).fetchall()
+        all_rows = c.execute("""SELECT u.id, u.username, u.username_cf,
+          COUNT(DISTINCT r.set_no) AS count FROM fleet_user u
+          LEFT JOIN fleet_ride r ON r.user_id=u.id GROUP BY u.id
+          ORDER BY count DESC, u.username_cf ASC""").fetchall()
+    top = [{"username": r["username"], "count": int(r["count"])} for r in rows]
+    mine = None
+    if user:
+        for rank, r in enumerate(all_rows, 1):
+            if r["id"] == user["id"]:
+                mine = {"rank": rank, "username": r["username"], "count": int(r["count"])}
+                break
+    return JSONResponse({"entries": [{"rank": i + 1, **e} for i, e in enumerate(top)],
+                         "me": mine})
 
 
 @app.get("/api/fleet/{set_no}")
@@ -707,6 +748,170 @@ async def api_fleet_unit(set_no: int) -> JSONResponse:
         "name": name,
         "note": note,
     })
+
+
+# ---------------------------------------------------------------- accounts + ride verification
+_FLEET_COOKIE = "fleet_session"
+_FLEET_MAX_ACCURACY_M = float(os.environ.get("FLEET_MAX_ACCURACY_M", "50"))
+_FLEET_MAX_DISTANCE_M = float(os.environ.get("FLEET_MAX_DISTANCE_M", "75"))
+_FLEET_MIN_RIDE_S = int(os.environ.get("FLEET_MIN_RIDE_S", "30"))
+_FLEET_MAX_SAMPLE_GAP_S = int(os.environ.get("FLEET_MAX_SAMPLE_GAP_S", "10"))
+
+
+def _fleet_user(request: Request):
+    return auth.user_for_session(request.cookies.get(_FLEET_COOKIE))
+
+
+@app.post("/api/auth/request")
+async def api_auth_request(request: Request) -> JSONResponse:
+    if not auth.allow_rate("auth-ip:" + _bucket(client_ip(request)), 5, 3600):
+        return JSONResponse({"error": "too many sign-in requests, try later"}, status_code=429,
+                            headers={"Cache-Control": "no-store"})
+    try:
+        body = await request.json()
+        email, username = auth.validate_account(body.get("email"), body.get("username"))
+        if not auth.allow_rate("auth-email:" + auth._hash(email), 3, 3600):
+            return JSONResponse({"error": "too many sign-in requests, try later"}, status_code=429,
+                                headers={"Cache-Control": "no-store"})
+        raw = auth.create_magic_link(email, username)
+        auth.send_magic_link(email, raw, str(request.base_url))
+    except ValueError:
+        return JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
+                            headers={"Cache-Control": "no-store"})
+    except Exception:
+        LOG.exception("magic-link delivery failed")
+        return JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/auth/consume")
+async def api_auth_consume(request: Request) -> JSONResponse:
+    if not auth.allow_rate("redeem-ip:" + _bucket(client_ip(request)), 10, 3600):
+        return JSONResponse({"error": "too many redemption attempts, try later"}, status_code=429,
+                            headers={"Cache-Control": "no-store"})
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    result = auth.consume_magic_link(body.get("token") if isinstance(body, dict) else None)
+    if not result:
+        return JSONResponse({"error": "invalid or expired sign-in link"}, status_code=400,
+                            headers={"Cache-Control": "no-store"})
+    uid, session = result
+    response = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+    response.set_cookie(_FLEET_COOKIE, session, max_age=auth.SESSION_TTL,
+                        httponly=True, secure=os.environ.get("FLEET_COOKIE_SECURE", "1") != "0",
+                        samesite="lax", path="/")
+    return response
+
+
+@app.get("/auth/consume")
+async def auth_consume_page() -> Response:
+    return Response("Use the sign-in link from the email.", status_code=405,
+                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request) -> JSONResponse:
+    user = _fleet_user(request)
+    if not user:
+        return JSONResponse({"authenticated": False})
+    return JSONResponse({"authenticated": True, "username": user["username"]})
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request) -> JSONResponse:
+    auth.revoke_session(request.cookies.get(_FLEET_COOKIE))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(_FLEET_COOKIE, path="/")
+    return response
+
+
+def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    return _haversine_m(lat1, lon1, lat2, lon2)
+
+
+def _bearing_diff(a: float, b: float) -> float:
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def _finite_gps_values(*values: float) -> bool:
+    """Reject IEEE NaN and infinities before any range comparison."""
+    return all(math.isfinite(float(value)) for value in values)
+
+
+def _movement_matches(samples: list[tuple], target_speed_kmh, target_bearing) -> bool:
+    """Conservative movement match; tuples carry speed m/s and heading degrees."""
+    if target_speed_kmh is None or target_bearing is None or float(target_speed_kmh) < 7.2:
+        return False
+    target_mps = float(target_speed_kmh) / 3.6
+    tolerance = max(3.0, target_mps * 0.25)
+    return all(abs(s[4] - target_mps) <= tolerance and
+               _bearing_diff(s[5], float(target_bearing)) <= 25.0 for s in samples)
+
+
+@app.post("/api/fleet/{set_no}/ride")
+async def api_fleet_ride(set_no: int, request: Request) -> JSONResponse:
+    user = _fleet_user(request)
+    if not user:
+        return JSONResponse({"error": "sign in required"}, status_code=401)
+    if not auth.allow_rate("ride-user:" + str(user["id"]), 20, 3600):
+        return JSONResponse({"error": "too many ride submissions, try later"}, status_code=429)
+    if set_no < 1 or set_no > 9999:
+        return JSONResponse({"error": "set number out of range"}, status_code=400)
+    try:
+        body = await request.json()
+        samples = body.get("samples") if isinstance(body, dict) else None
+        if not isinstance(samples, list) or not 4 <= len(samples) <= 600:
+            raise ValueError("at least four location samples are required")
+        parsed = []
+        for s in samples:
+            if not isinstance(s, dict):
+                raise ValueError("invalid location sample")
+            ts = float(s.get("timestamp"))
+            if ts > 10_000_000_000:
+                ts /= 1000
+            lat, lon = float(s.get("lat")), float(s.get("lon"))
+            acc = float(s.get("accuracy"))
+            speed = float(s.get("speed"))
+            heading = float(s.get("heading"))
+            if not _finite_gps_values(ts, lat, lon, acc, speed, heading):
+                raise ValueError("invalid location sample")
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or acc < 0 or speed < 0 or not 0 <= heading <= 360:
+                raise ValueError("invalid location sample")
+            if acc > _FLEET_MAX_ACCURACY_M or speed < 2.0:
+                raise ValueError("location accuracy or movement is insufficient")
+            parsed.append((ts, lat, lon, acc, speed, heading))
+        parsed.sort()
+        start, end = parsed[0][0], parsed[-1][0]
+        now = time.time()
+        if end - start < _FLEET_MIN_RIDE_S or end > now + 5 or start < now - 3600:
+            raise ValueError("location evidence must cover at least 30 recent seconds")
+        if any(b[0] - a[0] > _FLEET_MAX_SAMPLE_GAP_S for a, b in zip(parsed, parsed[1:])):
+            raise ValueError("location samples are not continuous")
+        fleet = json.loads((await api_fleet()).body)
+        unit = next((u for u in fleet.get("units", []) if u.get("set_no") == set_no), None)
+        live = unit.get("live") if unit else None
+        data_ts = fleet.get("ts")
+        if not unit or not live or live.get("lat") is None or live.get("lon") is None or not data_ts or now - float(data_ts) > 60:
+            raise ValueError("this unit has no fresh live position")
+        distances = [_distance_m(s[1], s[2], float(live["lat"]), float(live["lon"])) for s in parsed]
+        if not _movement_matches(parsed, live.get("speed_kmh"), live.get("bearing")):
+            raise ValueError("speed or heading does not match the live unit")
+        if max(distances) > _FLEET_MAX_DISTANCE_M:
+            raise ValueError("location evidence is not co-located with this unit")
+        ok = auth.record_ride(user["id"], set_no, int(start), int(end), len(parsed),
+                             max(distances), max(s[3] for s in parsed))
+        return JSONResponse({"ok": True, "already_ridden": not ok, "set_no": set_no})
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return JSONResponse({"error": "ride could not be verified"}, status_code=400)
+
+
+@app.delete("/api/fleet/{set_no}/ridden")
+async def api_fleet_manual_mark_removed(set_no: int) -> JSONResponse:
+    return JSONResponse({"error": "rides are recorded only from GPS verification"}, status_code=405)
 
 
 @app.get("/api/archive/days")
@@ -914,22 +1119,36 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 def client_ip(request: Request) -> str:
     """The visitor's IP, not the proxy's.
 
-    Behind Fly (or any reverse proxy) request.client.host is the edge, so every
-    visitor shares one bucket and the first spammer rate-limits the whole
-    country. Fly sets Fly-Client-IP; X-Forwarded-For is the generic fallback
-    and we take its FIRST entry. Both are client-settable in principle, but the
-    rate limit is a courtesy speed bump, not a security control.
+    Forwarded identity is accepted only from explicitly configured trusted
+    proxy CIDRs. Otherwise all forwarding headers are treated as attacker input.
 
-    The return value is used ONLY to derive a salted hash bucket inside
-    _rate_ok() and is never logged, stored or returned in a response.
+    The return value is used only as an input to a salted bucket hash and is
+    never logged, stored or returned in a response.
     """
-    fly = (request.headers.get("fly-client-ip") or "").strip()
-    if fly:
-        return fly
-    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if xff:
-        return xff
-    return (request.client.host if request.client else "?") or "?"
+    peer = (request.client.host if request.client else "?") or "?"
+    trusted = []
+    for raw in os.environ.get("FLEET_TRUSTED_PROXY_CIDRS", "").split(","):
+        try:
+            trusted.append(ipaddress.ip_network(raw.strip(), strict=False))
+        except ValueError:
+            pass
+    try:
+        is_trusted = any(ipaddress.ip_address(peer) in net for net in trusted)
+    except ValueError:
+        is_trusted = False
+    if is_trusted:
+        fly = (request.headers.get("fly-client-ip") or "").strip()
+        if fly:
+            try:
+                return str(ipaddress.ip_address(fly))
+            except ValueError:
+                pass
+        for candidate in (request.headers.get("x-forwarded-for") or "").split(","):
+            try:
+                return str(ipaddress.ip_address(candidate.strip()))
+            except ValueError:
+                continue
+    return peer
 
 
 def admin_ok(request: Request) -> bool:
@@ -1538,6 +1757,9 @@ accesslog.init()
 @app.middleware("http")
 async def _access_log(request: Request, call_next):
     response = await call_next(request)
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path.startswith(("/api/auth/", "/auth/consume")):
+        response.headers["Cache-Control"] = "no-store"
     accesslog.record(request, response.status_code,
                      response.headers.get("content-length", "-"))
     return response

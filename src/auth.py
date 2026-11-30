@@ -1,0 +1,263 @@
+"""Account-backed magic-link authentication for Fleet progress.
+
+Secrets are never stored: magic links and sessions are opaque random values whose
+SHA-256 digests are persisted in the existing SQLite state database.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import smtplib
+import sqlite3
+import time
+from email.message import EmailMessage
+from pathlib import Path
+
+DB_PATH = Path(os.environ.get("FEEDBACK_DB") or
+               (Path(__file__).resolve().parent.parent / "output" / "feedback.db"))
+TOKEN_TTL = int(os.environ.get("FLEET_MAGIC_LINK_TTL", "900"))
+SESSION_TTL = int(os.environ.get("FLEET_SESSION_TTL", "2592000"))
+
+
+def _canonical_raw(value: str) -> str:
+    value = str(value or "").strip()
+    if value and not value.startswith("@"):
+        value = "@" + value
+    return value
+
+
+OWNER_USERNAME = _canonical_raw(os.environ.get("FLEET_OWNER_USERNAME", "@TheHoki"))
+OWNER_EMAIL = os.environ.get("FLEET_OWNER_EMAIL", "").strip().casefold()
+
+
+def canonical_username(value: str) -> str:
+    value = _canonical_raw(value)
+    if not re.fullmatch(r"@[A-Za-z0-9][A-Za-z0-9_.-]{1,30}", value):
+        raise ValueError("username must be 2-31 letters, numbers, . _ or - and is displayed with @")
+    if value.casefold() != OWNER_USERNAME.casefold() and "hoki" in value.casefold():
+        raise ValueError("that username is reserved")
+    return value
+
+
+def canonical_email(value: str) -> str:
+    value = str(value or "").strip().casefold()
+    if len(value) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
+        raise ValueError("enter a valid email address")
+    return value
+
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=5000")
+    return c
+
+
+def init_db() -> None:
+    with _conn() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS fleet_user(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          email TEXT NOT NULL UNIQUE,
+          username TEXT NOT NULL,
+          username_cf TEXT NOT NULL UNIQUE,
+          created_at INTEGER NOT NULL,
+          verified_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS fleet_magic_link(
+          token_hash TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          username TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          used_at INTEGER);
+        CREATE INDEX IF NOT EXISTS idx_fleet_magic_expiry
+          ON fleet_magic_link(expires_at);
+        CREATE TABLE IF NOT EXISTS fleet_session(
+          session_hash TEXT PRIMARY KEY,
+          user_id INTEGER NOT NULL REFERENCES fleet_user(id),
+          expires_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_fleet_session_expiry
+          ON fleet_session(expires_at);
+        CREATE TABLE IF NOT EXISTS fleet_rate_limit(
+          bucket TEXT NOT NULL,
+          window_start INTEGER NOT NULL,
+          hits INTEGER NOT NULL,
+          PRIMARY KEY(bucket, window_start));
+        CREATE TABLE IF NOT EXISTS fleet_ridden(
+          user_id INTEGER NOT NULL REFERENCES fleet_user(id),
+          set_no INTEGER NOT NULL,
+          marked_at INTEGER NOT NULL,
+          PRIMARY KEY(user_id, set_no));
+        CREATE TABLE IF NOT EXISTS fleet_ride(
+          user_id INTEGER NOT NULL REFERENCES fleet_user(id),
+          set_no INTEGER NOT NULL,
+          started_at INTEGER NOT NULL,
+          ended_at INTEGER NOT NULL,
+          sample_count INTEGER NOT NULL,
+          max_distance_m REAL NOT NULL,
+          max_accuracy_m REAL NOT NULL,
+          verified_at INTEGER NOT NULL,
+          PRIMARY KEY(user_id, set_no));
+        """)
+
+
+def validate_account(email: str, username: str) -> tuple[str, str]:
+    email = canonical_email(email)
+    username = canonical_username(username)
+    if username.casefold() == OWNER_USERNAME.casefold():
+        if not OWNER_EMAIL or not hmac.compare_digest(email, OWNER_EMAIL):
+            raise ValueError("that username is reserved")
+    return email, username
+
+
+def create_magic_link(email: str, username: str) -> str:
+    email, username = validate_account(email, username)
+    now = int(time.time())
+    raw = secrets.token_urlsafe(32)
+    with _conn() as c:
+        row = c.execute("SELECT username FROM fleet_user WHERE email=?", (email,)).fetchone()
+        if row and row["username"].casefold() != username.casefold():
+            raise ValueError("that email already has another username")
+        collision = c.execute("SELECT email FROM fleet_user WHERE username_cf=?",
+                              (username.casefold(),)).fetchone()
+        if collision and collision["email"] != email:
+            raise ValueError("that username is already taken")
+        c.execute("DELETE FROM fleet_magic_link WHERE email=? OR expires_at<?", (email, now))
+        c.execute("INSERT INTO fleet_magic_link(token_hash,email,username,expires_at) VALUES(?,?,?,?)",
+                  (_hash(raw), email, username, now + TOKEN_TTL))
+    return raw
+
+
+def consume_magic_link(raw: str) -> tuple[int, str] | None:
+    if not isinstance(raw, str) or len(raw) < 32 or len(raw) > 128:
+        return None
+    now = int(time.time())
+    with _conn() as c:
+        row = c.execute("SELECT * FROM fleet_magic_link WHERE token_hash=? AND used_at IS NULL AND expires_at>=?",
+                        (_hash(raw), now)).fetchone()
+        if not row:
+            return None
+        # Consume before creating a session: a token can never be replayed.
+        c.execute("UPDATE fleet_magic_link SET used_at=? WHERE token_hash=? AND used_at IS NULL",
+                  (now, row["token_hash"]))
+        if c.total_changes != 1:
+            return None
+        user = c.execute("SELECT * FROM fleet_user WHERE email=?", (row["email"],)).fetchone()
+        if user is None:
+            c.execute("INSERT INTO fleet_user(email,username,username_cf,created_at,verified_at) VALUES(?,?,?,?,?)",
+                      (row["email"], row["username"], row["username"].casefold(), now, now))
+            uid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        else:
+            if user["username_cf"] != row["username"].casefold():
+                return None
+            uid = user["id"]
+        session = secrets.token_urlsafe(32)
+        c.execute("INSERT INTO fleet_session(session_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+                  (_hash(session), uid, now + SESSION_TTL, now))
+        return uid, session
+
+
+def allow_rate(bucket: str, limit: int, window_s: int,
+               now: int | None = None) -> bool:
+    """Atomically allow a persistent fixed-window request bucket."""
+    now = int(time.time() if now is None else now)
+    start = now - (now % int(window_s))
+    with _conn() as c:
+        c.execute("DELETE FROM fleet_rate_limit WHERE window_start < ?",
+                  (start - int(window_s),))
+        c.execute("INSERT INTO fleet_rate_limit(bucket,window_start,hits) VALUES(?,?,1) "
+                  "ON CONFLICT(bucket,window_start) DO UPDATE SET hits=hits+1",
+                  (str(bucket), start))
+        hits = c.execute("SELECT hits FROM fleet_rate_limit WHERE bucket=? AND window_start=?",
+                         (str(bucket), start)).fetchone()[0]
+        return int(hits) <= int(limit)
+
+
+def user_for_session(raw: str | None) -> sqlite3.Row | None:
+    if not raw:
+        return None
+    now = int(time.time())
+    with _conn() as c:
+        row = c.execute("""SELECT u.* FROM fleet_session s JOIN fleet_user u ON u.id=s.user_id
+                          WHERE s.session_hash=? AND s.expires_at>=?""", (_hash(raw), now)).fetchone()
+        return row
+
+
+def revoke_session(raw: str | None) -> None:
+    if raw:
+        with _conn() as c:
+            c.execute("DELETE FROM fleet_session WHERE session_hash=?", (_hash(raw),))
+
+
+def ridden_for_user(user_id: int) -> set[int]:
+    with _conn() as c:
+        return {int(r[0]) for r in c.execute("SELECT set_no FROM fleet_ridden WHERE user_id=?", (user_id,))}
+
+
+def set_ridden(user_id: int, set_no: int, ridden: bool) -> None:
+    if not 1 <= int(set_no) <= 9999:
+        raise ValueError("set number out of range")
+    with _conn() as c:
+        if ridden:
+            c.execute("INSERT OR REPLACE INTO fleet_ridden(user_id,set_no,marked_at) VALUES(?,?,?)",
+                      (user_id, int(set_no), int(time.time())))
+        else:
+            c.execute("DELETE FROM fleet_ridden WHERE user_id=? AND set_no=?", (user_id, int(set_no)))
+
+
+def record_ride(user_id: int, set_no: int, started_at: int, ended_at: int,
+                sample_count: int, max_distance_m: float,
+                max_accuracy_m: float) -> bool:
+    """Record verification metadata; raw browser coordinates are discarded."""
+    now = int(time.time())
+    with _conn() as c:
+        cur = c.execute("""INSERT OR IGNORE INTO fleet_ride
+          (user_id,set_no,started_at,ended_at,sample_count,max_distance_m,
+           max_accuracy_m,verified_at) VALUES(?,?,?,?,?,?,?,?)""",
+                        (user_id, int(set_no), int(started_at), int(ended_at),
+                         int(sample_count), float(max_distance_m),
+                         float(max_accuracy_m), now))
+        if cur.rowcount != 1:
+            return False
+        c.execute("INSERT OR IGNORE INTO fleet_ridden(user_id,set_no,marked_at) VALUES(?,?,?)",
+                  (user_id, int(set_no), now))
+        return True
+
+
+def send_magic_link(email: str, raw: str, base_url: str) -> None:
+    host = os.environ.get("FLEET_SMTP_HOST", "").strip()
+    if not host:
+        raise RuntimeError("FLEET_SMTP_HOST is not configured")
+    # Fragment data is not sent in the initial HTTP request, so the token is
+    # absent from origin/proxy/access logs, browser history URL queries, and
+    # Referer headers. The app redeems it with POST after loading the shell.
+    url = base_url.rstrip("/") + "/#auth-token=" + raw
+    msg = EmailMessage()
+    msg["Subject"] = "Your Hoki Fleet sign-in link"
+    msg["From"] = os.environ.get("FLEET_SMTP_FROM", "").strip()
+    msg["To"] = email
+    msg.set_content("Open this one-time Fleet sign-in link (expires soon):\n\n" + url)
+    port = int(os.environ.get("FLEET_SMTP_PORT", "587"))
+    tls_mode = os.environ.get("FLEET_SMTP_TLS_MODE", "").strip().casefold()
+    if tls_mode == "implicit_tls":
+        smtp = smtplib.SMTP_SSL(host, port, timeout=10)
+    elif tls_mode == "starttls":
+        smtp = smtplib.SMTP(host, port, timeout=10)
+        smtp.starttls()
+    else:
+        raise RuntimeError(
+            "FLEET_SMTP_TLS_MODE must be explicitly set to implicit_tls or starttls"
+        )
+    with smtp:
+        smtp.login(os.environ.get("FLEET_SMTP_USER", ""),
+                   os.environ.get("FLEET_SMTP_PASSWORD", ""))
+        smtp.send_message(msg)
