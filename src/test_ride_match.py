@@ -90,7 +90,7 @@ assert server._match(outlier)[0] == "ok"
 stationary = [dict(x, lat=-36.85, lon=174.76) for x in samples]
 assert server._match(stationary)[0] == "not_moving"
 assert server._match([dict(x, accuracy=100) for x in samples])[0] == "poor_accuracy"
-assert server._match(samples[:11])[0] == "too_short"
+assert server._match(samples[:6])[0] == "too_short"
 gap_samples = list(samples); gap_samples[10] = dict(gap_samples[10], timestamp=gap_samples[10]["timestamp"] + 20)
 assert server._match(gap_samples)[0] == "gaps"
 server._POSITION_HISTORY.clear()
@@ -111,7 +111,7 @@ def payload(response):
     return json.loads(response.body)
 
 async def endpoint_checks():
-    verify = await server.api_ride_verify(FakeRequest({"samples": samples}, session))
+    verify = await server.api_ride_verify(FakeRequest({"samples": samples, "final": False}, session))
     assert verify.status_code == 200
     token = payload(verify)["token"]
     denied = await server.api_ride_confirm(FakeRequest({"token": token, "set_no": 799}, session))

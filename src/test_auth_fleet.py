@@ -78,9 +78,11 @@ class _Req:
     cookies = {"fleet_session": session}
 leader = asyncio.run(server.api_fleet_leaderboard(_Req(), 1))
 leader_data = leader.body.decode()
-assert '"entries":[{"rank":1,"username":"@Other","count":1}]' in leader_data, leader_data
-assert '"me":{"rank":3,"username":"@Rider","count":0}' in leader_data, leader_data
+assert '"entries":[{"rank":1,"username":"@Other","count":1,"owner":false}]' in leader_data, leader_data
+assert '"me":{"rank":3,"username":"@Rider","count":0,"owner":false}' in leader_data, leader_data
 assert "email" not in leader_data.lower() and "accuracy" not in leader_data.lower()
+me = asyncio.run(server.api_auth_me(_Req())).body.decode()
+assert '"owner":false' in me, me
 
 # Raw coordinate fields never enter the ride table.
 with sqlite3.connect(tmp / "state.db") as c:
