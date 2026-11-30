@@ -3161,6 +3161,7 @@ async function tick() {
     const L_ = lines.get(t.route); L_.count++;
     const oos = t.in_service === false;
     const popup = popupFor(t);
+    const flag = markerFlag(t);
     let m = markers.get(t.id);
     if (m) {
       m.setLatLng([t.lat, t.lon]);
@@ -3175,7 +3176,6 @@ async function tick() {
              // so a warning is never buried under an unflagged train
             .bindPopup(popup);
       markers.set(t.id, m); trainLayer.addLayer(m);
-    const flag = markerFlag(t);
     }
     m._route = t.route; m._t = t;
   }
