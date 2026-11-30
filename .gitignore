@@ -101,6 +101,9 @@ src/shot*.py
 # invisible to every static check -- a hidden button has correct markup, valid
 # CSS, and logs nothing.
 !src/shot_fleet.py
+# shot_couple.py reproduces a report on the non-AT-named half of a six-car
+# service. It is fixture-driven because live pairings are not deterministic.
+!src/shot_couple.py
 src/seed_feedback.py
 
 # Licensed third-party art — "Train Station Tileset" by Pixels On Ultra.

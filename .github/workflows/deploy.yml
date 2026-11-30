@@ -173,7 +173,7 @@ jobs:
           # .gitignore; if that ever regresses, `docker cp` would copy nothing
           # and the step could look like a plain assertion failure instead of
           # a missing gate.
-          test -f src/shot_px.py && test -f src/shot_ui4.py \
+          test -f src/shot_px.py && test -f src/shot_ui4.py && test -f src/shot_couple.py \
             && test -f src/stage_fleet_dev.py && test -f tests/fixtures/parity_caps.json \
             && test -f src/shot_fleet.py \
             || { echo "render suites missing from the checkout -- check .gitignore"; exit 1; }
@@ -200,9 +200,11 @@ jobs:
           docker exec shotci mkdir -p /out
           docker cp src/shot_px.py shotci:/s.py
           docker cp src/shot_ui4.py shotci:/s4.py
+          docker cp src/shot_couple.py shotci:/sc.py
           docker cp src/shot_fleet.py shotci:/sf.py
           docker exec shotci python /s.py http://127.0.0.1:8080 /out
           docker exec shotci python /s4.py http://127.0.0.1:8080 /out
+          docker exec shotci python /sc.py http://127.0.0.1:8080 /out
           # The menu, the relocated pixel toggle and the fleet search. Note
           # that in THIS environment the fleet list comes from the LIVE feed,
           # not the archive: the container's archive starts empty. The gate
