@@ -327,7 +327,18 @@
   .flrow.live .flu { color:var(--accent); font-weight:700; }
   #flcount { color:var(--muted); font-size:11px; margin-top:8px; }
   #flwrap .acts { display:flex; gap:8px; justify-content:flex-end; margin-top:11px; }
-  /* ---- unit detail, opened from a fleet row ----
+  #accountwrap, #ridewrap { position:absolute; inset:0; z-index:970; background:rgba(5,8,12,.68); display:none; align-items:center; justify-content:center; }
+  #accountwrap.on, #ridewrap.on { display:flex; }
+  #account, #ride { width:360px; max-width:92vw; box-sizing:border-box; padding:16px 18px; max-height:88vh; overflow:auto; }
+  #account h2, #ride h2 { margin:0 0 10px; font-size:15px; }
+  #accountclose, #rideclose { float:right; min-width:44px; min-height:44px; }
+  #accountbody, #ridebody { clear:both; font-size:13px; }
+  #accountbody input { width:100%; box-sizing:border-box; min-height:44px; margin:6px 0; padding:9px; font:inherit; }
+  #accountbody button, #ridebody button { min-height:44px; margin:6px 0; }
+  .ride-progress { border:1px solid var(--edge); padding:12px; margin:10px 0; }
+  .ride-candidate { display:block; width:100%; text-align:left; }
+  .account-error { color:#ffb4a8; min-height:20px; }
+  /* ---- unit detail, opened from a Fleet row ----
      Sits at 961, one above #flwrap: it is opened FROM the fleet list and the
      list stays mounted behind it, so a rider can go back to where they were.
      Still inside the 900-960 dialog band's intent — decoration lives at 890
@@ -987,6 +998,8 @@
             aria-label="Turn off pixel art skin" title="Pixel art skin">P</button>
   </div>
   <button id="fleetbtn" type="button" class="mitem">Fleet</button>
+  <button id="accountbtn" type="button" class="mitem">Account</button>
+  <button id="ridebtn" type="button" class="mitem" hidden>I'm on a train</button>
 </div>
 <!-- Falling blossom. Purely decorative, hidden from assistive tech, and
      CSS-gated behind prefers-reduced-motion. -->
@@ -1213,14 +1226,9 @@
   <div id="fl" class="panel">
     <h2 id="fltitle">Fleet</h2>
     <div class="hint" id="flsub">Every unit seen</div>
-    <div id="flprogress" aria-live="polite">Sign in to see your verified progress</div>
+    <div id="flprogress" aria-live="polite">Sign in to track rides</div>
+    <button class="btn ghost" id="flaccountlink" type="button">Sign in to track rides</button>
     <div id="flleaderboard" aria-live="polite"></div>
-    <div id="flauth" class="hint">
-      <input id="flemail" type="email" placeholder="Email for sign-in" autocomplete="email">
-      <input id="flusername" type="text" placeholder="Username (shown with @)" autocomplete="nickname">
-      <button class="btn ghost" id="flsignin" type="button">Email me a sign-in link</button>
-      <button class="btn ghost" id="fllogout" type="button" hidden>Sign out</button>
-    </div>
     <label class="sr-only" for="flq">Search unit numbers</label>
     <input id="flq" type="search" inputmode="numeric" autocomplete="off"
            placeholder="Search unit number, e.g. 701">
@@ -1230,6 +1238,21 @@
     <div id="flcount" aria-live="polite"></div>
     <div id="fllist"></div>
     <div class="acts"><button class="btn" id="flclose">Close</button></div>
+  </div>
+</div>
+
+<div id="accountwrap" role="dialog" aria-modal="true" aria-labelledby="accounttitle">
+  <div id="account" class="panel">
+    <button id="accountclose" type="button" aria-label="Close">&times;</button>
+    <h2 id="accounttitle">Account</h2>
+    <div id="accountbody" aria-live="polite"></div>
+  </div>
+</div>
+<div id="ridewrap" role="dialog" aria-modal="true" aria-labelledby="ridtitle">
+  <div id="ride" class="panel">
+    <button id="rideclose" type="button" aria-label="Close">&times;</button>
+    <h2 id="ridtitle">I'm on a train</h2>
+    <div id="ridebody" aria-live="polite"></div>
   </div>
 </div>
 
@@ -2160,6 +2183,7 @@ function popupFor(t) {
     ${dmin != null ? ' · '+(dmin>0 ? dmin+' min late' : dmin<0 ? (-dmin)+' min early' : 'on time') : ''}<br>
     ${t.speed_kmh ?? '?'} km/h${occ ? ' · '+esc(occ) : ''}
     ${t.fix_age_s != null ? ' · fix '+t.fix_age_s+'s ago' : ''}</small>
+    ${t.unit ? `<button type="button" class="btn ghost ride-popup" data-unit="${esc(t.unit)}">I'm on this train</button>` : ''}
     ${reportBlock(t.unit)}</div>`;
 }
 
@@ -2588,6 +2612,8 @@ function reportBlock(unit) {
 document.addEventListener('click', e => {
   const t = e.target;
   if (!t.closest) return;
+  const ride = t.closest('.ride-popup');
+  if (ride) { openRide(); return; }
   const b = t.closest('.fbopen');
   if (b) { openForm(b.dataset.unit); return; }
   const l = t.closest('.loglink');
@@ -4189,65 +4215,50 @@ async function requestLeaderboard() {
   } catch (e) { el.textContent = ''; }
 }
 
+let AUTH = {authenticated:false, username:null, needs_username:false, rides:0, rank:null};
+let AUTH_OPENER = null;
+let RIDE_WATCH = null, RIDE_TIMER = null, RIDE_SAMPLES = [], RIDE_STARTED = 0, RIDE_TOKEN = null;
+function accountLabel() { return AUTH.authenticated && AUTH.username ? AUTH.username : 'Account'; }
+function updateAccountLabels() {
+  const a = document.getElementById('accountbtn'); if (a) a.textContent = accountLabel();
+  const r = document.getElementById('ridebtn'); if (r) r.hidden = !AUTH.authenticated;
+}
 async function refreshFleetAuth() {
-  try {
-    const d = await (await fetch('/api/auth/me', {cache:'no-store'})).json();
-    const signed = !!d.authenticated;
-    FLEET_AUTHENTICATED = signed;
-    document.getElementById('flemail').hidden = signed;
-    document.getElementById('flusername').hidden = signed;
-    document.getElementById('flsignin').hidden = signed;
-    document.getElementById('fllogout').hidden = !signed;
-    if (!signed) document.getElementById('flprogress').textContent = 'Sign in to see your verified progress';
-  } catch (e) {}
+  try { AUTH = await (await fetch('/api/auth/me', {cache:'no-store'})).json(); }
+  catch (e) { AUTH = {authenticated:false, username:null, needs_username:false, rides:0, rank:null}; }
+  FLEET_AUTHENTICATED = !!AUTH.authenticated; updateAccountLabels();
+  const link = document.getElementById('flaccountlink'); if (link) link.hidden = FLEET_AUTHENTICATED;
+  if (!FLEET_AUTHENTICATED) { const p=document.getElementById('flprogress'); if(p) p.textContent='Sign in to track rides'; }
+  renderFleetProgress();
 }
 async function redeemMagicFragment() {
-  const hash = location.hash.replace(/^#/, '');
-  const params = new URLSearchParams(hash);
-  const token = params.get('auth-token');
+  const hash = location.hash.replace(/^#/, ''), token = new URLSearchParams(hash).get('auth-token');
   if (!token) return;
   history.replaceState(null, '', location.pathname + location.search);
-  try {
-    const r = await fetch('/api/auth/consume', {method:'POST', headers:{'Content-Type':'application/json'},
-      cache:'no-store', body:JSON.stringify({token})});
-    const d = await r.json();
-    alert(r.ok ? 'Signed in.' : (d.error || 'This sign-in link is invalid or expired.'));
-    await refreshFleetAuth();
-  } catch (e) { alert('Could not redeem the sign-in link.'); }
+  try { const r=await fetch('/api/auth/consume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});
+    if (!r.ok) throw new Error('This sign-in link is invalid or expired.'); await refreshFleetAuth(); openAccount();
+  } catch(e) { openAccount(e.message || 'Could not redeem the sign-in link.'); }
 }
-async function requestSignIn() {
-  const email = document.getElementById('flemail').value;
-  const username = document.getElementById('flusername').value;
-  const r = await fetch('/api/auth/request', {method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({email, username})});
-  const d = await r.json();
-  alert(d.message || d.error || 'Could not request sign-in link.');
+function accountView(message='') {
+  const b=document.getElementById('accountbody'); if(!b) return;
+  if (!AUTH.authenticated) b.innerHTML=`<p>${message || 'Sign in to track verified rides.'}</p><label for="acemail">Email address</label><input id="acemail" type="email" autocomplete="email"><button class="btn primary" id="acsend" type="button">Email me a sign-in link</button><div id="acstatus" aria-live="polite"></div>`;
+  else if (AUTH.needs_username) b.innerHTML=`<p>Choose your public name</p><p class="hint">It shows on the public leaderboard.</p><label for="acname">Public name</label><input id="acname" type="text" autocomplete="nickname" placeholder="your-name"><div class="account-error" id="acerr" aria-live="polite"></div><button class="btn primary" id="acsave" type="button">Save name</button>`;
+  else b.innerHTML=`<p><strong>${esc(AUTH.username || '')}</strong></p><p>${AUTH.rides|0} verified rides${AUTH.rank ? ' · rank #'+(AUTH.rank|0) : ''}</p><button class="btn primary" id="acride" type="button">I'm on a train</button><button class="btn ghost" id="acleader" type="button">View leaderboard</button><button class="btn" id="aclogout" type="button">Sign out</button>`;
+  const send=document.getElementById('acsend'); if(send) send.onclick=async()=>{const r=await fetch('/api/auth/request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('acemail').value})}); const d=await r.json(); document.getElementById('acstatus').textContent=d.message || 'Check your email — the link works once and expires in 15 minutes. Check your spam folder.';};
+  const save=document.getElementById('acsave'); if(save) save.onclick=async()=>{const r=await fetch('/api/auth/username',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.getElementById('acname').value})}); const d=await r.json(); if(!r.ok || !d.ok){document.getElementById('acerr').textContent=d.message || d.error || 'Choose another name.'; return;} await refreshFleetAuth(); accountView();};
+  const ride=document.getElementById('acride'); if(ride) ride.onclick=()=>openRide();
+  const lead=document.getElementById('acleader'); if(lead) lead.onclick=()=>{closeAccount();openFleet();};
+  const out=document.getElementById('aclogout'); if(out) out.onclick=async()=>{await fetch('/api/auth/logout',{method:'POST'}); await refreshFleetAuth(); accountView();};
 }
-
-async function verifyRide(sn) {
-  if (!navigator.geolocation) { alert('This browser does not provide GPS.'); return; }
-  const samples = [];
-  const started = Date.now();
-  const button = document.getElementById('furidden');
-  if (button) { button.disabled = true; button.textContent = 'Checking GPS…'; }
-  await new Promise(resolve => {
-    const watch = navigator.geolocation.watchPosition(p => {
-      samples.push({lat:p.coords.latitude, lon:p.coords.longitude,
-        accuracy:p.coords.accuracy, speed:p.coords.speed, heading:p.coords.heading,
-        timestamp:p.timestamp});
-      if (Date.now() - started >= 31000) { navigator.geolocation.clearWatch(watch); resolve(); }
-    }, () => { navigator.geolocation.clearWatch(watch); resolve(); },
-    {enableHighAccuracy:true, maximumAge:0, timeout:10000});
-  });
-  try {
-    const r = await fetch('/api/fleet/' + encodeURIComponent(sn) + '/ride', {
-      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({samples})});
-    const d = await r.json();
-    if (!r.ok) alert(d.error || 'Ride could not be verified.');
-    else { RIDDEN_REMOTE.add(String(sn)); await requestFleetProgress(); }
-  } catch (e) { alert('Ride verification could not reach the server.'); }
-  if (button) { button.disabled = false; fuRender(); }
-}
+function openAccount(message='') { if(window.closeMenu)window.closeMenu(); AUTH_OPENER=document.activeElement; document.getElementById('accountwrap').classList.add('on'); accountView(message); document.getElementById('accountclose').focus(); }
+function closeAccount(){document.getElementById('accountwrap').classList.remove('on'); if(AUTH_OPENER&&AUTH_OPENER.focus)AUTH_OPENER.focus();}
+function rideStatus(text){const b=document.getElementById('ridebody'); if(b)b.innerHTML=text;}
+function stopRide(){if(RIDE_WATCH!=null){navigator.geolocation.clearWatch(RIDE_WATCH);RIDE_WATCH=null;}if(RIDE_TIMER){clearInterval(RIDE_TIMER);RIDE_TIMER=null;}}
+function openRide(){if(!AUTH.authenticated){openAccount();return;} if(window.closeMenu)window.closeMenu(); document.getElementById('ridewrap').classList.add('on'); rideStatus('<p>We use your location once to match the train. Coordinates are not stored.</p><button class="btn primary" id="ridstart" type="button">Start matching</button><button class="btn" id="ridcancel" type="button">Cancel</button>'); document.getElementById('ridstart').onclick=startRide; document.getElementById('ridcancel').onclick=closeRide; document.getElementById('rideclose').focus();}
+function closeRide(){stopRide();document.getElementById('ridewrap').classList.remove('on');}
+function startRide(){if(!navigator.geolocation){rideStatus('<p class="account-error">This browser does not provide location.</p><button id="ridretry" class="btn">Try again</button>');return;} RIDE_SAMPLES=[];RIDE_STARTED=Date.now(); rideStatus('<div class="ride-progress"><b>Matching your train…</b><div id="ridprogress">0 / 60 seconds · 0 samples</div><div id="ridaccuracy"></div></div><p>Keep this open while you travel. You can cancel anytime.</p><button id="ridcancel" class="btn">Cancel</button>'); document.getElementById('ridcancel').onclick=closeRide; const min=location.search.includes('test=1')&&window.__RIDE_MIN_S!=null?window.__RIDE_MIN_S:60; RIDE_WATCH=navigator.geolocation.watchPosition(p=>{RIDE_SAMPLES.push({lat:p.coords.latitude,lon:p.coords.longitude,accuracy:p.coords.accuracy,speed:p.coords.speed,heading:p.coords.heading,timestamp:p.timestamp}); const elapsed=Math.min(min,Math.floor((Date.now()-RIDE_STARTED)/1000)); const pr=document.getElementById('ridprogress');if(pr)pr.textContent=`${elapsed} / ${min} seconds · ${RIDE_SAMPLES.length} samples`;const ac=document.getElementById('ridaccuracy');if(ac)ac.textContent=`Current accuracy: ${Math.round(p.coords.accuracy)} m`;if(Date.now()-RIDE_STARTED>=min*1000)finishRide();},e=>{stopRide();rideStatus(`<p class="account-error">${e.code===1?'Location permission was denied.':'Location is temporarily unavailable.'}</p><button id="ridretry" class="btn">Try again</button>`);document.getElementById('ridretry').onclick=startRide;},{enableHighAccuracy:true,maximumAge:0,timeout:10000}); RIDE_TIMER=setInterval(()=>{const pr=document.getElementById('ridprogress');if(pr)pr.textContent=`${Math.min(min,Math.floor((Date.now()-RIDE_STARTED)/1000))} / ${min} seconds · ${RIDE_SAMPLES.length} samples`;},250);}
+async function finishRide(){stopRide();rideStatus('<p>Checking your ride…</p>');try{const r=await fetch('/api/ride/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({samples:RIDE_SAMPLES})});const d=await r.json();if(!r.ok||!d.ok){rideStatus(`<p class="account-error">${esc(d.message||'Ride could not be matched.')}</p><button id="ridretry" class="btn">Try again</button>`);document.getElementById('ridretry').onclick=startRide;return;}RIDE_TOKEN=d.token;const cs=d.candidates||[];rideStatus(`<p>${cs.length===1?'You\'re on '+esc(cs[0].unit_label||'this train'):'Which train are you on?'}</p>${cs.map(c=>`<button class="ride-candidate btn" data-set="${esc(c.set_no)}">${esc(c.unit_label||('Set '+c.set_no))}${c.destination?' to '+esc(c.destination):''}</button>`).join('')}`);document.querySelectorAll('.ride-candidate').forEach(x=>x.onclick=()=>confirmRide(x.dataset.set));}catch(e){rideStatus('<p class="account-error">Could not reach the ride service.</p><button id="ridretry" class="btn">Try again</button>');document.getElementById('ridretry').onclick=startRide;}}
+async function confirmRide(sn){const r=await fetch('/api/ride/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:RIDE_TOKEN,set_no:sn})});const d=await r.json();if(r.ok&&d.ok){RIDDEN_REMOTE.add(String(sn));AUTH.rides=d.rides||AUTH.rides;rideStatus(`<p>${d.already_ridden?'Already counted':'Ride recorded'} — ${AUTH.rides} sets ridden</p><button class="btn" id="ridclose">Close</button>`);document.getElementById('ridclose').onclick=closeRide;accountView();renderFleetProgress();}else rideStatus(`<p class="account-error">${esc(d.message||'Could not record ride.')}</p>`);}
 
 function flRow(u) {
   const live = u.live;
@@ -4387,6 +4398,13 @@ function closeFleet() {
   if (sign) sign.addEventListener('click', requestSignIn);
   const logout = document.getElementById('fllogout');
   if (logout) logout.addEventListener('click', async () => { await fetch('/api/auth/logout', {method:'POST'}); await refreshFleetAuth(); });
+  const ab = document.getElementById('accountbtn'); if (ab) ab.addEventListener('click', openAccount);
+  const rb = document.getElementById('ridebtn'); if (rb) rb.addEventListener('click', openRide);
+  const al = document.getElementById('flaccountlink'); if (al) al.addEventListener('click', openAccount);
+  document.getElementById('accountclose').addEventListener('click', closeAccount);
+  document.getElementById('rideclose').addEventListener('click', closeRide);
+  document.getElementById('accountwrap').addEventListener('click', e => { if(e.target.id==='accountwrap')closeAccount(); });
+  document.getElementById('ridewrap').addEventListener('click', e => { if(e.target.id==='ridewrap')closeRide(); });
   refreshFleetAuth();
   redeemMagicFragment();
   const q = document.getElementById('flq');
@@ -4398,6 +4416,8 @@ function closeFleet() {
     if (e.target.id === 'flwrap') closeFleet();
   });
   document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && document.getElementById('ridewrap').classList.contains('on')) { closeRide(); return; }
+    if (e.key === 'Escape' && document.getElementById('accountwrap').classList.contains('on')) { closeAccount(); return; }
     if (e.key === 'Escape' && wrap && wrap.classList.contains('on')) closeFleet();
   });
   // A row OPENS the unit's detail panel. It used to fly the map to the set,
@@ -4459,14 +4479,7 @@ function fuRender() {
   }
   const setNo = String(d.set_no || '').trim();
   const ridden = validSetNo(setNo) && riddenUnits().has(setNo);
-  if (riddenButton) {
-    riddenButton.hidden = !validSetNo(setNo);
-    riddenButton.disabled = ridden;
-    riddenButton.textContent = ridden ? 'Verified ride' : 'Verify ride with GPS';
-    riddenButton.setAttribute('aria-pressed', ridden ? 'true' : 'false');
-    riddenButton.setAttribute('aria-label', ridden
-      ? `AM ${setNo} has a verified ride` : `Verify riding AM ${setNo} with GPS for 30 seconds`);
-  }
+  if (riddenButton) riddenButton.hidden = true;
   document.getElementById('futitle').textContent = (d.unit || ('AM ' + d.set_no)) + (d.name ? ' \u00b7 ' + d.name : '');
   note.textContent = d.note || '';
   note.hidden = !d.note;
@@ -4625,10 +4638,7 @@ function closeUnit() {
   const wrap = document.getElementById('fuwrap');
   if (!wrap) return;
   document.getElementById('fuclose').addEventListener('click', closeUnit);
-  document.getElementById('furidden').addEventListener('click', () => {
-    if (!FUNIT || !validSetNo(FUNIT.set_no)) return;
-    verifyRide(FUNIT.set_no);
-  });
+  document.getElementById('furidden').addEventListener('click', openRide);
   document.getElementById('fumap').addEventListener('click', () => {
     const sn = FUNIT && FUNIT.set_no;
     closeUnit();
