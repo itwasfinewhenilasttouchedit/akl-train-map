@@ -78,7 +78,8 @@ jobs:
         run: |
           python -m py_compile \
             src/server.py src/live.py src/alerts.py \
-            src/feedback.py src/consist_at.py src/board.py
+            src/feedback.py src/consist_at.py src/board.py \
+            src/auth.py
 
       - name: Static gates
         # Brace/tag balance, no CJK, no Google-font host in live rules, and the
@@ -121,6 +122,8 @@ jobs:
           # row, and any gap must be explained on screen. Extracts the real
           # histNote() from index.html and runs it under node.
           python src/test_histnote.py
+          python src/test_auth_fleet.py
+          python src/test_auth_smtp.py
           # Every GET route must also answer HEAD. FastAPI's @app.get does not
           # add HEAD (Starlette's own Route does), and a crawler HEADing
           # /sitemap.xml got a 405 in production while GET returned 200.

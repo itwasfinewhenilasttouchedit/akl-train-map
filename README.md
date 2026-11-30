@@ -16,7 +16,66 @@ PORT=9000 ./run.sh       # different port
 First run downloads AT's GTFS feed (~32 MB) and builds the rail geometry.
 Thereafter it starts in a second; geometry auto-rebuilds weekly.
 
+## Fleet accounts and verified rides
+
+Fleet progress is stored per account after an explicit browser GPS verification,
+not by manual marking. The browser collects at least 30 seconds of samples; the
+server requires a fresh live unit position, <=75 m co-location, <=50 m reported
+accuracy, movement >=2 m/s, speed within max(3 m/s, 25%), heading within 25
+degrees, and sample gaps <=10 seconds. GPS is proximity evidence and can be
+spoofed; raw coordinates are discarded after the decision.
+
+Magic-link email delivery requires deployment-only `FLEET_SMTP_HOST`,
+`FLEET_SMTP_PORT`, `FLEET_SMTP_TLS_MODE`, `FLEET_SMTP_FROM`,
+`FLEET_SMTP_USER`, and `FLEET_SMTP_PASSWORD`. `FLEET_SMTP_TLS_MODE` must be
+explicitly `starttls` for a generic SMTP server that supports STARTTLS, or
+`implicit_tls` for an SMTP server whose TLS starts on connect. The mode is never
+inferred from the hostname or port. Set `FLEET_OWNER_EMAIL` out of Git to
+authorize the reserved `@TheHoki` username. The public Fleet leaderboard
+exposes only canonical usernames and verified distinct-set counts, plus the
+signed-in user's rank.
+
+### Cloudflare Email Service SMTP
+
+Cloudflare Email Service SMTP uses these nonsecret connection settings:
+
+```text
+FLEET_SMTP_HOST=smtp.mx.cloudflare.net
+FLEET_SMTP_PORT=465
+FLEET_SMTP_TLS_MODE=implicit_tls
+FLEET_SMTP_USER=api_token
+```
+
+It does **not** support STARTTLS. The password is a scoped Cloudflare API token;
+provide it to the deployment only as `FLEET_SMTP_PASSWORD` (never commit or
+print its value).
+
+Before deploying, in the Cloudflare dashboard:
+
+1. In the Cloudflare dashboard, open **Email → Email Sending**, onboard the
+   sending domain, and publish/verify the DNS records Cloudflare gives you.
+   Use an address on that onboarded domain for `FLEET_SMTP_FROM`.
+2. Open **My Profile → API Tokens → Create Token**. Create a custom token with
+   the account permission **Email Sending: Edit**, scoped to the intended
+   account; do not use a global API key or an unrelated zone-edit token.
+3. Store the resulting token as the deployment secret variable
+   `FLEET_SMTP_PASSWORD`, and set the four nonsecret settings above. Send a
+   test magic link through the application; do not test by enabling STARTTLS.
+
+The token is the only secret in this configuration; this repository does not
+create, store, or configure it.
+
+Links carry the one-time token in the URL fragment (`/#auth-token=...`), never
+in a GET query. The browser removes the fragment and redeems it with a no-store
+POST; tokens remain single-use and expire after `FLEET_MAGIC_LINK_TTL`.
+Authentication requests return the same generic response for valid and unknown
+accounts. Persistent SQLite limits apply to link requests, redemption attempts,
+and ride submissions. Forwarded client-IP headers are trusted only when the
+peer is in `FLEET_TRUSTED_PROXY_CIDRS`; leave it empty unless the proxy network
+is known.
+
 ## What it shows
+
 
 - Every live train at its **actual GPS position**, rotated to its real heading.
 - The **unit number** of each train (AMP 973), in the list and in the popup.

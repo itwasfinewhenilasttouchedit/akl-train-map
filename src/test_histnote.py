@@ -64,8 +64,53 @@ def build_summary():
     return f, f.summary(live_trips=set()), tmp
 
 
+def check_ridden_tracker():
+    """Run the shipped server-backed Fleet progress code with browser doubles."""
+    node = shutil.which("node")
+    if not node:
+        print("  (node not found -- skipping the ridden tracker checks)")
+        return
+    src = open(HTML).read()
+    start = src.index("let FLEET = null;")
+    end = src.index("function flRow", start)
+    tracker = src[start:end]
+    js = """
+const progress = {textContent: ''};
+const document = {getElementById: id => id === 'flprogress' ? progress : null};
+const esc = x => String(x);
+const trackerHasLocalStorage = typeof localStorage !== 'undefined';
+let progressCalls = 0;
+const fetch = async () => { progressCalls++; return {ok:true,
+  json:async () => ({authenticated:true, set_nos:[701,702]})}; };
+%s
+FLEET = {units: [{set_no:701}, {set_no:702}, {set_no:0}, {unit:'AMP 703'}]};
+renderFleetProgress();
+const initial = progress.textContent;
+requestFleetProgress().then(async () => {
+  const unauthenticated = progress.textContent;
+  FLEET_AUTHENTICATED = true;
+  await requestFleetProgress();
+  console.log(JSON.stringify({initial, unauthenticated, refreshed: progress.textContent,
+    progressCalls, hasLocalStorage: trackerHasLocalStorage}));
+}).catch(e => { console.error(e); process.exit(1); });
+""" % tracker
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+        f.write(js)
+        path = f.name
+    try:
+        result = subprocess.run([node, path], capture_output=True, text=True)
+    finally:
+        os.unlink(path)
+    want = {"initial": "0 / 2 units ridden", "unauthenticated": "0 / 2 units ridden",
+            "refreshed": "2 / 2 units ridden", "progressCalls": 1,
+            "hasLocalStorage": False}
+    got = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
+    check("ridden tracker uses authenticated account progress", got, want)
+
+
 def main():
     f, summary, tmp = build_summary()
+    check_ridden_tracker()
 
     # --- backend half: every row must be attributable to exactly one bucket ---
     for sn, v in summary.items():
