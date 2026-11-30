@@ -892,12 +892,19 @@ def _record_position_history(data: dict) -> None:
         sets = [int(x) for x in service.get("set_nos", []) if str(x).isdigit()]
         if not sets or lead.get("lat") is None or lead.get("lon") is None:
             continue
-        item = {"feed_ts": now, "lat": float(lead["lat"]), "lon": float(lead["lon"]),
+        try:
+            fix_age = min(120.0, max(0.0, float(lead.get("fix_age_s", 0))))
+        except (TypeError, ValueError, OverflowError):
+            fix_age = 0.0
+        item = {"feed_ts": now - fix_age, "lat": float(lead["lat"]), "lon": float(lead["lon"]),
                 "speed_kmh": lead.get("speed_kmh"), "bearing": lead.get("bearing"),
                 "line": lead.get("line"), "destination": lead.get("dest") or lead.get("to"),
-                "consist": sets}
+                "consist": sets, "units": list(service.get("units") or [])}
         for sn in sets:
-            _POSITION_HISTORY.setdefault(sn, []).append(item)
+            history = _POSITION_HISTORY.setdefault(sn, [])
+            if not history or history[-1]["feed_ts"] != item["feed_ts"]:
+                history.append(item)
+            _POSITION_HISTORY[sn] = history[-60:]
     cutoff = now - 900
     for sn in list(_POSITION_HISTORY):
         _POSITION_HISTORY[sn] = [x for x in _POSITION_HISTORY[sn] if x["feed_ts"] >= cutoff]
@@ -924,12 +931,37 @@ def _parse_samples(body) -> list[dict]:
 def _interpolate(hist: list[dict], ts: float) -> dict | None:
     if not hist: return None
     hist = sorted(hist, key=lambda x: x["feed_ts"])
-    if ts <= hist[0]["feed_ts"]: return hist[0]
-    if ts >= hist[-1]["feed_ts"]: return hist[-1]
+    def project(point, seconds, velocity_points):
+        speed = point.get("speed_kmh")
+        bearing = point.get("bearing")
+        try:
+            speed = float(speed); bearing = float(bearing)
+            if not (_finite_gps_values(speed, bearing) and speed >= 0): raise ValueError
+            mps = speed / 3.6
+        except (TypeError, ValueError, OverflowError):
+            if not velocity_points: return None
+            a, b = velocity_points
+            dt = b["feed_ts"] - a["feed_ts"]
+            if dt <= 0: return None
+            dy = (b["lat"] - a["lat"]) * 111_320.0
+            dx = (b["lon"] - a["lon"]) * 111_320.0 * math.cos(math.radians(a["lat"]))
+            mps = math.hypot(dx, dy) / dt
+            bearing = math.degrees(math.atan2(dx, dy)) % 360.0
+        distance = mps * seconds
+        lat = point["lat"] + distance * math.cos(math.radians(bearing)) / 111_320.0
+        cos_lat = max(0.1, abs(math.cos(math.radians(point["lat"]))))
+        lon = point["lon"] + distance * math.sin(math.radians(bearing)) / (111_320.0 * cos_lat)
+        return {**point, "lat": lat, "lon": lon, "_extrapolated_s": abs(seconds), "_speed_mps": mps}
+    if ts < hist[0]["feed_ts"]:
+        seconds = hist[0]["feed_ts"] - ts
+        return project(hist[0], -seconds, hist[:2]) if seconds <= 90 else None
+    if ts > hist[-1]["feed_ts"]:
+        seconds = ts - hist[-1]["feed_ts"]
+        return project(hist[-1], seconds, hist[-2:]) if seconds <= 90 else None
     for a, b in zip(hist, hist[1:]):
         if a["feed_ts"] <= ts <= b["feed_ts"]:
             f = (ts-a["feed_ts"]) / max(0.001, b["feed_ts"]-a["feed_ts"])
-            return {**a, "lat": a["lat"]+(b["lat"]-a["lat"])*f, "lon": a["lon"]+(b["lon"]-a["lon"])*f}
+            return {**a, "lat": a["lat"]+(b["lat"]-a["lat"])*f, "lon": a["lon"]+(b["lon"]-a["lon"])*f, "_extrapolated_s": 0.0}
     return None
 
 
@@ -944,19 +976,36 @@ def _match(samples: list[dict], restricted: int | None = None) -> tuple[str, lis
     candidates = []
     for sn, hist in _POSITION_HISTORY.items():
         if restricted is not None and sn != restricted: continue
+        if not any(samples[0]["timestamp"] - 60 <= p["feed_ts"] <= samples[-1]["timestamp"] + 60 for p in hist):
+            continue
         hits = 0; distances = []
         for s in samples:
             p = _interpolate(hist, s["timestamp"])
             if p is not None:
                 d = _distance_m(s["lat"], s["lon"], p["lat"], p["lon"])
                 distances.append(d)
-                hits += d <= 75 + s["accuracy"]
-        if hits / len(samples) >= .8:
+                extra = min(250.0, 0.15 * p.get("_extrapolated_s", 0.0) * p.get("_speed_mps", 0.0))
+                hits += d <= 75 + s["accuracy"] + extra
+        ratio = hits / len(samples)
+        if ratio >= .8:
             p = hist[-1]
-            candidates.append({"set_no": sn, "unit_label": f"AM {sn}", "line": p.get("line"),
-                               "destination": p.get("destination"),
-                               "coupled_with": [x for x in p.get("consist", []) if x != sn]})
-    return ("ok", candidates) if candidates else ("no_train_nearby", [])
+            consist = p.get("consist", [sn])
+            units = p.get("units", [])
+            label = next((units[i] for i, x in enumerate(consist) if x == sn and i < len(units)), None)
+            candidates.append({"set_no": sn, "unit_label": label or f"AMP {sn}", "line": p.get("line"),
+                               "destination": p.get("destination"), "coupled_with": [x for x in consist if x != sn],
+                               "match": {"ratio": round(ratio, 2)}, "_mean": sum(distances) / len(distances) if distances else float("inf"),
+                               "_order": consist.index(sn) if sn in consist else 0, "_group": tuple(consist)})
+    if not candidates: return "no_train_nearby", []
+    groups = {}
+    for candidate in candidates:
+        groups.setdefault(candidate["_group"], []).append(candidate)
+    ordered = []
+    for group in sorted(groups.values(), key=lambda g: (-g[0]["match"]["ratio"], g[0]["_mean"])):
+        ordered.extend(sorted(group, key=lambda x: x["_order"]))
+    for candidate in ordered:
+        candidate.pop("_mean", None); candidate.pop("_order", None); candidate.pop("_group", None)
+    return "ok", ordered
 
 
 _REASONS = {"too_short":"ride must cover at least 45 seconds", "gaps":"location samples have gaps over 15 seconds",
@@ -988,7 +1037,13 @@ async def api_ride_verify(request: Request) -> JSONResponse:
 async def api_ride_confirm(request: Request) -> JSONResponse:
     user = _fleet_user(request)
     if not user: return JSONResponse({"ok":False,"reason":"not_signed_in","message":"sign in required"}, status_code=401)
-    body = await request.json(); key = auth._hash(body.get("token", "")); rec = _RIDE_TOKENS.pop(key, None)
+    try:
+        body = await request.json()
+    except (TypeError, ValueError, json.JSONDecodeError):
+        body = None
+    if not isinstance(body, dict) or not body.get("token"):
+        return JSONResponse({"ok":False,"reason":"invalid_token","message":"verification token is invalid or expired"}, status_code=400)
+    key = auth._hash(body["token"]); rec = _RIDE_TOKENS.pop(key, None)
     if not rec or rec["expires"] < time.time() or rec["user_id"] != user["id"]: return JSONResponse({"ok":False,"reason":"invalid_token","message":"verification token is invalid or expired"}, status_code=400)
     try: sn = int(body["set_no"])
     except (KeyError, TypeError, ValueError): return JSONResponse({"ok":False,"reason":"set_not_allowed","message":"that set was not a candidate"}, status_code=400)
