@@ -636,12 +636,14 @@ async def api_fleet_leaderboard(request: Request, limit: int = 20) -> JSONRespon
           COUNT(DISTINCT r.set_no) AS count FROM fleet_user u
           LEFT JOIN fleet_ride r ON r.user_id=u.id WHERE u.username IS NOT NULL GROUP BY u.id
           ORDER BY count DESC, u.username_cf ASC""").fetchall()
-    top = [{"username": r["username"], "count": int(r["count"])} for r in rows]
+    top = [{"username": r["username"], "count": int(r["count"]),
+            "owner": r["username"].casefold() == auth.OWNER_USERNAME.casefold()} for r in rows]
     mine = None
     if user:
         for rank, r in enumerate(all_rows, 1):
             if r["id"] == user["id"]:
-                mine = {"rank": rank, "username": r["username"], "count": int(r["count"])}
+                mine = {"rank": rank, "username": r["username"], "count": int(r["count"]),
+                        "owner": r["username"].casefold() == auth.OWNER_USERNAME.casefold()}
                 break
     return JSONResponse({"entries": [{"rank": i + 1, **e} for i, e in enumerate(top)],
                          "me": mine})
@@ -823,7 +825,7 @@ async def api_auth_me(request: Request) -> JSONResponse:
     user = _fleet_user(request)
     if not user:
         return JSONResponse({"authenticated": False, "username": None,
-                             "needs_username": False, "rides": 0, "rank": None})
+                             "needs_username": False, "rides": 0, "rank": None, "owner": False})
     with auth._conn() as c:
         rides = c.execute("SELECT COUNT(DISTINCT set_no) FROM fleet_ride WHERE user_id=?", (user["id"],)).fetchone()[0]
         ranked = c.execute("""SELECT u.id, COUNT(DISTINCT r.set_no) n FROM fleet_user u
@@ -831,7 +833,19 @@ async def api_auth_me(request: Request) -> JSONResponse:
           GROUP BY u.id ORDER BY n DESC, u.username_cf ASC""").fetchall()
     rank = next((i for i, r in enumerate(ranked, 1) if r["id"] == user["id"]), None) if user["username"] else None
     return JSONResponse({"authenticated": True, "username": user["username"],
-                         "needs_username": not bool(user["username"]), "rides": int(rides), "rank": rank})
+                         "needs_username": not bool(user["username"]), "rides": int(rides), "rank": rank,
+                         "owner": bool(user["username"] and user["username"].casefold() == auth.OWNER_USERNAME.casefold())})
+
+
+@app.get("/api/auth/rides")
+async def api_auth_rides(request: Request) -> JSONResponse:
+    """The signed-in user's last ten verified rides; never coordinates."""
+    user = _fleet_user(request)
+    if not user:
+        return JSONResponse({"authenticated": False, "rides": []}, status_code=401)
+    with auth._conn() as c:
+        rows = c.execute("SELECT set_no, verified_at FROM fleet_ride WHERE user_id=? ORDER BY verified_at DESC LIMIT 10", (user["id"],)).fetchall()
+    return JSONResponse({"authenticated": True, "rides": [{"set_no": int(r["set_no"]), "created_at": int(r["verified_at"])} for r in rows]})
 
 
 @app.post("/api/auth/username")
@@ -967,11 +981,11 @@ def _interpolate(hist: list[dict], ts: float) -> dict | None:
 
 def _match(samples: list[dict], restricted: int | None = None) -> tuple[str, list[dict]]:
     span = samples[-1]["timestamp"] - samples[0]["timestamp"]
-    if span < 45: return "too_short", []
+    if span < 15: return "too_short", []
     if any(b["timestamp"]-a["timestamp"] > 15 for a,b in zip(samples, samples[1:])): return "gaps", []
     if sorted(s["accuracy"] for s in samples)[len(samples)//2] > 50: return "poor_accuracy", []
     net = _distance_m(samples[0]["lat"], samples[0]["lon"], samples[-1]["lat"], samples[-1]["lon"])
-    if net < 150: return "not_moving", []
+    if net < 100: return "not_moving", []
     if not _POSITION_HISTORY: return "no_live_data", []
     candidates = []
     for sn, hist in _POSITION_HISTORY.items():
@@ -988,13 +1002,16 @@ def _match(samples: list[dict], restricted: int | None = None) -> tuple[str, lis
                 hits += d <= 75 + s["accuracy"] + extra
         ratio = hits / len(samples)
         if ratio >= .8:
+            mean_distance = sum(distances) / len(distances) if distances else float("inf")
+            if span < 30 and not (mean_distance < 60 and hits >= 6):
+                continue
             p = hist[-1]
             consist = p.get("consist", [sn])
             units = p.get("units", [])
             label = next((units[i] for i, x in enumerate(consist) if x == sn and i < len(units)), None)
             candidates.append({"set_no": sn, "unit_label": label or f"AMP {sn}", "line": p.get("line"),
                                "destination": p.get("destination"), "coupled_with": [x for x in consist if x != sn],
-                               "match": {"ratio": round(ratio, 2)}, "_mean": sum(distances) / len(distances) if distances else float("inf"),
+                               "match": {"ratio": round(ratio, 2)}, "_mean": mean_distance,
                                "_order": consist.index(sn) if sn in consist else 0, "_group": tuple(consist)})
     if not candidates: return "no_train_nearby", []
     groups = {}
@@ -1016,13 +1033,21 @@ _REASONS = {"too_short":"ride must cover at least 45 seconds", "gaps":"location 
 async def _verify(request: Request, restricted: int | None = None) -> JSONResponse:
     user = _fleet_user(request)
     if not user: return JSONResponse({"ok":False,"reason":"not_signed_in","message":"sign in required"}, status_code=401)
-    if not auth.allow_rate("ride-user:" + str(user["id"]), 20, 3600): return JSONResponse({"ok":False,"reason":"rate_limited","message":"too many ride submissions, try later"}, status_code=429)
-    try: samples = _parse_samples(await request.json())
+    try: body = await request.json()
+    except (TypeError, ValueError, json.JSONDecodeError): body = {}
+    final = bool(body.get("final", True)) if isinstance(body, dict) else True
+    bucket = "ride-user:" + str(user["id"]) if final else "ride-probe:" + str(user["id"])
+    limit = 20 if final else 240
+    if not auth.allow_rate(bucket, limit, 3600): return JSONResponse({"ok":False,"reason":"rate_limited","message":"too many ride submissions, try later"}, status_code=429)
+    try: samples = _parse_samples(body)
     except (TypeError, KeyError, ValueError, OverflowError) as exc:
         reason = str(exc) if str(exc) in {"too_short", "poor_accuracy"} else "poor_accuracy"
         return JSONResponse({"ok":False,"reason":reason,"message":_REASONS.get(reason, "invalid location samples")}, status_code=400)
     reason, candidates = _match(samples, restricted)
-    if reason != "ok": return JSONResponse({"ok":False,"reason":reason,"message":_REASONS[reason]}, status_code=400)
+    if reason != "ok":
+        if not final and reason in {"too_short", "not_moving", "no_train_nearby"}:
+            return JSONResponse({"ok":False,"reason":"need_more","underlying":reason,"message":"keep moving — usually 15–30 seconds"})
+        return JSONResponse({"ok":False,"reason":reason,"message":_REASONS[reason]}, status_code=400)
     raw = secrets.token_urlsafe(32)
     _RIDE_TOKENS[auth._hash(raw)] = {"user_id": user["id"], "sets": {x["set_no"] for x in candidates}, "start": samples[0]["timestamp"], "end": samples[-1]["timestamp"], "expires": time.time()+600, "samples": len(samples), "max_accuracy": max(s["accuracy"] for s in samples)}
     return JSONResponse({"ok":True,"token":raw,"candidates":candidates})
