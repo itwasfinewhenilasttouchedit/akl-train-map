@@ -2156,8 +2156,10 @@ function refreshFlags() {
   for (const m of markers.values()) {
     const t = m._t;
     if (!t) continue;
-    m.setIcon(icon(t.colour, t.bearing, t.in_service === false, t.moving,
-                   flagFor(t.unit)));
+    const flag = markerFlag(t);
+    m.setIcon(icon(t.colour, t.bearing, t.in_service === false, t.moving, flag));
+    m.setZIndexOffset((t.in_service === false ? 200 : 400) +
+                      (hasFault(flag) ? 500 : 0));
     if (m.getPopup()) m.getPopup().setContent(popupFor(t));
   }
   // An open reports log survives this rebuild because popupFor() renders it
@@ -2204,6 +2206,14 @@ function mergeReports(lists, limit = 20) {
 }
 // True when a set has at least one report that is an actual complaint.
 // `n_neg` excludes category 'praise'; older payloads without the field fall
+// A rendered marker represents the live service, even though report storage
+// remains keyed by physical set. This keeps a partner-half fault visible on
+// the single lead marker without changing report provenance elsewhere.
+function markerFlag(t) {
+  const sn = setNo(t && t.unit);
+  return sn ? (serviceFlags(sn) || flagFor(t.unit)) : flagFor(t && t.unit);
+}
+
 // back to the total so behaviour degrades to the previous (noisier) state
 // rather than silently dropping every warning.
 function hasFault(f) {
@@ -3154,17 +3164,19 @@ async function tick() {
     let m = markers.get(t.id);
     if (m) {
       m.setLatLng([t.lat, t.lon]);
-      m.setIcon(icon(t.colour, t.bearing, oos, t.moving, flagFor(t.unit)));
+      m.setIcon(icon(t.colour, t.bearing, oos, t.moving, flag));
+      m.setZIndexOffset((oos ? 200 : 400) + (hasFault(flag) ? 500 : 0));
       m.getPopup().setContent(popup);
     } else {
       m = L.marker([t.lat, t.lon],
-            {icon:icon(t.colour, t.bearing, oos, t.moving, flagFor(t.unit)),
-             zIndexOffset: (oos ? 200 : 400) + (hasFault(flagFor(t.unit)) ? 500 : 0)})
+            {icon:icon(t.colour, t.bearing, oos, t.moving, flag),
+             zIndexOffset: (oos ? 200 : 400) + (hasFault(flag) ? 500 : 0)})
              // services draw above stabled stock; flagged units above everything,
              // so a warning is never buried under an unflagged train
             .bindPopup(popup);
       markers.set(t.id, m); trainLayer.addLayer(m);
     }
+    const flag = markerFlag(t);
     m._route = t.route; m._t = t;
   }
   for (const [id,m] of markers)
