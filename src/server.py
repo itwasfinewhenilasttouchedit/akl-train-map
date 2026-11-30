@@ -218,6 +218,7 @@ async def poller() -> None:
             STATE["fetched"] = int(time.time())
             STATE["error"] = None
             await asyncio.get_running_loop().run_in_executor(None, _annotate_consists)
+            _record_position_history(STATE["data"])
             _save_cache(STATE["data"])
             # Archive AFTER annotation so consist/order/source land in history,
             # and in the executor because SQLite writes are blocking. Failures
@@ -629,10 +630,11 @@ async def api_fleet_leaderboard(request: Request, limit: int = 20) -> JSONRespon
     with auth._conn() as c:
         rows = c.execute("""SELECT u.username, COUNT(DISTINCT r.set_no) AS count
           FROM fleet_user u JOIN fleet_ride r ON r.user_id=u.id
+          WHERE u.username IS NOT NULL
           GROUP BY u.id ORDER BY count DESC, u.username_cf ASC LIMIT ?""", (limit,)).fetchall()
         all_rows = c.execute("""SELECT u.id, u.username, u.username_cf,
           COUNT(DISTINCT r.set_no) AS count FROM fleet_user u
-          LEFT JOIN fleet_ride r ON r.user_id=u.id GROUP BY u.id
+          LEFT JOIN fleet_ride r ON r.user_id=u.id WHERE u.username IS NOT NULL GROUP BY u.id
           ORDER BY count DESC, u.username_cf ASC""").fetchall()
     top = [{"username": r["username"], "count": int(r["count"])} for r in rows]
     mine = None
@@ -754,8 +756,10 @@ async def api_fleet_unit(set_no: int) -> JSONResponse:
 _FLEET_COOKIE = "fleet_session"
 _FLEET_MAX_ACCURACY_M = float(os.environ.get("FLEET_MAX_ACCURACY_M", "50"))
 _FLEET_MAX_DISTANCE_M = float(os.environ.get("FLEET_MAX_DISTANCE_M", "75"))
-_FLEET_MIN_RIDE_S = int(os.environ.get("FLEET_MIN_RIDE_S", "30"))
-_FLEET_MAX_SAMPLE_GAP_S = int(os.environ.get("FLEET_MAX_SAMPLE_GAP_S", "10"))
+_FLEET_MIN_RIDE_S = 45
+_FLEET_MAX_SAMPLE_GAP_S = 15
+_POSITION_HISTORY: dict[int, list[dict]] = {}
+_RIDE_TOKENS: dict[str, dict] = {}
 
 
 def _fleet_user(request: Request):
@@ -769,11 +773,11 @@ async def api_auth_request(request: Request) -> JSONResponse:
                             headers={"Cache-Control": "no-store"})
     try:
         body = await request.json()
-        email, username = auth.validate_account(body.get("email"), body.get("username"))
+        email = auth.canonical_email(body.get("email"))
         if not auth.allow_rate("auth-email:" + auth._hash(email), 3, 3600):
             return JSONResponse({"error": "too many sign-in requests, try later"}, status_code=429,
                                 headers={"Cache-Control": "no-store"})
-        raw = auth.create_magic_link(email, username)
+        raw = auth.create_magic_link(email)
         auth.send_magic_link(email, raw, str(request.base_url))
     except ValueError:
         return JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
@@ -800,7 +804,8 @@ async def api_auth_consume(request: Request) -> JSONResponse:
         return JSONResponse({"error": "invalid or expired sign-in link"}, status_code=400,
                             headers={"Cache-Control": "no-store"})
     uid, session = result
-    response = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+    row = auth.user_for_session(session)
+    response = JSONResponse({"ok": True, "needs_username": not row["username"]}, headers={"Cache-Control": "no-store"})
     response.set_cookie(_FLEET_COOKIE, session, max_age=auth.SESSION_TTL,
                         httponly=True, secure=os.environ.get("FLEET_COOKIE_SECURE", "1") != "0",
                         samesite="lax", path="/")
@@ -817,8 +822,35 @@ async def auth_consume_page() -> Response:
 async def api_auth_me(request: Request) -> JSONResponse:
     user = _fleet_user(request)
     if not user:
-        return JSONResponse({"authenticated": False})
-    return JSONResponse({"authenticated": True, "username": user["username"]})
+        return JSONResponse({"authenticated": False, "username": None,
+                             "needs_username": False, "rides": 0, "rank": None})
+    with auth._conn() as c:
+        rides = c.execute("SELECT COUNT(DISTINCT set_no) FROM fleet_ride WHERE user_id=?", (user["id"],)).fetchone()[0]
+        ranked = c.execute("""SELECT u.id, COUNT(DISTINCT r.set_no) n FROM fleet_user u
+          LEFT JOIN fleet_ride r ON r.user_id=u.id WHERE u.username IS NOT NULL
+          GROUP BY u.id ORDER BY n DESC, u.username_cf ASC""").fetchall()
+    rank = next((i for i, r in enumerate(ranked, 1) if r["id"] == user["id"]), None) if user["username"] else None
+    return JSONResponse({"authenticated": True, "username": user["username"],
+                         "needs_username": not bool(user["username"]), "rides": int(rides), "rank": rank})
+
+
+@app.post("/api/auth/username")
+async def api_auth_username(request: Request) -> JSONResponse:
+    user = _fleet_user(request)
+    if not user:
+        return JSONResponse({"error": "sign in required"}, status_code=401)
+    if not auth.allow_rate("username-user:" + str(user["id"]), 5, 86400):
+        return JSONResponse({"error": "too many username changes, try later"}, status_code=429)
+    try:
+        body = await request.json()
+        name = auth.set_username(user["id"], body.get("username"))
+    except ValueError as exc:
+        msg = str(exc)
+        if "already taken" in msg: msg = "that username is already taken"
+        elif "reserved" in msg: msg = "that username is reserved"
+        else: msg = "invalid username: " + msg
+        return JSONResponse({"error": msg}, status_code=400)
+    return JSONResponse({"ok": True, "username": name, "needs_username": False})
 
 
 @app.post("/api/auth/logout")
@@ -843,70 +875,186 @@ def _finite_gps_values(*values: float) -> bool:
 
 
 def _movement_matches(samples: list[tuple], target_speed_kmh, target_bearing) -> bool:
-    """Conservative movement match; tuples carry speed m/s and heading degrees."""
+    """Retained only for callers of the pre-rework helper; verification no longer uses it."""
     if target_speed_kmh is None or target_bearing is None or float(target_speed_kmh) < 7.2:
         return False
     target_mps = float(target_speed_kmh) / 3.6
     tolerance = max(3.0, target_mps * 0.25)
-    return all(abs(s[4] - target_mps) <= tolerance and
-               _bearing_diff(s[5], float(target_bearing)) <= 25.0 for s in samples)
+    return all(abs(s[4] - target_mps) <= tolerance and _bearing_diff(s[5], float(target_bearing)) <= 25.0 for s in samples)
+
+
+def _record_position_history(data: dict) -> None:
+    """Keep only server-side feed positions, never phone coordinates."""
+    now = float(data.get("ts") or time.time())
+    trains = {t.get("id"): t for t in data.get("trains", [])}
+    for service in data.get("services", []):
+        lead = trains.get(service.get("lead_id")) or {}
+        sets = [int(x) for x in service.get("set_nos", []) if str(x).isdigit()]
+        if not sets or lead.get("lat") is None or lead.get("lon") is None:
+            continue
+        try:
+            fix_age = min(120.0, max(0.0, float(lead.get("fix_age_s", 0))))
+        except (TypeError, ValueError, OverflowError):
+            fix_age = 0.0
+        item = {"feed_ts": now - fix_age, "lat": float(lead["lat"]), "lon": float(lead["lon"]),
+                "speed_kmh": lead.get("speed_kmh"), "bearing": lead.get("bearing"),
+                "line": lead.get("line"), "destination": lead.get("dest") or lead.get("to"),
+                "consist": sets, "units": list(service.get("units") or [])}
+        for sn in sets:
+            history = _POSITION_HISTORY.setdefault(sn, [])
+            if not history or history[-1]["feed_ts"] != item["feed_ts"]:
+                history.append(item)
+            _POSITION_HISTORY[sn] = history[-60:]
+    cutoff = now - 900
+    for sn in list(_POSITION_HISTORY):
+        _POSITION_HISTORY[sn] = [x for x in _POSITION_HISTORY[sn] if x["feed_ts"] >= cutoff]
+        if not _POSITION_HISTORY[sn]:
+            del _POSITION_HISTORY[sn]
+
+
+def _parse_samples(body) -> list[dict]:
+    raw = body.get("samples") if isinstance(body, dict) else None
+    if not isinstance(raw, list) or len(raw) < 4 or len(raw) > 600:
+        raise ValueError("too_short")
+    out = []
+    for s in raw:
+        ts = float(s["timestamp"]); ts = ts / 1000 if ts > 10_000_000_000 else ts
+        lat, lon, acc = float(s["lat"]), float(s["lon"]), float(s["accuracy"])
+        if not _finite_gps_values(ts, lat, lon, acc) or not (-90 <= lat <= 90 and -180 <= lon <= 180) or acc < 0:
+            raise ValueError("poor_accuracy")
+        out.append({"timestamp": ts, "lat": lat, "lon": lon, "accuracy": acc,
+                    "speed": s.get("speed"), "heading": s.get("heading")})
+    out.sort(key=lambda x: x["timestamp"])
+    return out
+
+
+def _interpolate(hist: list[dict], ts: float) -> dict | None:
+    if not hist: return None
+    hist = sorted(hist, key=lambda x: x["feed_ts"])
+    def project(point, seconds, velocity_points):
+        speed = point.get("speed_kmh")
+        bearing = point.get("bearing")
+        try:
+            speed = float(speed); bearing = float(bearing)
+            if not (_finite_gps_values(speed, bearing) and speed >= 0): raise ValueError
+            mps = speed / 3.6
+        except (TypeError, ValueError, OverflowError):
+            if not velocity_points: return None
+            a, b = velocity_points
+            dt = b["feed_ts"] - a["feed_ts"]
+            if dt <= 0: return None
+            dy = (b["lat"] - a["lat"]) * 111_320.0
+            dx = (b["lon"] - a["lon"]) * 111_320.0 * math.cos(math.radians(a["lat"]))
+            mps = math.hypot(dx, dy) / dt
+            bearing = math.degrees(math.atan2(dx, dy)) % 360.0
+        distance = mps * seconds
+        lat = point["lat"] + distance * math.cos(math.radians(bearing)) / 111_320.0
+        cos_lat = max(0.1, abs(math.cos(math.radians(point["lat"]))))
+        lon = point["lon"] + distance * math.sin(math.radians(bearing)) / (111_320.0 * cos_lat)
+        return {**point, "lat": lat, "lon": lon, "_extrapolated_s": abs(seconds), "_speed_mps": mps}
+    if ts < hist[0]["feed_ts"]:
+        seconds = hist[0]["feed_ts"] - ts
+        return project(hist[0], -seconds, hist[:2]) if seconds <= 90 else None
+    if ts > hist[-1]["feed_ts"]:
+        seconds = ts - hist[-1]["feed_ts"]
+        return project(hist[-1], seconds, hist[-2:]) if seconds <= 90 else None
+    for a, b in zip(hist, hist[1:]):
+        if a["feed_ts"] <= ts <= b["feed_ts"]:
+            f = (ts-a["feed_ts"]) / max(0.001, b["feed_ts"]-a["feed_ts"])
+            return {**a, "lat": a["lat"]+(b["lat"]-a["lat"])*f, "lon": a["lon"]+(b["lon"]-a["lon"])*f, "_extrapolated_s": 0.0}
+    return None
+
+
+def _match(samples: list[dict], restricted: int | None = None) -> tuple[str, list[dict]]:
+    span = samples[-1]["timestamp"] - samples[0]["timestamp"]
+    if span < 45: return "too_short", []
+    if any(b["timestamp"]-a["timestamp"] > 15 for a,b in zip(samples, samples[1:])): return "gaps", []
+    if sorted(s["accuracy"] for s in samples)[len(samples)//2] > 50: return "poor_accuracy", []
+    net = _distance_m(samples[0]["lat"], samples[0]["lon"], samples[-1]["lat"], samples[-1]["lon"])
+    if net < 150: return "not_moving", []
+    if not _POSITION_HISTORY: return "no_live_data", []
+    candidates = []
+    for sn, hist in _POSITION_HISTORY.items():
+        if restricted is not None and sn != restricted: continue
+        if not any(samples[0]["timestamp"] - 60 <= p["feed_ts"] <= samples[-1]["timestamp"] + 60 for p in hist):
+            continue
+        hits = 0; distances = []
+        for s in samples:
+            p = _interpolate(hist, s["timestamp"])
+            if p is not None:
+                d = _distance_m(s["lat"], s["lon"], p["lat"], p["lon"])
+                distances.append(d)
+                extra = min(250.0, 0.15 * p.get("_extrapolated_s", 0.0) * p.get("_speed_mps", 0.0))
+                hits += d <= 75 + s["accuracy"] + extra
+        ratio = hits / len(samples)
+        if ratio >= .8:
+            p = hist[-1]
+            consist = p.get("consist", [sn])
+            units = p.get("units", [])
+            label = next((units[i] for i, x in enumerate(consist) if x == sn and i < len(units)), None)
+            candidates.append({"set_no": sn, "unit_label": label or f"AMP {sn}", "line": p.get("line"),
+                               "destination": p.get("destination"), "coupled_with": [x for x in consist if x != sn],
+                               "match": {"ratio": round(ratio, 2)}, "_mean": sum(distances) / len(distances) if distances else float("inf"),
+                               "_order": consist.index(sn) if sn in consist else 0, "_group": tuple(consist)})
+    if not candidates: return "no_train_nearby", []
+    groups = {}
+    for candidate in candidates:
+        groups.setdefault(candidate["_group"], []).append(candidate)
+    ordered = []
+    for group in sorted(groups.values(), key=lambda g: (-g[0]["match"]["ratio"], g[0]["_mean"])):
+        ordered.extend(sorted(group, key=lambda x: x["_order"]))
+    for candidate in ordered:
+        candidate.pop("_mean", None); candidate.pop("_order", None); candidate.pop("_group", None)
+    return "ok", ordered
+
+
+_REASONS = {"too_short":"ride must cover at least 45 seconds", "gaps":"location samples have gaps over 15 seconds",
+ "poor_accuracy":"GPS accuracy is too poor", "not_moving":"the track does not show enough movement",
+ "no_train_nearby":"no live train matches this track", "no_live_data":"live train data is unavailable"}
+
+
+async def _verify(request: Request, restricted: int | None = None) -> JSONResponse:
+    user = _fleet_user(request)
+    if not user: return JSONResponse({"ok":False,"reason":"not_signed_in","message":"sign in required"}, status_code=401)
+    if not auth.allow_rate("ride-user:" + str(user["id"]), 20, 3600): return JSONResponse({"ok":False,"reason":"rate_limited","message":"too many ride submissions, try later"}, status_code=429)
+    try: samples = _parse_samples(await request.json())
+    except (TypeError, KeyError, ValueError, OverflowError) as exc:
+        reason = str(exc) if str(exc) in {"too_short", "poor_accuracy"} else "poor_accuracy"
+        return JSONResponse({"ok":False,"reason":reason,"message":_REASONS.get(reason, "invalid location samples")}, status_code=400)
+    reason, candidates = _match(samples, restricted)
+    if reason != "ok": return JSONResponse({"ok":False,"reason":reason,"message":_REASONS[reason]}, status_code=400)
+    raw = secrets.token_urlsafe(32)
+    _RIDE_TOKENS[auth._hash(raw)] = {"user_id": user["id"], "sets": {x["set_no"] for x in candidates}, "start": samples[0]["timestamp"], "end": samples[-1]["timestamp"], "expires": time.time()+600, "samples": len(samples), "max_accuracy": max(s["accuracy"] for s in samples)}
+    return JSONResponse({"ok":True,"token":raw,"candidates":candidates})
+
+
+@app.post("/api/ride/verify")
+async def api_ride_verify(request: Request) -> JSONResponse:
+    return await _verify(request)
+
+
+@app.post("/api/ride/confirm")
+async def api_ride_confirm(request: Request) -> JSONResponse:
+    user = _fleet_user(request)
+    if not user: return JSONResponse({"ok":False,"reason":"not_signed_in","message":"sign in required"}, status_code=401)
+    try:
+        body = await request.json()
+    except (TypeError, ValueError, json.JSONDecodeError):
+        body = None
+    if not isinstance(body, dict) or not body.get("token"):
+        return JSONResponse({"ok":False,"reason":"invalid_token","message":"verification token is invalid or expired"}, status_code=400)
+    key = auth._hash(body["token"]); rec = _RIDE_TOKENS.pop(key, None)
+    if not rec or rec["expires"] < time.time() or rec["user_id"] != user["id"]: return JSONResponse({"ok":False,"reason":"invalid_token","message":"verification token is invalid or expired"}, status_code=400)
+    try: sn = int(body["set_no"])
+    except (KeyError, TypeError, ValueError): return JSONResponse({"ok":False,"reason":"set_not_allowed","message":"that set was not a candidate"}, status_code=400)
+    if sn not in rec["sets"]: return JSONResponse({"ok":False,"reason":"set_not_allowed","message":"that set was not a candidate"}, status_code=400)
+    ok = auth.record_ride(user["id"], sn, int(rec["start"]), int(rec["end"]), rec["samples"], 0, rec["max_accuracy"])
+    return JSONResponse({"ok":True,"already_ridden":not ok,"set_no":sn,"rides":len(auth.ridden_for_user(user["id"]))})
 
 
 @app.post("/api/fleet/{set_no}/ride")
 async def api_fleet_ride(set_no: int, request: Request) -> JSONResponse:
-    user = _fleet_user(request)
-    if not user:
-        return JSONResponse({"error": "sign in required"}, status_code=401)
-    if not auth.allow_rate("ride-user:" + str(user["id"]), 20, 3600):
-        return JSONResponse({"error": "too many ride submissions, try later"}, status_code=429)
-    if set_no < 1 or set_no > 9999:
-        return JSONResponse({"error": "set number out of range"}, status_code=400)
-    try:
-        body = await request.json()
-        samples = body.get("samples") if isinstance(body, dict) else None
-        if not isinstance(samples, list) or not 4 <= len(samples) <= 600:
-            raise ValueError("at least four location samples are required")
-        parsed = []
-        for s in samples:
-            if not isinstance(s, dict):
-                raise ValueError("invalid location sample")
-            ts = float(s.get("timestamp"))
-            if ts > 10_000_000_000:
-                ts /= 1000
-            lat, lon = float(s.get("lat")), float(s.get("lon"))
-            acc = float(s.get("accuracy"))
-            speed = float(s.get("speed"))
-            heading = float(s.get("heading"))
-            if not _finite_gps_values(ts, lat, lon, acc, speed, heading):
-                raise ValueError("invalid location sample")
-            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or acc < 0 or speed < 0 or not 0 <= heading <= 360:
-                raise ValueError("invalid location sample")
-            if acc > _FLEET_MAX_ACCURACY_M or speed < 2.0:
-                raise ValueError("location accuracy or movement is insufficient")
-            parsed.append((ts, lat, lon, acc, speed, heading))
-        parsed.sort()
-        start, end = parsed[0][0], parsed[-1][0]
-        now = time.time()
-        if end - start < _FLEET_MIN_RIDE_S or end > now + 5 or start < now - 3600:
-            raise ValueError("location evidence must cover at least 30 recent seconds")
-        if any(b[0] - a[0] > _FLEET_MAX_SAMPLE_GAP_S for a, b in zip(parsed, parsed[1:])):
-            raise ValueError("location samples are not continuous")
-        fleet = json.loads((await api_fleet()).body)
-        unit = next((u for u in fleet.get("units", []) if u.get("set_no") == set_no), None)
-        live = unit.get("live") if unit else None
-        data_ts = fleet.get("ts")
-        if not unit or not live or live.get("lat") is None or live.get("lon") is None or not data_ts or now - float(data_ts) > 60:
-            raise ValueError("this unit has no fresh live position")
-        distances = [_distance_m(s[1], s[2], float(live["lat"]), float(live["lon"])) for s in parsed]
-        if not _movement_matches(parsed, live.get("speed_kmh"), live.get("bearing")):
-            raise ValueError("speed or heading does not match the live unit")
-        if max(distances) > _FLEET_MAX_DISTANCE_M:
-            raise ValueError("location evidence is not co-located with this unit")
-        ok = auth.record_ride(user["id"], set_no, int(start), int(end), len(parsed),
-                             max(distances), max(s[3] for s in parsed))
-        return JSONResponse({"ok": True, "already_ridden": not ok, "set_no": set_no})
-    except (TypeError, ValueError, KeyError, OverflowError):
-        return JSONResponse({"error": "ride could not be verified"}, status_code=400)
+    return await _verify(request, set_no)
 
 
 @app.delete("/api/fleet/{set_no}/ridden")

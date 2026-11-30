@@ -39,6 +39,9 @@ assert len(raw) >= 32
 uid, session = auth.consume_magic_link(raw)
 assert session
 assert auth.consume_magic_link(raw) is None, "magic link was replayable"
+new_uid, new_session = auth.consume_magic_link(auth.create_magic_link("email-only@example.test"))
+assert auth.user_for_session(new_session)["username"] is None
+assert auth.set_username(new_uid, "EmailOnly") == "@EmailOnly"
 
 uid2, _ = auth.consume_magic_link(auth.create_magic_link("other@example.test", "Other"))
 assert auth.record_ride(uid2, 701, 100, 131, 5, 20, 10) is True
@@ -76,7 +79,7 @@ class _Req:
 leader = asyncio.run(server.api_fleet_leaderboard(_Req(), 1))
 leader_data = leader.body.decode()
 assert '"entries":[{"rank":1,"username":"@Other","count":1}]' in leader_data, leader_data
-assert '"me":{"rank":2,"username":"@Rider","count":0}' in leader_data, leader_data
+assert '"me":{"rank":3,"username":"@Rider","count":0}' in leader_data, leader_data
 assert "email" not in leader_data.lower() and "accuracy" not in leader_data.lower()
 
 # Raw coordinate fields never enter the ride table.

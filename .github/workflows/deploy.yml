@@ -124,6 +124,7 @@ jobs:
           python src/test_histnote.py
           python src/test_auth_fleet.py
           python src/test_auth_smtp.py
+          python src/test_ride_match.py
           # Every GET route must also answer HEAD. FastAPI's @app.get does not
           # add HEAD (Starlette's own Route does), and a crawler HEADing
           # /sitemap.xml got a 405 in production while GET returned 200.
@@ -177,7 +178,7 @@ jobs:
           # and the step could look like a plain assertion failure instead of
           # a missing gate.
           test -f src/shot_px.py && test -f src/shot_ui4.py && test -f src/shot_couple.py \
-            && test -f src/stage_fleet_dev.py && test -f tests/fixtures/parity_caps.json \
+            && test -f src/shot_account.py && test -f src/stage_fleet_dev.py && test -f tests/fixtures/parity_caps.json \
             && test -f src/shot_fleet.py \
             || { echo "render suites missing from the checkout -- check .gitignore"; exit 1; }
           # Seed a synthetic archive + one fault report + one praise report so
@@ -205,6 +206,7 @@ jobs:
           docker cp src/shot_ui4.py shotci:/s4.py
           docker cp src/shot_couple.py shotci:/sc.py
           docker cp src/shot_fleet.py shotci:/sf.py
+          docker cp src/shot_account.py shotci:/sa.py
           docker exec shotci python /s.py http://127.0.0.1:8080 /out
           docker exec shotci python /s4.py http://127.0.0.1:8080 /out
           docker exec shotci python /sc.py http://127.0.0.1:8080 /out
@@ -213,6 +215,7 @@ jobs:
           # not the archive: the container's archive starts empty. The gate
           # asserts only what holds in both environments and prints the mix.
           docker exec shotci python /sf.py http://127.0.0.1:8080 /out
+          docker exec shotci python /sa.py http://127.0.0.1:8080 /out
 
       - name: Collect render screenshots
         # Uploaded even when the suite fails -- a failed visual run is exactly
