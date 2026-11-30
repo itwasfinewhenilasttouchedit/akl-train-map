@@ -68,14 +68,14 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS fleet_user(
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           email TEXT NOT NULL UNIQUE,
-          username TEXT NOT NULL,
-          username_cf TEXT NOT NULL UNIQUE,
+          username TEXT,
+          username_cf TEXT UNIQUE,
           created_at INTEGER NOT NULL,
           verified_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS fleet_magic_link(
           token_hash TEXT PRIMARY KEY,
           email TEXT NOT NULL,
-          username TEXT NOT NULL,
+          username TEXT,
           expires_at INTEGER NOT NULL,
           used_at INTEGER);
         CREATE INDEX IF NOT EXISTS idx_fleet_magic_expiry
@@ -108,6 +108,29 @@ def init_db() -> None:
           verified_at INTEGER NOT NULL,
           PRIMARY KEY(user_id, set_no));
         """)
+        # Older production schemas made usernames mandatory.  Rebuild the
+        # table transactionally; SQLite cannot alter a NOT NULL constraint.
+        cols = {r[1]: r for r in c.execute("PRAGMA table_info(fleet_user)")}
+        if cols.get("username", (None, None, None, 0))[3]:
+            c.execute("ALTER TABLE fleet_user RENAME TO fleet_user_old")
+            c.execute("""CREATE TABLE fleet_user(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
+              username TEXT, username_cf TEXT UNIQUE, created_at INTEGER NOT NULL,
+              verified_at INTEGER NOT NULL)""")
+            c.execute("""INSERT INTO fleet_user
+              (id,email,username,username_cf,created_at,verified_at)
+              SELECT id,email,username,username_cf,created_at,verified_at
+              FROM fleet_user_old""")
+            c.execute("DROP TABLE fleet_user_old")
+        magic_cols = {r[1]: r for r in c.execute("PRAGMA table_info(fleet_magic_link)")}
+        if magic_cols.get("username", (None, None, None, 0))[3]:
+            c.execute("ALTER TABLE fleet_magic_link RENAME TO fleet_magic_link_old")
+            c.execute("""CREATE TABLE fleet_magic_link(
+              token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT,
+              expires_at INTEGER NOT NULL, used_at INTEGER)""")
+            c.execute("""INSERT INTO fleet_magic_link(token_hash,email,username,expires_at,used_at)
+              SELECT token_hash,email,username,expires_at,used_at FROM fleet_magic_link_old""")
+            c.execute("DROP TABLE fleet_magic_link_old")
 
 
 def validate_account(email: str, username: str) -> tuple[str, str]:
@@ -119,18 +142,21 @@ def validate_account(email: str, username: str) -> tuple[str, str]:
     return email, username
 
 
-def create_magic_link(email: str, username: str) -> str:
-    email, username = validate_account(email, username)
+def create_magic_link(email: str, username: str | None = None) -> str:
+    email = canonical_email(email)
+    if username is not None:
+        _, username = validate_account(email, username)
     now = int(time.time())
     raw = secrets.token_urlsafe(32)
     with _conn() as c:
         row = c.execute("SELECT username FROM fleet_user WHERE email=?", (email,)).fetchone()
-        if row and row["username"].casefold() != username.casefold():
+        if row and username is not None and row["username"] and row["username"].casefold() != username.casefold():
             raise ValueError("that email already has another username")
-        collision = c.execute("SELECT email FROM fleet_user WHERE username_cf=?",
-                              (username.casefold(),)).fetchone()
-        if collision and collision["email"] != email:
-            raise ValueError("that username is already taken")
+        if username is not None:
+            collision = c.execute("SELECT email FROM fleet_user WHERE username_cf=?",
+                                  (username.casefold(),)).fetchone()
+            if collision and collision["email"] != email:
+                raise ValueError("that username is already taken")
         c.execute("DELETE FROM fleet_magic_link WHERE email=? OR expires_at<?", (email, now))
         c.execute("INSERT INTO fleet_magic_link(token_hash,email,username,expires_at) VALUES(?,?,?,?)",
                   (_hash(raw), email, username, now + TOKEN_TTL))
@@ -153,17 +179,35 @@ def consume_magic_link(raw: str) -> tuple[int, str] | None:
             return None
         user = c.execute("SELECT * FROM fleet_user WHERE email=?", (row["email"],)).fetchone()
         if user is None:
+            name = row["username"]
             c.execute("INSERT INTO fleet_user(email,username,username_cf,created_at,verified_at) VALUES(?,?,?,?,?)",
-                      (row["email"], row["username"], row["username"].casefold(), now, now))
+                      (row["email"], name, name.casefold() if name else None, now, now))
             uid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
         else:
-            if user["username_cf"] != row["username"].casefold():
+            if row["username"] is not None and user["username_cf"] != row["username"].casefold():
                 return None
             uid = user["id"]
         session = secrets.token_urlsafe(32)
         c.execute("INSERT INTO fleet_session(session_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
                   (_hash(session), uid, now + SESSION_TTL, now))
         return uid, session
+
+
+def set_username(user_id: int, value: str) -> str:
+    """Set or change a username, enforcing the public naming rules."""
+    name = canonical_username(value)
+    with _conn() as c:
+        if name.casefold() == OWNER_USERNAME.casefold():
+            user = c.execute("SELECT email FROM fleet_user WHERE id=?", (user_id,)).fetchone()
+            if not user or not OWNER_EMAIL or not hmac.compare_digest(user["email"], OWNER_EMAIL):
+                raise ValueError("that username is reserved")
+        hit = c.execute("SELECT id FROM fleet_user WHERE username_cf=? AND id<>?",
+                        (name.casefold(), user_id)).fetchone()
+        if hit:
+            raise ValueError("that username is already taken")
+        c.execute("UPDATE fleet_user SET username=?,username_cf=? WHERE id=?",
+                  (name, name.casefold(), user_id))
+    return name
 
 
 def allow_rate(bucket: str, limit: int, window_s: int,

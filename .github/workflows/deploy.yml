@@ -124,6 +124,7 @@ jobs:
           python src/test_histnote.py
           python src/test_auth_fleet.py
           python src/test_auth_smtp.py
+          python src/test_ride_match.py
           # Every GET route must also answer HEAD. FastAPI's @app.get does not
           # add HEAD (Starlette's own Route does), and a crawler HEADing
           # /sitemap.xml got a 405 in production while GET returned 200.
