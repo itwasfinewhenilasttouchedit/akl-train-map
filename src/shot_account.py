@@ -1,37 +1,99 @@
 #!/usr/bin/env python3
-"""Render gate for Account and the GPS ride flow."""
-import sys
+"""Browser gate for the Account dialog and GPS ride flow."""
+import json, sys
+from pathlib import Path
 from playwright.sync_api import sync_playwright
-BASE=sys.argv[1] if len(sys.argv)>1 else 'http://127.0.0.1:8755'
-OUT=sys.argv[2] if len(sys.argv)>2 else 'output'
-PASS=FAIL=0
-def ck(name, ok):
- global PASS,FAIL
- print(('PASS ' if ok else 'FAIL ')+name)
- if ok: PASS+=1
- else: FAIL+=1
-with sync_playwright() as p:
- ctx=p.chromium.launch(headless=True).new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
- page=ctx.new_page(); state={'auth':{'authenticated':False,'username':None,'needs_username':False,'rides':0,'rank':None}}
- def api(route):
-  u=route.request.url; method=route.request.method
-  if u.endswith('/api/auth/me'): route.fulfill(json=state['auth'])
-  elif u.endswith('/api/auth/request'): route.fulfill(json={'message':'Check your email — the link works once and expires in 15 minutes. Check your spam folder.'})
-  elif u.endswith('/api/auth/username'):
-   body=route.request.post_data or ''
-   if 'bad' in body: route.fulfill(status=400,json={'error':'invalid','message':'That name is not available.'})
-   else: state['auth']={'authenticated':True,'username':'@rider','needs_username':False,'rides':0,'rank':4}; route.fulfill(json={'ok':True,**state['auth']})
-  elif u.endswith('/api/ride/verify'): route.fulfill(json={'ok':True,'token':'tok','candidates':[{'set_no':701,'unit_label':'AMP 701','destination':'Swanson','coupled_with':[702]}]})
-  elif u.endswith('/api/ride/confirm'): state['auth']['rides']=1; route.fulfill(json={'ok':True,'already_ridden':False,'rides':1})
-  else: route.continue_()
- page.route('**/api/**',api); page.goto(BASE+'/?test=1'); page.wait_for_timeout(500)
- page.click('#menubtn'); page.click('#accountbtn'); ck('signed-out account opens',page.locator('#accountwrap.on').count()==1)
- page.fill('#acemail','rider@example.com'); page.click('#acsend'); page.wait_for_timeout(100); ck('sign-in confirmation', 'Check your email' in page.locator('#acstatus').inner_text())
- state['auth']={'authenticated':True,'username':None,'needs_username':True,'rides':0,'rank':None}; page.reload(); page.wait_for_timeout(500); page.click('#menubtn'); page.click('#accountbtn'); ck('username step',page.locator('#acname').count()==1)
- page.fill('#acname','bad'); page.click('#acsave'); page.wait_for_timeout(150); ck('inline username error',page.locator('#acerr').inner_text()!='')
- page.fill('#acname','rider'); page.click('#acsave'); page.wait_for_timeout(500); ck('signed-in view',page.locator('#acride').count()==1)
- page.click('#acride'); page.evaluate('window.__RIDE_MIN_S=0'); page.click('#ridstart'); page.wait_for_timeout(100); ck('ride flow starts',page.locator('#ridewrap.on').count()==1)
- page.screenshot(path=OUT+'/account-signed-in.png',full_page=True)
- page.keyboard.press('Escape'); ck('escape closes and returns focus',page.locator('#ridewrap.on').count()==0)
- ctx.close()
-print(f'{PASS} passed, {FAIL} failed'); raise SystemExit(1 if FAIL else 0)
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:8755'
+OUT = Path(sys.argv[2] if len(sys.argv) > 2 else 'output')
+OUT.mkdir(parents=True, exist_ok=True)
+passed = failed = 0
+
+def check(name, value, detail=''):
+    global passed, failed
+    ok = bool(value)
+    print(('PASS ' if ok else 'FAIL ') + name + ((' — ' + detail) if detail else ''))
+    passed += ok
+    failed += not ok
+
+def geo_script():
+    return """
+    (() => { const mode = new URLSearchParams(location.search).get('geo') || 'normal';
+      let next = 0, timers = new Map(), seq = 0;
+      navigator.geolocation.watchPosition = (ok, err) => { const id = ++seq;
+        const timer = setInterval(() => { next++; if (mode === 'stall' && next > 2) return;
+          if (mode === 'timeout' && next === 3 && err) err({code:3});
+          ok({coords:{latitude:-36.85 + next*0.000225, longitude:174.76,
+            accuracy:10, speed:null, heading:null}, timestamp:Date.now()});
+        }, 100); timers.set(id, timer); return id;
+      };
+      navigator.geolocation.clearWatch = id => { clearInterval(timers.get(id)); timers.delete(id); };
+    })();
+    """
+
+def main():
+  global passed, failed
+  with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    for viewport, mobile in [({'width':390,'height':844}, True), ({'width':1280,'height':800}, False)]:
+      ctx = browser.new_context(viewport=viewport, is_mobile=mobile, has_touch=mobile)
+      page = ctx.new_page(); page.add_init_script("window.__RIDE_MIN_S=2;"); page.add_init_script(geo_script())
+      errors=[]
+      page.on('dialog', lambda d: (errors.append('dialog'), d.dismiss()))
+      page.on('pageerror', lambda e: errors.append('pageerror:'+str(e)))
+      page.on('console', lambda m: errors.append('console:'+m.text) if m.type == 'error' else None)
+      state={'authenticated':False,'username':None,'needs_username':False,'rides':0,'rank':None}
+      ride_mode='coupled'; bodies=[]
+      def api(route):
+        nonlocal ride_mode
+        u=route.request.url; body=route.request.post_data or ''
+        if u.endswith('/api/auth/me'): route.fulfill(json=state)
+        elif u.endswith('/api/auth/request'): route.fulfill(json={'message':'Check your email — the link works once and expires in 15 minutes.'})
+        elif u.endswith('/api/auth/username'):
+          bodies.append(json.loads(body))
+          if 'bad' in body: route.fulfill(json={'error':'That name is not available.'})
+          else: state.update(authenticated=True, username='@rider', needs_username=False, rank=4); route.fulfill(json={'ok':True})
+        elif u.endswith('/api/ride/verify'):
+          samples=json.loads(body)['samples']; bodies.append({'samples':len(samples)})
+          if ride_mode == 'error': route.fulfill(json={'ok':False,'message':'No train was close enough'})
+          elif ride_mode == 'single': route.fulfill(json={'ok':True,'token':'tok','candidates':[{'set_no':116,'unit_label':'AMP 116','destination':'Swanson','coupled_with':[]}]})
+          else: route.fulfill(json={'ok':True,'token':'tok','candidates':[{'set_no':390,'unit_label':'AMP 390','destination':'Swanson','coupled_with':[1046]},{'set_no':1046,'unit_label':'AMP 1046','destination':'Swanson','coupled_with':[390]}]})
+        elif u.endswith('/api/ride/confirm'):
+          bodies.append(json.loads(body)); state['rides'] += 1; route.fulfill(json={'ok':True,'already_ridden':False,'rides':state['rides']})
+        elif u.endswith('/api/fleet/progress'): route.fulfill(json={'authenticated':bool(state['authenticated']),'set_nos':[]})
+        elif u.endswith('/api/fleet/leaderboard'): route.fulfill(json={'entries':[]})
+        elif u.endswith('/api/fleet'): route.fulfill(json={'units':[],'live_count':0,'archive':False})
+        else: route.continue_()
+      page.route('**/api/**', api)
+      def open_account():
+        page.click('#menubtn'); page.click('#accountbtn'); page.wait_for_timeout(80)
+      page.goto(BASE+'/?test=1'); page.wait_for_timeout(300)
+      open_account(); page.screenshot(path=str(OUT/'account-signedout.png'), full_page=True)
+      check('signed-out account opens and focuses email', page.locator('#acemail').count()==1 and page.locator('#acemail').evaluate('(e)=>e===document.activeElement'))
+      page.fill('#acemail','rider@example.com'); page.click('#acsend'); page.wait_for_timeout(80)
+      check('confirmation states 15 minutes', '15 minutes' in page.locator('#acstatus').inner_text())
+      page.keyboard.press('Escape'); state.update(authenticated=True,needs_username=True,username=None); page.reload(); page.wait_for_timeout(300); open_account()
+      page.screenshot(path=str(OUT/'account-username.png'), full_page=True)
+      page.fill('#acname','bad'); page.click('#acsave'); page.wait_for_timeout(80); check('server username error shown', 'That name is not available.' in page.locator('#acerr').inner_text())
+      page.fill('#acname','@rider'); page.click('#acsave'); page.wait_for_timeout(150)
+      check('leading @ stripped before username request', bodies[-1].get('username') == 'rider')
+      check('signed-in view shows name rides rank', '@rider' in page.locator('#accountbody').inner_text() and 'rank #4' in page.locator('#accountbody').inner_text())
+      page.screenshot(path=str(OUT/'account-signedin.png'), full_page=True); check('menu label becomes @rider', page.locator('#accountbtn').inner_text() == '@rider')
+      # coupled candidates
+      page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(2400); page.screenshot(path=str(OUT/'ride-candidates.png'), full_page=True)
+      check('coupled candidate wording', 'Which set are you in?' in page.locator('#ridebody').inner_text())
+      page.click('button[data-set="1046"]'); page.wait_for_timeout(100); check('coupled confirmation sends set 1046', any(x.get('set_no') == '1046' for x in bodies if isinstance(x,dict)))
+      check('ride recorded', 'Ride recorded' in page.locator('#ridebody').inner_text()); page.screenshot(path=str(OUT/'ride-done.png'), full_page=True)
+      page.click('#ridclose'); page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(500); check('progress screenshot', page.locator('#ridprogress').count()==1); page.screenshot(path=str(OUT/'ride-progress.png'), full_page=True); page.keyboard.press('Escape'); check('escape closes ride and returns focus', not page.locator('#ridewrap.on').count() and page.locator('#acride').evaluate('(e)=>e===document.activeElement'))
+      # single candidate and server rejection
+      ride_mode='single'; page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(2200); check('single candidate still requires Confirm', page.locator('.ride-candidate').inner_text()=='Confirm' and "You're on AMP 116 to Swanson" in page.locator('#ridebody').inner_text()); page.keyboard.press('Escape')
+      ride_mode='error'; page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(2200); check('server no-match error and retry', 'No train was close enough' in page.locator('#ridebody').inner_text() and page.locator('#ridretry').count()==1); page.screenshot(path=str(OUT/'ride-error.png'), full_page=True); page.keyboard.press('Escape'); page.keyboard.press('Escape'); check('escape closes account', not page.locator('#accountwrap.on').count())
+      # timeout and stalled modes are separate reloads so the fake starts fresh.
+      for mode, label in [('timeout','timeout GPS error continues'), ('stall','stalled fixes leave progress')]:
+        page.goto(BASE+f'/?test=1&geo={mode}'); page.wait_for_timeout(250); open_account(); page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(2400); check(label, not page.locator('#ridprogress').count())
+      check('no unexpected browser errors', not errors, '; '.join(errors))
+      ctx.close()
+    browser.close()
+  print(f'{passed} passed, {failed} failed')
+  return 1 if failed else 0
+if __name__ == '__main__': raise SystemExit(main())
