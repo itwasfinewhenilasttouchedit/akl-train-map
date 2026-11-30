@@ -64,8 +64,47 @@ def build_summary():
     return f, f.summary(live_trips=set()), tmp
 
 
+def check_ridden_tracker():
+    """Run the shipped server-backed Fleet progress code with browser doubles."""
+    node = shutil.which("node")
+    if not node:
+        print("  (node not found -- skipping the ridden tracker checks)")
+        return
+    src = open(HTML).read()
+    start = src.index("let FLEET = null;")
+    end = src.index("function flRow", start)
+    tracker = src[start:end]
+    js = """
+const progress = {textContent: ''};
+const document = {getElementById: id => id === 'flprogress' ? progress : null};
+const esc = x => String(x);
+let progressResponse = {authenticated:true, set_nos:[701]};
+const fetch = async () => ({ok:true, json:async () => progressResponse});
+%s
+FLEET = {units: [{set_no:701}, {set_no:702}, {set_no:0}, {unit:'AMP 703'}]};
+renderFleetProgress();
+const initial = progress.textContent;
+progressResponse = {authenticated:true, set_nos:[701,702]};
+requestFleetProgress().then(() => console.log(JSON.stringify({initial, refreshed: progress.textContent,
+  hasLocalStorage: trackerHasLocalStorage}))).catch(e => { console.error(e); process.exit(1); });
+""" % tracker
+    js = js.replace("const esc = x => String(x);", "const esc = x => String(x);\nconst trackerHasLocalStorage = typeof localStorage !== 'undefined';")
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+        f.write(js)
+        path = f.name
+    try:
+        result = subprocess.run([node, path], capture_output=True, text=True)
+    finally:
+        os.unlink(path)
+    want = {"initial": "0 / 2 units ridden", "refreshed": "2 / 2 units ridden",
+            "hasLocalStorage": False}
+    got = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
+    check("ridden tracker stores only set numbers", got, want)
+
+
 def main():
     f, summary, tmp = build_summary()
+    check_ridden_tracker()
 
     # --- backend half: every row must be attributable to exactly one bucket ---
     for sn, v in summary.items():

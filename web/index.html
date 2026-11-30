@@ -286,6 +286,8 @@
         display:flex; flex-direction:column; }
   #fl h2 { margin:0 0 3px; font-size:15px; }
   #fl .hint { color:var(--muted); font-size:11px; margin-bottom:11px; }
+  #flprogress { color:var(--accent); font-size:12px; font-variant-numeric:tabular-nums;
+                margin:2px 0 9px; }
   #flq { width:100%; box-sizing:border-box; background:#0f141b; color:var(--fg);
          border:1px solid var(--edge); border-radius:7px; min-height:44px;
          padding:11px 10px; font:inherit; font-size:14px; }
@@ -1028,6 +1030,9 @@
          aria-hidden to avoid announcing the brand twice. -->
     <span id="brand" aria-hidden="true">
       <svg viewBox="0 0 32 10" width="38" height="12" shape-rendering="crispEdges">
+        <!-- Decorative crown, inside the existing fish proportions. The parent
+             mark is aria-hidden, so this adds no duplicate accessible name. -->
+        <path fill="#e8c54a" d="M20 0h1v1h1V0h1v1h1V0h1v2h-5z"/>
         <!-- dark blue-grey back -->
         <path fill="#3d5f80" d="M4 2h22v1h-22zM2 3h2v1h-2zM19 3h8v1h-8zM1 4h1v1h-1zM24 4h4v1h-4zM26 5h2v1h-2zM27 6h2v1h-2z"/>
         <!-- pale blue-silver flank -->
@@ -1211,6 +1216,14 @@
   <div id="fl" class="panel">
     <h2 id="fltitle">Fleet</h2>
     <div class="hint" id="flsub">Every unit seen</div>
+    <div id="flprogress" aria-live="polite">Sign in to see your verified progress</div>
+    <div id="flleaderboard" aria-live="polite"></div>
+    <div id="flauth" class="hint">
+      <input id="flemail" type="email" placeholder="Email for sign-in" autocomplete="email">
+      <input id="flusername" type="text" placeholder="Username (shown with @)" autocomplete="nickname">
+      <button class="btn ghost" id="flsignin" type="button">Email me a sign-in link</button>
+      <button class="btn ghost" id="fllogout" type="button" hidden>Sign out</button>
+    </div>
     <label class="sr-only" for="flq">Search unit numbers</label>
     <input id="flq" type="search" inputmode="numeric" autocomplete="off"
            placeholder="Search unit number, e.g. 701">
@@ -1238,6 +1251,7 @@
     <div id="fucover"></div>
     <div id="fubody"></div>
     <div class="acts">
+      <button class="btn ghost" id="furidden" type="button">Mark as ridden</button>
       <button class="btn" id="fumap">Show on map</button>
       <button class="btn" id="fuclose">Back</button>
     </div>
@@ -2192,6 +2206,14 @@ function serviceFlags(sn) {
           n_expired:n('n_expired')};
 }
 
+// A rendered marker represents the live service, even though report storage
+// remains keyed by physical set. This keeps a partner-half fault visible on
+// the single lead marker without changing report provenance elsewhere.
+function markerFlag(t) {
+  const sn = setNo(t && t.unit);
+  return sn ? (serviceFlags(sn) || flagFor(t.unit)) : flagFor(t && t.unit);
+}
+
 function mergeReports(lists, limit = 20) {
   const unique = new Map();
   for (const rows of lists) for (const r of (rows || [])) {
@@ -2206,14 +2228,6 @@ function mergeReports(lists, limit = 20) {
 }
 // True when a set has at least one report that is an actual complaint.
 // `n_neg` excludes category 'praise'; older payloads without the field fall
-// A rendered marker represents the live service, even though report storage
-// remains keyed by physical set. This keeps a partner-half fault visible on
-// the single lead marker without changing report provenance elsewhere.
-function markerFlag(t) {
-  const sn = setNo(t && t.unit);
-  return sn ? (serviceFlags(sn) || flagFor(t.unit)) : flagFor(t && t.unit);
-}
-
 // back to the total so behaviour degrades to the previous (noisier) state
 // rather than silently dropping every warning.
 function hasFault(f) {
@@ -4137,6 +4151,100 @@ document.addEventListener('click', (e) => {
 let FLEET = null;
 let FLOPENER = null;
 
+// Ridden state is account-backed. A ride can only be recorded by the server
+// after an explicit browser GPS verification action; no localStorage/manual mark.
+let RIDDEN_REMOTE = new Set();
+function validSetNo(v) {
+  return /^\d+$/.test(String(v || '').trim()) && Number(v) > 0;
+}
+function riddenUnits() { return RIDDEN_REMOTE; }
+async function requestFleetProgress() {
+  try {
+    const r = await fetch('/api/fleet/progress', {cache:'no-store'});
+    const d = await r.json();
+    if (r.ok && d.authenticated) RIDDEN_REMOTE = new Set((d.set_nos || []).map(String));
+    else RIDDEN_REMOTE = new Set();
+  } catch (e) {}
+  renderFleetProgress();
+}
+function renderFleetProgress() {
+  const el = document.getElementById('flprogress');
+  if (!el) return;
+  const units = (FLEET && FLEET.units) || [];
+  const total = units.filter(u => validSetNo(u.set_no)).length;
+  const count = units.filter(u => validSetNo(u.set_no) && RIDDEN_REMOTE.has(String(u.set_no))).length;
+  el.textContent = `${count} / ${total} units ridden`;
+}
+async function requestLeaderboard() {
+  const el = document.getElementById('flleaderboard');
+  if (!el) return;
+  try {
+    const d = await (await fetch('/api/fleet/leaderboard', {cache:'no-store'})).json();
+    const rows = (d.entries || []).map(x => `<div>${x.rank}. ${esc(x.username)} — ${x.count}</div>`).join('');
+    const me = d.me ? `<div class="hint">Your rank: ${d.me.rank} (${d.me.count} units)</div>` : '';
+    el.innerHTML = `<div class="hint">Verified riders</div>${rows || '<div class="hint">No verified rides yet.</div>'}${me}`;
+  } catch (e) { el.textContent = ''; }
+}
+
+async function refreshFleetAuth() {
+  try {
+    const d = await (await fetch('/api/auth/me', {cache:'no-store'})).json();
+    const signed = !!d.authenticated;
+    document.getElementById('flemail').hidden = signed;
+    document.getElementById('flusername').hidden = signed;
+    document.getElementById('flsignin').hidden = signed;
+    document.getElementById('fllogout').hidden = !signed;
+    if (!signed) document.getElementById('flprogress').textContent = 'Sign in to see your verified progress';
+  } catch (e) {}
+}
+async function redeemMagicFragment() {
+  const hash = location.hash.replace(/^#/, '');
+  const params = new URLSearchParams(hash);
+  const token = params.get('auth-token');
+  if (!token) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  try {
+    const r = await fetch('/api/auth/consume', {method:'POST', headers:{'Content-Type':'application/json'},
+      cache:'no-store', body:JSON.stringify({token})});
+    const d = await r.json();
+    alert(r.ok ? 'Signed in.' : (d.error || 'This sign-in link is invalid or expired.'));
+    await refreshFleetAuth();
+  } catch (e) { alert('Could not redeem the sign-in link.'); }
+}
+async function requestSignIn() {
+  const email = document.getElementById('flemail').value;
+  const username = document.getElementById('flusername').value;
+  const r = await fetch('/api/auth/request', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({email, username})});
+  const d = await r.json();
+  alert(d.message || d.error || 'Could not request sign-in link.');
+}
+
+async function verifyRide(sn) {
+  if (!navigator.geolocation) { alert('This browser does not provide GPS.'); return; }
+  const samples = [];
+  const started = Date.now();
+  const button = document.getElementById('furidden');
+  if (button) { button.disabled = true; button.textContent = 'Checking GPS…'; }
+  await new Promise(resolve => {
+    const watch = navigator.geolocation.watchPosition(p => {
+      samples.push({lat:p.coords.latitude, lon:p.coords.longitude,
+        accuracy:p.coords.accuracy, speed:p.coords.speed, heading:p.coords.heading,
+        timestamp:p.timestamp});
+      if (Date.now() - started >= 31000) { navigator.geolocation.clearWatch(watch); resolve(); }
+    }, () => { navigator.geolocation.clearWatch(watch); resolve(); },
+    {enableHighAccuracy:true, maximumAge:0, timeout:10000});
+  });
+  try {
+    const r = await fetch('/api/fleet/' + encodeURIComponent(sn) + '/ride', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({samples})});
+    const d = await r.json();
+    if (!r.ok) alert(d.error || 'Ride could not be verified.');
+    else { RIDDEN_REMOTE.add(String(sn)); await requestFleetProgress(); }
+  } catch (e) { alert('Ride verification could not reach the server.'); }
+  if (button) { button.disabled = false; fuRender(); }
+}
+
 function flRow(u) {
   const live = u.live;
   // Units are identified by their SET number, which is what AT, the depot and
@@ -4210,7 +4318,7 @@ function flRender() {
   const list = document.getElementById('fllist');
   const count = document.getElementById('flcount');
   if (!list || !count) return;
-  if (!FLEET) { list.innerHTML = ''; count.textContent = 'Loading…'; return; }
+  if (!FLEET) { list.innerHTML = ''; count.textContent = 'Loading…'; renderFleetProgress(); return; }
   const units = FLEET.units || [];
   const raw = (document.getElementById('flq').value || '').trim();
   // Search is over the unit NUMBER, plus the raw feed labels so typing "AMP"
@@ -4228,6 +4336,7 @@ function flRender() {
   count.textContent = (q ? `${hits.length} of ${units.length}` : `${units.length}`) +
     ' unit' + (units.length === 1 ? '' : 's') +
     (FLEET.live_count ? `, ${FLEET.live_count} running now` : '');
+  renderFleetProgress();
 }
 
 async function openFleet() {
@@ -4251,6 +4360,8 @@ async function openFleet() {
     document.getElementById('flsub').textContent = d.archive
       ? 'Every unit seen, by set number'
       : 'Archive off: only units running right now';
+    await requestFleetProgress();
+    await requestLeaderboard();
     flRender();
   } catch (e) {
     FLEET = {units: [], live_count: 0};
@@ -4267,6 +4378,12 @@ function closeFleet() {
 (function () {
   const open = document.getElementById('fleetbtn');
   if (open) open.addEventListener('click', openFleet);
+  const sign = document.getElementById('flsignin');
+  if (sign) sign.addEventListener('click', requestSignIn);
+  const logout = document.getElementById('fllogout');
+  if (logout) logout.addEventListener('click', async () => { await fetch('/api/auth/logout', {method:'POST'}); await refreshFleetAuth(); });
+  refreshFleetAuth();
+  redeemMagicFragment();
   const q = document.getElementById('flq');
   if (q) q.addEventListener('input', flRender);
   const c = document.getElementById('flclose');
@@ -4328,7 +4445,23 @@ function fuRender() {
   const body = document.getElementById('fubody');
   if (!sub || !note || !cov || !body) return;
   const d = FUNIT;
-  if (!d) { note.textContent = ''; note.hidden = true; sub.textContent = 'Loading…'; cov.textContent = ''; body.innerHTML = ''; return; }
+  const riddenButton = document.getElementById('furidden');
+  if (!d) {
+    note.textContent = ''; note.hidden = true; sub.textContent = 'Loading…';
+    cov.textContent = ''; body.innerHTML = '';
+    if (riddenButton) riddenButton.hidden = true;
+    return;
+  }
+  const setNo = String(d.set_no || '').trim();
+  const ridden = validSetNo(setNo) && riddenUnits().has(setNo);
+  if (riddenButton) {
+    riddenButton.hidden = !validSetNo(setNo);
+    riddenButton.disabled = ridden;
+    riddenButton.textContent = ridden ? 'Verified ride' : 'Verify ride with GPS';
+    riddenButton.setAttribute('aria-pressed', ridden ? 'true' : 'false');
+    riddenButton.setAttribute('aria-label', ridden
+      ? `AM ${setNo} has a verified ride` : `Verify riding AM ${setNo} with GPS for 30 seconds`);
+  }
   document.getElementById('futitle').textContent = (d.unit || ('AM ' + d.set_no)) + (d.name ? ' \u00b7 ' + d.name : '');
   note.textContent = d.note || '';
   note.hidden = !d.note;
@@ -4487,6 +4620,10 @@ function closeUnit() {
   const wrap = document.getElementById('fuwrap');
   if (!wrap) return;
   document.getElementById('fuclose').addEventListener('click', closeUnit);
+  document.getElementById('furidden').addEventListener('click', () => {
+    if (!FUNIT || !validSetNo(FUNIT.set_no)) return;
+    verifyRide(FUNIT.set_no);
+  });
   document.getElementById('fumap').addEventListener('click', () => {
     const sn = FUNIT && FUNIT.set_no;
     closeUnit();
