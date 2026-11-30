@@ -78,17 +78,22 @@ def check_ridden_tracker():
 const progress = {textContent: ''};
 const document = {getElementById: id => id === 'flprogress' ? progress : null};
 const esc = x => String(x);
-let progressResponse = {authenticated:true, set_nos:[701]};
-const fetch = async () => ({ok:true, json:async () => progressResponse});
+const trackerHasLocalStorage = typeof localStorage !== 'undefined';
+let progressCalls = 0;
+const fetch = async () => { progressCalls++; return {ok:true,
+  json:async () => ({authenticated:true, set_nos:[701,702]})}; };
 %s
 FLEET = {units: [{set_no:701}, {set_no:702}, {set_no:0}, {unit:'AMP 703'}]};
 renderFleetProgress();
 const initial = progress.textContent;
-progressResponse = {authenticated:true, set_nos:[701,702]};
-requestFleetProgress().then(() => console.log(JSON.stringify({initial, refreshed: progress.textContent,
-  hasLocalStorage: trackerHasLocalStorage}))).catch(e => { console.error(e); process.exit(1); });
+requestFleetProgress().then(async () => {
+  const unauthenticated = progress.textContent;
+  FLEET_AUTHENTICATED = true;
+  await requestFleetProgress();
+  console.log(JSON.stringify({initial, unauthenticated, refreshed: progress.textContent,
+    progressCalls, hasLocalStorage: trackerHasLocalStorage}));
+}).catch(e => { console.error(e); process.exit(1); });
 """ % tracker
-    js = js.replace("const esc = x => String(x);", "const esc = x => String(x);\nconst trackerHasLocalStorage = typeof localStorage !== 'undefined';")
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
         f.write(js)
         path = f.name
@@ -96,10 +101,11 @@ requestFleetProgress().then(() => console.log(JSON.stringify({initial, refreshed
         result = subprocess.run([node, path], capture_output=True, text=True)
     finally:
         os.unlink(path)
-    want = {"initial": "0 / 2 units ridden", "refreshed": "2 / 2 units ridden",
+    want = {"initial": "0 / 2 units ridden", "unauthenticated": "0 / 2 units ridden",
+            "refreshed": "2 / 2 units ridden", "progressCalls": 1,
             "hasLocalStorage": False}
     got = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
-    check("ridden tracker stores only set numbers", got, want)
+    check("ridden tracker uses authenticated account progress", got, want)
 
 
 def main():
