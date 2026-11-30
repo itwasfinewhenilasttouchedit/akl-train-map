@@ -21,9 +21,8 @@
 # the ROOT fly.toml, so a green run would have clobbered that redirect with
 # the full polling app and silently restarted AT quota spend from a second
 # instance. The gate failure that kept skipping the deploy was load-bearing by
-# accident. CANONICAL_HOST in the root fly.toml is a leftover from before that
-# swap; it is still exercised by test_canonical.py and still read at runtime,
-# so it stays, but it was not what served the fly.dev redirect.
+# accident. The old CANONICAL_HOST environment override was removed; canonical
+# host rules are fixed in server.py and exercised by test_canonical.py.
 #
 # Fly deploys had in fact already stopped before the suspension -- the render
 # gate below was failing, and the job is sequential, so the deploy step was
@@ -132,12 +131,12 @@ jobs:
           python src/test_trailing.py
           python src/test_order_latch.py
           python src/test_order_latch_e2e.py
-          # Guards the CANONICAL_HOST redirect and its /api/ exemption. Kept
-          # after Fly's retirement: the exemption still matters because the
-          # self-hosted container's own Docker healthcheck hits /api/health and
-          # does not follow redirects, and because CANONICAL_HOST is still set
-          # in any environment fronting this app under a second hostname.
+          # Guards the trains.hoki.co.nz / http canonical redirects and their
+          # /api/ exemption. The exemption matters because the self-hosted
+          # container's Docker healthcheck hits /api/health and does not follow
+          # redirects; localhost/no-host probes must remain no-ops too.
           ARCHIVE_DB=off python src/test_canonical.py
+          python src/test_seo.py
           # Guards the access log. It handles client IP addresses and runs on
           # every request, so the gates that matter are: a bad log path must
           # degrade to disabled rather than 500 the site, and a user agent

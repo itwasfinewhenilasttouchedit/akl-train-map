@@ -13,8 +13,8 @@
 #    85C and thermal-guard.service enforces that in userspace. Capping the
 #    container keeps a runaway poll loop from cooking the SoC or starving
 #    sshd -- which is the only way back in short of a USB cable.
-# 4. NO CANONICAL_HOST. This host is the canonical origin, so it must serve,
-#    not redirect. Setting it here would make the site redirect to itself.
+# 4. No canonical redirect override. This host is the canonical origin, so it
+#    must serve, not redirect.
 #
 # This file IS tracked in git. The pull-based deployer resets the working tree
 # to origin/main, so an untracked compose file would be the one part of prod

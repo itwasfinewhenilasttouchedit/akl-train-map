@@ -29,11 +29,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 #     Without an initialised DB, feedback.stats() raises "no such table:
 #     reports" and /api/health 500s -- which would look like a HEAD failure
 #     rather than the test's own missing fixture.
-#   - CANONICAL_HOST   MUST be empty. If set, the redirect middleware answers
-#     every non-/api/ path with a 301 and this suite would assert against
-#     redirects instead of real responses.
+#   - canonical host rules are fixed in server.py; this suite uses local hosts,
+#     which are intentionally no-ops for the redirect middleware.
 os.environ["ARCHIVE_DB"] = "off"
-os.environ["CANONICAL_HOST"] = ""
+
 _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp.close()
 os.environ["FEEDBACK_DB"] = _tmp.name
