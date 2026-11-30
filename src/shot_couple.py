@@ -122,6 +122,18 @@ def run(pg, skin):
     check("history (1)" in html,
           "detail history count includes the partner set")
 
+    # The map has one rendered marker at the lead half. Its warning input must
+    # be service-scoped, or the clean lead would hide 851's triangle.
+    marker = pg.evaluate("""() => {
+      const f = markerFlag({unit:'AMP 593'});
+      const i = icon('#08f', 0, false, true, f);
+      return {n_neg:f && f.n_neg, cls:i.options.className, html:i.options.html};
+    }""")
+    check(marker["n_neg"] == 1 and "flagged" in marker["cls"],
+          "single lead marker inherits the partner fault")
+    check("M7 0.8" in marker["html"],
+          "single lead marker renders the warning triangle")
+
     # --- the carriage diagram ---------------------------------------------
     diag = pg.evaluate("trainDiagram('AMP 593')")
     shaded = diag.count("bad lvl")
