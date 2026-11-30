@@ -104,6 +104,8 @@ body.pixel {
   --accent: var(--e-ao);
   --focus:  var(--e-ao);
   --red:    var(--e-shu);
+  /* Fleet status glyph: --e-gold is 5.46:1 on the ivory panel (measured). */
+  --warn:   var(--e-gold);
 
   font-family: 'Pixelify Sans', 'Courier New', monospace;
   background: var(--e-white);
@@ -135,6 +137,7 @@ body.pixel #jpwrap,
 body.pixel #stwrap,
 body.pixel #svwrap,
 body.pixel #flwrap,
+body.pixel #fuwrap,
 body.pixel #legend,
 body.pixel #pickwrap,
 body.pixel #sp,
