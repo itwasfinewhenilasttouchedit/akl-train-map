@@ -271,7 +271,7 @@ class OrderLatch:
     def forget_pair(self, a: str, b: str) -> int:
         """Drop every latched order for this pair of sets, any trip.
 
-        Used on an observed split: the two sets are no longer one train, so
+        Used on an observed split: the two sets are coupled, so
         nothing about their former order should survive.
         """
         x, y = sorted((str(a), str(b)))
