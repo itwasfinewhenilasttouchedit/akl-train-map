@@ -486,6 +486,11 @@
      even at zoom 13 where every label is on. */
   .stname.t1 { font-size:12.5px; }
   .stname.t3 { font-size:11px; opacity:.92; }
+  /* A coupled 6-car service is two train-length arrows. Keep the second
+     hidden until the map is close enough to read it, so the default map is
+     unchanged and zooming is pure CSS rather than a marker rebuild. */
+  .car2 { display:none; }
+  #map.z-all .car2 { display:inline; }
   /* Departure board rows. Grid rather than flex so the times align down the
      column — a board where the numbers wander is harder to scan than a list. */
   /* Scheduled time gets its OWN column rather than sitting inside .btime.
@@ -2078,7 +2083,7 @@ function skullBadge(flag, shifted) {
     </g>`;
 }
 
-function icon(colour, bearing, oos, moving, flag) {
+function icon(colour, bearing, oos, moving, flag, cars = 3) {
   const b = (bearing == null ? 0 : bearing);
   const badge = warnBadge(flag) + skullBadge(flag, hasFault(flag));
   const cls = 'train' + (hasFault(flag) ? ' flagged' : '')
@@ -2095,11 +2100,17 @@ function icon(colour, bearing, oos, moving, flag) {
               fill="#161c24" stroke="${colour}" stroke-width="2"/>
         ${badge}</svg>` });
   }
-  return L.divIcon({ className:cls, iconSize:[32,32], iconAnchor:[12,12],
-    html:`<svg width="32" height="32" viewBox="0 0 32 32">
+  // The larger viewport leaves room for the trailing arrow at every bearing,
+  // while the shifted viewBox and anchor preserve the lead arrow's old map
+  // position. Badges stay in their original coordinates relative to the lead.
+  return L.divIcon({ className:cls, iconSize:[40,40], iconAnchor:[20,20],
+    html:`<svg width="40" height="40" viewBox="-8 -8 40 40">
       <g transform="rotate(${b.toFixed(0)} 12 12)">
         <path d="M12 1.5 L20 21 L12 16.5 L4 21 Z" fill="${colour}"
               stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>
+        ${cars >= 6 ? `<path class="car2" transform="translate(0 7)"
+              d="M12 1.5 L20 21 L12 16.5 L4 21 Z" fill="${colour}"
+              stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>` : ''}
       </g>
       ${badge}</svg>` });
 }
@@ -2224,7 +2235,8 @@ function refreshFlags() {
     const t = m._t;
     if (!t) continue;
     const flag = markerFlag(t);
-    m.setIcon(icon(t.colour, t.bearing, t.in_service === false, t.moving, flag));
+    m.setIcon(icon(t.colour, t.bearing, t.in_service === false, t.moving, flag,
+                   m._cars || 3));
     m.setZIndexOffset((t.in_service === false ? 200 : 400) +
                       (hasFault(flag) ? 500 : 0));
     if (m.getPopup()) m.getPopup().setContent(popupFor(t));
@@ -3235,22 +3247,24 @@ async function tick() {
     const oos = t.in_service === false;
     const popup = popupFor(t);
     const flag = markerFlag(t);
+    const svc = svcBySet.get(t.set_no) || svcBySet.get(Number(t.set_no));
+    const cars = (svc || {}).cars || t.cars || 3;
     let m = markers.get(t.id);
     if (m) {
       m.setLatLng([t.lat, t.lon]);
-      m.setIcon(icon(t.colour, t.bearing, oos, t.moving, flag));
+      m.setIcon(icon(t.colour, t.bearing, oos, t.moving, flag, cars));
       m.setZIndexOffset((oos ? 200 : 400) + (hasFault(flag) ? 500 : 0));
       m.getPopup().setContent(popup);
     } else {
       m = L.marker([t.lat, t.lon],
-            {icon:icon(t.colour, t.bearing, oos, t.moving, flag),
+            {icon:icon(t.colour, t.bearing, oos, t.moving, flag, cars),
              zIndexOffset: (oos ? 200 : 400) + (hasFault(flag) ? 500 : 0)})
              // services draw above stabled stock; flagged units above everything,
              // so a warning is never buried under an unflagged train
             .bindPopup(popup);
       markers.set(t.id, m); trainLayer.addLayer(m);
     }
-    m._route = t.route; m._t = t;
+    m._route = t.route; m._t = t; m._cars = cars;
   }
   for (const [id,m] of markers)
     if (!seen.has(id)) { trainLayer.removeLayer(m); markers.delete(id); }
