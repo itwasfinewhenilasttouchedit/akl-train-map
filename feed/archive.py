@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT); INSERT OR IGNORE INT
     if not isinstance(x,dict):continue
     trip=x.get('trip_id') or x.get('tripId') or x.get('vehicleJourneyName') or (x.get('trip') or {}).get('tripId'); code=x.get('stop_code') or x.get('stopCode') or x.get('stop_id') or payload.get('stop_code') if isinstance(payload,dict) else None
     if not trip or not code:continue
+    self._dim(self.places,'place','name',code)
     def g(*ks):
      for k in ks:
       if k in x:return x[k]
