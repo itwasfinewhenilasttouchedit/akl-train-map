@@ -3131,7 +3131,11 @@ document.getElementById('fbsend').onclick = async () => {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
     msg.className = 'msg good'; msg.textContent = 'Thanks — report saved.';
+    // Refresh open report lists first: loadFeedback() rebuilds popup content
+    // from LOGDATA, so the new report must be in LOGDATA before it runs.
+    await reloadLogs();
     await loadFeedback();
+    loadTicker();
     setTimeout(closeForm, 900);
   } catch (e) {
     msg.className = 'msg bad'; msg.textContent = e.message;
