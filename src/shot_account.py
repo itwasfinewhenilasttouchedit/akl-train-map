@@ -43,11 +43,13 @@ def main():
       page.on('pageerror', lambda e: errors.append('pageerror:'+str(e)))
       page.on('console', lambda m: errors.append('console:'+m.text) if m.type == 'error' else None)
       state={'authenticated':False,'username':None,'needs_username':False,'rides':0,'rank':None}
+      ride_log=[]; fleet_units=[{'set_no':101,'unit':'AMP 101','live':False}]
       ride_mode='coupled'; bodies=[]
       def api(route):
         nonlocal ride_mode
         u=route.request.url; body=route.request.post_data or ''
         if u.endswith('/api/auth/me'): route.fulfill(json=state)
+        elif u.endswith('/api/auth/rides'): route.fulfill(json={'authenticated':bool(state['authenticated']),'rides':ride_log})
         elif u.endswith('/api/auth/request'): route.fulfill(json={'message':'Check your email — the link works once and expires in 15 minutes.'})
         elif u.endswith('/api/auth/username'):
           bodies.append(json.loads(body))
@@ -62,7 +64,7 @@ def main():
           bodies.append(json.loads(body)); state['rides'] += 1; route.fulfill(json={'ok':True,'already_ridden':False,'rides':state['rides']})
         elif u.endswith('/api/fleet/progress'): route.fulfill(json={'authenticated':bool(state['authenticated']),'set_nos':[]})
         elif u.endswith('/api/fleet/leaderboard'): route.fulfill(json={'entries':[]})
-        elif u.endswith('/api/fleet'): route.fulfill(json={'units':[],'live_count':0,'archive':False})
+        elif u.endswith('/api/fleet'): route.fulfill(json={'units':fleet_units,'live_count':0,'archive':False})
         else: route.continue_()
       page.route('**/api/**', api)
       def open_account():
@@ -78,12 +80,20 @@ def main():
       page.fill('#acname','@rider'); page.click('#acsave'); page.wait_for_timeout(150)
       check('leading @ stripped before username request', bodies[-1].get('username') == 'rider')
       check('signed-in view shows name rides rank', '@rider' in page.locator('#accountbody').inner_text() and 'rank #4' in page.locator('#accountbody').inner_text())
-      page.screenshot(path=str(OUT/'account-signedin.png'), full_page=True); check('menu label becomes @rider', page.locator('#accountbtn').inner_text() == '@rider')
+      check('first ride badge is locked at zero rides', 'locked' in page.locator('.account-badges .badge').first.get_attribute('class'))
+      check('empty ride log state is shown', "No verified rides yet" in page.locator('#acrides').inner_text())
+      check('fleet size loads without opening fleet panel', page.locator('#acfleet').inner_text() == '1')
+      ride_log=[{'set_no':390,'created_at':int(__import__('time').time())-3600}]
+      page.evaluate('accountView()'); page.wait_for_timeout(100)
+      check('recent ride log renders set link', page.locator('#acrides .setlink').inner_text() == 'AM 390')
+      ride_log=[]; page.evaluate('accountView()'); page.wait_for_timeout(100)
+      check('ride log empty state renders after refresh', 'No verified rides yet' in page.locator('#acrides').inner_text())
+      page.screenshot(path=str(OUT/'account-signedin.png')); check('menu label becomes @rider', page.locator('#accountbtn').inner_text() == '@rider')
       # coupled candidates
       page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(2400); page.screenshot(path=str(OUT/'ride-candidates.png'), full_page=True)
       check('coupled candidate wording', 'Which set are you in?' in page.locator('#ridebody').inner_text())
       page.click('button[data-set="1046"]'); page.wait_for_timeout(100); check('coupled confirmation sends set 1046', any(x.get('set_no') == '1046' for x in bodies if isinstance(x,dict)))
-      check('ride recorded', 'Ride recorded' in page.locator('#ridebody').inner_text()); page.screenshot(path=str(OUT/'ride-done.png'), full_page=True)
+      check('ride recorded', 'Ride recorded' in page.locator('#ridebody').inner_text()); check('first ride badge is earned after ride', 'earned' in page.locator('.account-badges .badge').first.get_attribute('class')); page.screenshot(path=str(OUT/'ride-done.png'), full_page=True)
       page.click('#ridclose'); page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(500); check('progress screenshot', page.locator('#ridprogress').count()==1); page.screenshot(path=str(OUT/'ride-progress.png'), full_page=True); page.keyboard.press('Escape'); check('escape closes ride and returns focus', not page.locator('#ridewrap.on').count() and page.locator('#acride').evaluate('(e)=>e===document.activeElement'))
       # single candidate and server rejection
       ride_mode='single'; page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(2200); check('single candidate still requires Confirm', page.locator('.ride-candidate').inner_text()=='Confirm' and "You're on AMP 116 to Swanson" in page.locator('#ridebody').inner_text()); page.keyboard.press('Escape')
