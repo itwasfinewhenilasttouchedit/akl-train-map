@@ -3181,8 +3181,11 @@ async function tick() {
     ? new Set(d.services.map(s => s.lead_id))
     : null;
   const svcBySet = new Map();
-  for (const s of (d.services || []))
+  const svcByLead = new Map();
+  for (const s of (d.services || [])) {
+    svcByLead.set(s.lead_id, s);
     for (const sn of (s.set_nos || [])) svcBySet.set(sn, s);
+  }
 
   for (const t of (d.trains || [])) {
     // A 6-car service is two coupled sets, and AT gives each its own GPS. Both
@@ -3205,7 +3208,8 @@ async function tick() {
     const oos = t.in_service === false;
     const popup = popupFor(t);
     const flag = markerFlag(t);
-    const svc = svcBySet.get(t.set_no) || svcBySet.get(Number(t.set_no));
+    const svc = svcByLead.get(t.id)
+      || svcBySet.get(t.set_no) || svcBySet.get(Number(t.set_no));
     const cars = (svc || {}).cars || t.cars || 3;
     let m = markers.get(t.id);
     if (m) {
