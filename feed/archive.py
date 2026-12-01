@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT); INSERT OR IGNORE INT
   try:
    now=int(ts or time.time()); rows=[]
    for e in entities:
-    v=e.get('vehicle') or {}; tr=v.get('trip') or {}; unit=v.get('vehicle') or v.get('vehicle_descriptor') or v.get('label')
+    v=e.get('vehicle') or {}; tr=v.get('trip') or {}; vd=v.get('vehicle') or {}; unit=vd.get('label') or vd.get('id') or v.get('vehicle_descriptor') or v.get('label')
     if not unit:continue
     lat=v.get('position',{}).get('latitude'); lon=v.get('position',{}).get('longitude'); speed=v.get('position',{}).get('speed'); bear=v.get('position',{}).get('bearing')
     def n(x,s=1):
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT); INSERT OR IGNORE INT
  def _rev(self,x):return hashlib.sha1(json.dumps(x,sort_keys=True,default=str).encode()).hexdigest()[:12]
  def _items(self,p):
   if isinstance(p,dict):
-   for k in ('departures','departure','results','items','stopEvents','serviceJourney'): 
+   for k in ('departures','departure','movements','results','items','stopEvents','serviceJourney'):
     if isinstance(p.get(k),list):return p[k]
    for v in p.values():
     r=self._items(v)
@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT); INSERT OR IGNORE INT
   try:
    for x in self._items(payload):
     if not isinstance(x,dict):continue
-    trip=x.get('trip_id') or x.get('tripId') or (x.get('trip') or {}).get('tripId'); code=x.get('stop_code') or x.get('stopCode') or x.get('stop_id') or payload.get('stop_code') if isinstance(payload,dict) else None
+    trip=x.get('trip_id') or x.get('tripId') or x.get('vehicleJourneyName') or (x.get('trip') or {}).get('tripId'); code=x.get('stop_code') or x.get('stopCode') or x.get('stop_id') or payload.get('stop_code') if isinstance(payload,dict) else None
     if not trip or not code:continue
     def g(*ks):
      for k in ks:
