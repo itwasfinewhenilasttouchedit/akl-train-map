@@ -18,7 +18,7 @@ def db():
  c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
 
 def init():
- DB.parent.mkdir(parents=True,exist_ok=True); ARCHIVE.open(); c=db(); c.executescript('''PRAGMA journal_mode=WAL;
+ DB.parent.mkdir(parents=True,exist_ok=True); ARCHIVE.open(); ARCHIVE.c.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('stop_event_times_from',?)",(str(int(time.time())),)); ARCHIVE.c.commit(); c=db(); c.executescript('''PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS snapshots(source TEXT PRIMARY KEY,fetched_at REAL NOT NULL,ok INTEGER NOT NULL,payload TEXT NOT NULL,error TEXT);
  CREATE TABLE IF NOT EXISTS departures(stop_code TEXT PRIMARY KEY,fetched_at REAL NOT NULL,payload TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS consists(trip_id TEXT PRIMARY KEY,fetched_at REAL NOT NULL,payload TEXT NOT NULL);
