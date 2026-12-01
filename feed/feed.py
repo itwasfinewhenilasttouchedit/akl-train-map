@@ -4,8 +4,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 import httpx
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
+from archive import Archive
 
-DB=Path(os.getenv('FEED_DB','/data/feed.db')); LOG=logging.getLogger('akl-feed')
+DB=Path(os.getenv('FEED_DB','/data/feed.db')); ARCHIVE=Archive(os.getenv('ARCHIVE_DB','/data/archive.db')); LOG=logging.getLogger('akl-feed')
 AT='https://api.at.govt.nz'; JP_KEY='693150c317fc42c5a2f871aee3f586af'
 SOURCES={'serviceinfo':{'ok':0,'last':0,'errors':0},'vehicles':{'ok':0,'last':0,'errors':0},'alerts':{'ok':0,'last':0,'errors':0},'consist':{'ok':0,'last':0,'errors':0}}
 
@@ -16,7 +18,7 @@ def db():
  c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
 
 def init():
- DB.parent.mkdir(parents=True,exist_ok=True); c=db(); c.executescript('''PRAGMA journal_mode=WAL;
+ DB.parent.mkdir(parents=True,exist_ok=True); ARCHIVE.open(); c=db(); c.executescript('''PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS snapshots(source TEXT PRIMARY KEY,fetched_at REAL NOT NULL,ok INTEGER NOT NULL,payload TEXT NOT NULL,error TEXT);
  CREATE TABLE IF NOT EXISTS departures(stop_code TEXT PRIMARY KEY,fetched_at REAL NOT NULL,payload TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS consists(trip_id TEXT PRIMARY KEY,fetched_at REAL NOT NULL,payload TEXT NOT NULL);
@@ -59,8 +61,8 @@ async def serviceinfo_loop():
    try:
     async with httpx.AsyncClient(timeout=15) as c:
      body,status,started=await get_json(c,f'{AT}/serviceinfo/v1/departures/{code}',key,'serviceinfo')
-    p=(body.get('response') or {}); p['stop_code']=code; store_departures(code,p); save_snapshot('serviceinfo',{'last_stop':code},True,status=status,started=started)
-   except Exception as e: save_snapshot('serviceinfo',{'last_stop':code},False,error=str(e)[:180],status=status if 'status' in locals() else None,started=started if 'started' in locals() else None)
+    p=(body.get('response') or {}); p['stop_code']=code; store_departures(code,p); ARCHIVE.record_departures(p); ARCHIVE.record_poll('serviceinfo',ok=1,http_status=status,ms=int((time.monotonic()-started)*1000),items=len(ARCHIVE._items(p))); save_snapshot('serviceinfo',{'last_stop':code},True,status=status,started=started)
+   except Exception as e: ARCHIVE.record_poll('serviceinfo',ok=0,error=str(e)); save_snapshot('serviceinfo',{'last_stop':code},False,error=str(e)[:180],status=status if 'status' in locals() else None,started=started if 'started' in locals() else None)
    await asyncio.sleep(1.2)
   await asyncio.sleep(20)
 
@@ -75,8 +77,8 @@ async def vehicles_loop():
     v=e.get('vehicle') or {}; trip=v.get('trip') or {}; route=str(trip.get('route_id') or '')
     label=str(v.get('vehicle') or v.get('vehicle_descriptor') or v.get('label') or '')
     if route in {'S-C-201','E-W-201','O-W-201','HUIA-404'} or label.strip().upper().startswith(('AMP','AMA')): rail.append(e)
-   save_snapshot('vehicles',{'vehicles':rail,'count':len(rail),'fetched_at':time.time()},True,status=200,started=started)
-  except Exception as e: save_snapshot('vehicles',{},False,error=str(e)[:180],status=None,started=started)
+   save_snapshot('vehicles',{'vehicles':rail,'count':len(rail),'fetched_at':time.time()},True,status=200,started=started); ARCHIVE.record_vehicles(rail); ARCHIVE.record_poll('vehicles',ok=1,http_status=200,ms=int((time.monotonic()-started)*1000),items=len(rail))
+  except Exception as e: save_snapshot('vehicles',{},False,error=str(e)[:180],status=None,started=started); ARCHIVE.record_poll('vehicles',ok=0,error=str(e))
   await asyncio.sleep(20)
 
 async def alerts_loop():
@@ -85,8 +87,8 @@ async def alerts_loop():
   started=time.monotonic()
   try:
    key=secret('AT_API_KEY'); payload=await fetch(key,{'S-C-201','E-W-201','O-W-201','HUIA-404'},set(),{}) if key else {}
-   save_snapshot('alerts',payload,True,status=200,started=started)
-  except Exception as e: save_snapshot('alerts',{},False,error=str(e)[:180],started=started)
+   save_snapshot('alerts',payload,True,status=200,started=started); ARCHIVE.record_alerts(payload); ARCHIVE.record_poll('alerts',ok=1,http_status=200,ms=int((time.monotonic()-started)*1000),items=len(payload.get('now',[]))+len(payload.get('upcoming',[])))
+  except Exception as e: save_snapshot('alerts',{},False,error=str(e)[:180],started=started); ARCHIVE.record_poll('alerts',ok=0,error=str(e))
   await asyncio.sleep(300)
 
 async def consist_loop():
@@ -136,6 +138,18 @@ def consist(trip_id:str,authorization: str|None=Header(None)):
 @app.get('/v1/snapshot')
 def snapshot(authorization: str|None=Header(None)):
  auth(authorization);return {'vehicles':snap('vehicles'),'alerts':snap('alerts'),'departures':deps(authorization),'serviceinfo':snap('serviceinfo')}
+@app.get('/v1/archive/stats')
+def archive_stats(authorization: str|None=None):
+ auth(authorization); c=ARCHIVE.c; out={}
+ for t in ('unit','trip','place','obs','stop_event','poll','alert','alert_poll'):
+  n=c.execute('SELECT count(*) FROM '+t).fetchone()[0]; ts=c.execute("SELECT min(ts),max(ts) FROM "+('obs' if t=='obs' else 'poll' if t in ('poll','alert_poll') else 'stop_event' if t=='stop_event' else 'alert' if t=='alert' else 'unit')).fetchone() if t in ('obs','poll','alert_poll','stop_event','alert') else (None,None); out[t]={'rows':n,'first_ts':ts[0] if ts else None,'last_ts':ts[1] if ts else None}
+ size=ARCHIVE.path.stat().st_size if ARCHIVE.path.exists() else 0; wal=Path(str(ARCHIVE.path)+'-wal'); out['_file']={'bytes':size,'wal_bytes':wal.stat().st_size if wal.exists() else 0,'bytes_per_obs':round((size+(wal.stat().st_size if wal.exists() else 0))/max(1,out['obs']['rows']),2)}; return out
+@app.get('/v1/archive/history/{unit}')
+def archive_history(unit:str,limit:int=100,authorization: str|None=None):
+ auth(authorization); c=ARCHIVE.c; return [dict(r) for r in c.execute('SELECT o.* FROM obs o JOIN unit u USING(unit_pk) WHERE u.unit=? ORDER BY ts DESC LIMIT ?',(unit,min(limit,1000)))]
+@app.get('/v1/archive/stop/{stop_code}')
+def archive_stop(stop_code:str,since:int=0,authorization: str|None=None):
+ auth(authorization); return [dict(r) for r in ARCHIVE.c.execute('SELECT * FROM stop_event WHERE stop_code=? AND last_seen>=? ORDER BY last_seen',(stop_code,since))]
 @app.on_event('startup')
 async def startup():
  init(); app.state.tasks=[asyncio.create_task(x()) for x in (serviceinfo_loop,vehicles_loop,alerts_loop,consist_loop)]
