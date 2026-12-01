@@ -104,8 +104,8 @@ async def consist_loop():
    async with httpx.AsyncClient(timeout=12) as cl:
     for tid in dict.fromkeys(trips):
      try:
-      started=time.monotonic(); body,_,_=await get_json(cl,f'{AT}/serviceinfo/v1/vehicles/byTripId/{tid}',JP_KEY,'consist'); store_consist(tid,body); save_snapshot('consist',{'trip_id':tid},True,status=200,started=started)
-     except Exception as e: save_snapshot('consist',{'trip_id':tid},False,error=str(e)[:180],started=started if 'started' in locals() else None)
+      started=time.monotonic(); body,_,_=await get_json(cl,f'{AT}/serviceinfo/v1/vehicles/byTripId/{tid}',JP_KEY,'consist'); store_consist(tid,body); items=ARCHIVE.record_consist(tid,body); save_snapshot('consist',{'trip_id':tid},True,status=200,started=started); ARCHIVE.record_poll('consist',ok=1,http_status=200,ms=int((time.monotonic()-started)*1000),items=items)
+     except Exception as e: save_snapshot('consist',{'trip_id':tid},False,error=str(e)[:180],started=started if 'started' in locals() else None); ARCHIVE.record_poll('consist',ok=0,error=str(e))
   except Exception as e: LOG.warning('consist: %s',e)
   await asyncio.sleep(600)
 
@@ -121,34 +121,35 @@ def snap(source):
 def health():
  c=db(); rows=c.execute('SELECT source,fetched_at,ok,error FROM snapshots').fetchall();c.close(); now=time.time(); return {'ok':all(r['ok'] for r in rows) if rows else False,'sources':{r['source']:{'last_ok':r['fetched_at'] if r['ok'] else None,'age_s':round(now-r['fetched_at'],1) if r['fetched_at'] else None,'error_count':SOURCES.get(r['source'],{}).get('errors',0),'error':r['error']} for r in rows}}
 @app.get('/v1/vehicles')
-def vehicles(authorization: str|None=Header(None)):
+def vehicles(authorization: str|None = Header(default=None)):
  auth(authorization);return snap('vehicles')
 @app.get('/v1/alerts')
-def alert_api(authorization: str|None=Header(None)):
+def alert_api(authorization: str|None = Header(default=None)):
  auth(authorization);return snap('alerts')
 @app.get('/v1/departures/{stop_code}')
-def dep(stop_code:str,authorization: str|None=Header(None)):
+def dep(stop_code:str,authorization: str|None = Header(default=None)):
  auth(authorization);c=db();r=c.execute('SELECT fetched_at,payload FROM departures WHERE stop_code=?',(stop_code,)).fetchone();c.close();return wrap('serviceinfo',json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
 @app.get('/v1/departures')
-def deps(authorization: str|None=Header(None)):
+def deps(authorization: str|None = Header(default=None)):
  auth(authorization);c=db();rs=c.execute('SELECT stop_code,fetched_at,payload FROM departures').fetchall();c.close();return {'source':'serviceinfo','fetched_at':datetime.now(timezone.utc).isoformat(),'age_s':0,'stale':False,'data':{r['stop_code']:wrap('serviceinfo',json.loads(r['payload']),r['fetched_at']) for r in rs}}
 @app.get('/v1/consist/{trip_id}')
-def consist(trip_id:str,authorization: str|None=Header(None)):
+def consist(trip_id:str,authorization: str|None = Header(default=None)):
  auth(authorization);c=db();r=c.execute('SELECT fetched_at,payload FROM consists WHERE trip_id=?',(trip_id,)).fetchone();c.close();return wrap('serviceinfo',json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
 @app.get('/v1/snapshot')
-def snapshot(authorization: str|None=Header(None)):
+def snapshot(authorization: str|None = Header(default=None)):
  auth(authorization);return {'vehicles':snap('vehicles'),'alerts':snap('alerts'),'departures':deps(authorization),'serviceinfo':snap('serviceinfo')}
 @app.get('/v1/archive/stats')
-def archive_stats(authorization: str|None=None):
+def archive_stats(authorization: str|None = Header(default=None)):
  auth(authorization); c=ARCHIVE.c; out={}
- for t in ('unit','trip','place','obs','stop_event','poll','alert','alert_poll'):
-  n=c.execute('SELECT count(*) FROM '+t).fetchone()[0]; ts=c.execute("SELECT min(ts),max(ts) FROM "+('obs' if t=='obs' else 'poll' if t in ('poll','alert_poll') else 'stop_event' if t=='stop_event' else 'alert' if t=='alert' else 'unit')).fetchone() if t in ('obs','poll','alert_poll','stop_event','alert') else (None,None); out[t]={'rows':n,'first_ts':ts[0] if ts else None,'last_ts':ts[1] if ts else None}
- size=ARCHIVE.path.stat().st_size if ARCHIVE.path.exists() else 0; wal=Path(str(ARCHIVE.path)+'-wal'); out['_file']={'bytes':size,'wal_bytes':wal.stat().st_size if wal.exists() else 0,'bytes_per_obs':round((size+(wal.stat().st_size if wal.exists() else 0))/max(1,out['obs']['rows']),2)}; return out
+ for t in ('unit','trip','place','obs','stop_event','poll','alert','alert_poll'): out[t]={'rows':c.execute('SELECT count(*) FROM '+t).fetchone()[0]}
+ try: out['_dbstat']={r['name']:r['bytes'] for r in c.execute("SELECT name,sum(pgsize) bytes FROM dbstat GROUP BY name")}
+ except sqlite3.OperationalError: out['_dbstat']=None
+ page=c.execute('PRAGMA page_count').fetchone()[0]*c.execute('PRAGMA page_size').fetchone()[0]; free=c.execute('PRAGMA freelist_count').fetchone()[0]*c.execute('PRAGMA page_size').fetchone()[0]; out['_pages']={'page_count_bytes':page,'freelist_bytes':free,'used_bytes':page-free}; return out
 @app.get('/v1/archive/history/{unit}')
-def archive_history(unit:str,limit:int=100,authorization: str|None=None):
+def archive_history(unit:str,limit:int=100,authorization: str|None = Header(default=None)):
  auth(authorization); c=ARCHIVE.c; return [dict(r) for r in c.execute('SELECT o.* FROM obs o JOIN unit u USING(unit_pk) WHERE u.unit=? ORDER BY ts DESC LIMIT ?',(unit,min(limit,1000)))]
 @app.get('/v1/archive/stop/{stop_code}')
-def archive_stop(stop_code:str,since:int=0,authorization: str|None=None):
+def archive_stop(stop_code:str,since:int=0,authorization: str|None = Header(default=None)):
  auth(authorization); return [dict(r) for r in ARCHIVE.c.execute('SELECT * FROM stop_event WHERE stop_code=? AND last_seen>=? ORDER BY last_seen',(stop_code,since))]
 @app.on_event('startup')
 async def startup():
