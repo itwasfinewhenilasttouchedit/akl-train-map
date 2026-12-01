@@ -1378,6 +1378,6 @@ body.pixel .account-stats div { border:2px solid var(--e-ink); padding:7px 2px; 
 body.pixel .account-stats b, body.pixel .account-stats small { display:block; } body.pixel .account-stats b { color:var(--e-ao); font-size:16px; } body.pixel .account-stats small { font-size:10px; }
 body.pixel .pixel-progress { height:12px; border:2px solid var(--e-ink); background:#fff; padding:2px; } body.pixel .pixel-progress span { display:block; height:100%; background:var(--e-pine); }
 body.pixel .account-badges { display:flex; flex-wrap:wrap; gap:4px; margin:8px 0 14px; } body.pixel .badge { border:2px solid var(--e-darkgold); padding:5px; font-size:10px; } body.pixel .badge.locked { filter:grayscale(1); opacity:.55; }
-body.pixel .leader-row { display:grid; grid-template-columns:30px 40px 1fr auto; align-items:center; gap:6px; border-bottom:2px solid var(--e-line); min-height:44px; } body.pixel .leader-row.mine { background:#dcecf7; } body.pixel .leader-row .hoki-avatar { width:32px; height:10px; }
+body.pixel .leader-row { display:grid; grid-template-columns:30px 34px 1fr auto; align-items:center; gap:6px; border-bottom:2px solid var(--e-line); min-height:44px; } body.pixel .leader-row.mine { background:#dcecf7; } body.pixel .leader-row .hoki-avatar { width:34px; height:32px; }
 body.pixel .verified-stamp { display:inline-block; border:3px double var(--e-pine); color:var(--e-pine); padding:6px; transform:rotate(-3deg); font:12px 'Press Start 2P',monospace; }
 @media (prefers-reduced-motion:reduce){ body.pixel .verified-stamp { transform:none; } }
