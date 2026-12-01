@@ -34,7 +34,7 @@
 <!-- ?v= is a content hash injected by src/stamp_assets.py at build time.
      An etag only helps if the browser bothers to revalidate; mobile
      Safari often will not. A changed URL cannot be served from cache. -->
-<link rel="stylesheet" href="/static/pixel.css?v=56af0af031">
+<link rel="stylesheet" href="/static/pixel.css?v=afd0255d79">
 <script src="/static/vendor/leaflet.js"></script>
 <style>
   :root { --bg:#0d1117; --panel:#161c24; --fg:#e8edf2; --muted:#8a97a6;
@@ -4213,10 +4213,13 @@ let RIDE_WATCH = null, RIDE_TIMER = null, RIDE_SAMPLES = [], RIDE_STARTED = 0, R
 const MAGIC_LINK_TTL_MINUTES = 15; // auth.TOKEN_TTL is 900 seconds.
 function dialogFocusables(wrap) { return [...wrap.querySelectorAll('button,input,select,textarea,[href],[tabindex]:not([tabindex="-1"])')].filter(x => !x.disabled && x.offsetParent !== null); }
 function hokiAvatar(username, opts={}) {
-  const name=String(username||'?'), owner=!!opts.owner, scale=Number(opts.scale||3); let h=0; for(const c of name) h=((h<<5)-h+c.charCodeAt(0))|0;
+  const name=String(username||'?'), owner=!!opts.owner, scale=Number(opts.scale||3); let h=0; for(const c of name.replace(/^@/,'')) h=((h<<5)-h+c.charCodeAt(0))|0;
   const pal=[['#3d5f80','#c8d6e2','#f2f6fa','#8fa9c2'],['#8d3030','#e9b38c','#fff0d5','#d85a62'],['#8b4d78','#f0bfd4','#fff3f8','#d77ca8'],['#38664b','#b8d39e','#f1f5d6','#83b977'],['#263c68','#8ea9d0','#e6efff','#6c84b4'],['#936b25','#e8c54a','#fff4c2','#c08a31']][Math.abs(h)%6];
-  const q=(fill,d)=>`<path fill="${fill}" d="${d}"/>`; const crown=owner?`<path fill="#e8c54a" d="M1 1h1v2h-1zM2 2h1v1h-1zM3 0h1v2h-1zM4 1h1v1h-1zM5 0h1v2h-1z"/><path fill="#c08a31" d="M1 3h2v1h-2zM4 2h2v1h-2z"/><path fill="#d85a62" d="M3 2h1v1h-1z"/>`:'';
-  return `<svg class="hoki-avatar" width="${32*scale}" height="${10*scale}" viewBox="0 0 32 10" role="img" aria-label="${esc(name)} avatar" shape-rendering="crispEdges">${q(pal[0],'M4 2h22v1h-22zM2 3h2v1h-2zM19 3h8v1h-8zM1 4h1v1h-1zM24 4h4v1h-4zM26 5h2v1h-2zM27 6h2v1h-2z')}${q(pal[1],'M4 3h15v1h-15zM2 4h1v1h-1zM5 4h19v1h-19zM1 5h2v1h-2zM5 5h21v1h-21zM1 6h4v1h-4z')}${q(pal[2],'M5 6h22v1h-22zM2 7h24v1h-24z')}${q(pal[3],'M10 0h1v1h-1zM9 1h3v1h-3zM13 1h12v1h-12zM26 2h1v1h-1zM27 3h2v1h-2zM28 4h3v1h-3zM28 5h4v1h-4zM29 6h3v1h-3zM4 8h5v1h-5zM12 8h13v1h-13zM5 9h3v1h-3zM15 9h5v1h-5z')}${q('#e8c54a','M3 4h2v1h-2zM4 5h1v1h-1z')}${q('#16212e','M3 5h1v1h-1z')}${q('#2c4257','M0 5h1v1h-1z')}${crown}</svg>`;
+  const grid=['......G.G.G......','......GGRGG......','.OOO..DDDDD..OOO.','OXXXOOOOOOOOOXXXO','OXEEXBBBBBBBXEEXO','OXEWXBSBBBSBXWEXO','OXXXBBBBBBBBBXXXO','.OBBBSBBBBBSBBBO.','.OBBBBBBBBBBBBBO.','SOBBBLPPPPPLBBBOS','SSOBLPMMMMMPLBOSS','.SOBLLPPPPPLLBOS.','..OBLLLLLLLLLBO..','...OBLLLLLLLBO...','....OOLLLLLOO....','......OOOOO......'];
+  const colors={O:pal[0],B:pal[1],L:pal[2],S:pal[3],X:pal[2],G:'#e8c54a',D:'#c08a31',R:'#d85a62',E:'#16212e',W:'#ffffff',P:'#e9b3b8',M:'#7a1f2b'};
+  const paths={}; for(let y=0;y<grid.length;y++){const row=grid[y]; for(let x=0;x<row.length;){const key=row[x++]; if(key==='.'||(!owner&&(key==='G'||key==='D'||key==='R'))) continue; let end=x; while(end<row.length&&row[end]===key) end++; const fill=colors[key]; (paths[fill]??=[]).push(`M${x-1} ${y}h${end-x+1}v1h-${end-x+1}z`); x=end;}}
+  const body=Object.keys(paths).map(fill=>`<path fill="${fill}" d="${paths[fill].join('')}"/>`).join('');
+  return `<svg class="hoki-avatar" width="${17*scale}" height="${16*scale}" viewBox="0 0 17 16" role="img" aria-label="${esc(name)} avatar" shape-rendering="crispEdges">${body}</svg>`;
 }
 function accountLabel() { return AUTH.authenticated && AUTH.username ? AUTH.username : 'Account'; }
 function updateAccountLabels() {
@@ -4285,7 +4288,7 @@ function accountView(message='') {
   const lead=document.getElementById('acleader'); if(lead) lead.onclick=()=>{closeAccount();openLeaderboard();};
   const out=document.getElementById('aclogout'); if(out) out.onclick=async()=>{await fetch('/api/auth/logout',{method:'POST'}); await refreshFleetAuth(); accountView();};
 }
-async function openLeaderboard(){if(window.closeMenu)window.closeMenu();const w=document.getElementById('leaderboardwrap'),b=document.getElementById('leaderboardbody');w.classList.add('on');b.innerHTML='<p class="hint">Loading riders…</p>';try{const d=await(await fetch('/api/fleet/leaderboard',{cache:'no-store'})).json(),rows=d.entries||[];b.innerHTML=rows.length?rows.map(x=>`<div class="leader-row ${d.me&&d.me.username===x.username?'mine':''}"><b>#${x.rank}</b>${hokiAvatar(x.username,{owner:x.owner,scale:1})}<span>${esc(x.username)}${x.owner?' ♛':''}</span><strong>${x.count}</strong></div>`).join(''):'<p>No riders yet — be the first!</p>'}catch(e){b.textContent='Leaderboard unavailable.'}dialogFocusables(w)[0]?.focus()}
+async function openLeaderboard(){if(window.closeMenu)window.closeMenu();const w=document.getElementById('leaderboardwrap'),b=document.getElementById('leaderboardbody');w.classList.add('on');b.innerHTML='<p class="hint">Loading riders…</p>';try{const d=await(await fetch('/api/fleet/leaderboard',{cache:'no-store'})).json(),rows=d.entries||[];b.innerHTML=rows.length?rows.map(x=>`<div class="leader-row ${d.me&&d.me.username===x.username?'mine':''}"><b>#${x.rank}</b>${hokiAvatar(x.username,{owner:x.owner,scale:2})}<span>${esc(x.username)}${x.owner?' ♛':''}</span><strong>${x.count}</strong></div>`).join(''):'<p>No riders yet — be the first!</p>'}catch(e){b.textContent='Leaderboard unavailable.'}dialogFocusables(w)[0]?.focus()}
 function closeLeaderboard(){document.getElementById('leaderboardwrap').classList.remove('on');if(AUTH_OPENER&&AUTH_OPENER.focus)AUTH_OPENER.focus()}
 function openAccount(message='') { if(window.closeMenu)window.closeMenu(); AUTH_OPENER=document.activeElement; const wrap=document.getElementById('accountwrap'); wrap.classList.add('on'); accountView(message); const first=dialogFocusables(wrap).find(x=>x.id!=='accountclose'); (first||document.getElementById('accountclose')).focus(); }
 function closeAccount(){document.getElementById('accountwrap').classList.remove('on'); if(AUTH_OPENER&&AUTH_OPENER.focus)AUTH_OPENER.focus();}
