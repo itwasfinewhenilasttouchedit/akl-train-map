@@ -92,15 +92,14 @@ def run(pg, skin):
           "service panel explains the six-car formation")
     check("walk between" not in body and "gangway" not in body,
           "service panel makes no walking or gangway claim")
-    # The service panel must not imply passage between coupled units.
-    # 593 is the front half, so the fault must be placed at the BACK and the
-    # rider told where to sit — "AM 851 has a severe report" is depot talk.
-    check("back 3 carriages" in body, "panel places the fault by carriage, not set")
-    check("board the front half" in body, "panel says where to board")
-    # The carriage number in the words must be the one shaded in the diagram.
-    # Car 2 of the REAR set is absolute carriage 5; saying "car 2" beside a
-    # diagram with carriage 5 shaded is the card contradicting itself.
-    check("carriage 5" in body, "carriage number is absolute, matching the diagram")
+    # The service panel must report the absolute carriage, not a set position.
+    check("carriage 5:" in body,
+          "panel places the fault at absolute carriage 5")
+    check("carriage 5 —" in body,
+          "panel gives a per-carriage report line")
+    check(not any(word in body for word in (
+        "front 3 carriages", "back 3 carriages", "half", "board the")),
+          "panel has no front/back or half wording")
     check("car 2 of the three" not in body and "car 2 of 3" not in body,
           "no per-set carriage numbering in the verdict")
     # Honesty: it must still be clear WHICH set was reported.
@@ -116,10 +115,11 @@ def run(pg, skin):
                        " consist:6, partner_set:'851', consist_position:'front',"
                        " trip_id:'x', eta_s:120, platform:'1'})").lower()
     check("851" in html, "popup names the coupled set AM 851")
-    check("back 3 carriages" in html,
-          "popup places the fault by carriage, not by 'other half'")
-    check("pee train" in html or "open report" in html,
-          "popup states the partner's fault")
+    check("carriage 5" in html,
+          "popup places the fault by carriage number")
+    check(not any(word in html for word in (
+        "front 3 carriages", "back 3 carriages", "half", "board the")),
+          "popup has no front/back or half wording")
     check("walk between" not in html and "gangway" not in html,
           "popup makes no walking or gangway claim")
     # The detail history is a SERVICE history: both set queries are merged by

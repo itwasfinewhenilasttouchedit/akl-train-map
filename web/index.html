@@ -1747,7 +1747,7 @@ function openChooser(hits, x, y) {
     const title = sn ? ('AM ' + sn) : (t.line || 'Train');
     const where = t.dest ? `to ${esc(t.dest)}` : 'not in service';
     const pos = t.consist_position
-      ? ` &middot; ${esc(t.consist_position)} half` : '';
+      ? ` &middot; ${esc(t.consist_position)}` : '';
     return `<button class="pickrow" data-i="${i}">
       <span class="pickico" aria-hidden="true"
             style="color:${esc(t.colour || '#8a97a6')}">${TRAIN_GLYPH}</span>
@@ -2353,23 +2353,17 @@ function cap1(s) {
 // the one shaded on the diagram beside it or the card contradicts itself.
 function halfVerdict(sn, base) {
   const f = FB[String(sn)] || null;
-  if (!f || !hasFault(f)) return { bad: false, what: 'no reports' };
+  if (!f || !hasFault(f)) return { bad: false, what: 'no reports', cars: [] };
   const st = peeStatus('AM ' + sn);
   const n = f.n_neg != null ? f.n_neg : f.n;
   const what = st ? st.label.toLowerCase()
     : f.top_fault_label ? f.top_fault_label.toLowerCase() + ' reported'
     : (n === 1 ? '1 open report' : n + ' open reports');
   const keys = (f.cars && Object.keys(f.cars)) || [];
-  // No base = the halves could not be ordered, so no absolute carriage number
-  // exists. Say nothing rather than number from a guessed front.
-  return { bad: true, what, n,
-           car: (base && keys.length === 1)
-             ? ('carriage ' + (base + (+keys[0] - 1))) : null };
+  const cars = base ? keys.map(k => base + (+k - 1)).sort((a, b) => a - b) : [];
+  return { bad: true, what, n, cars };
 }
 
-// Front half first, always — that is the order the rider sees it arrive in.
-// When AT named a couple but we could not order it from GPS (about half of
-// them) `ordered` is false and no half may be called front or back.
 function trainMakeup(unit) {
   const sn = setNo(unit);
   if (!sn) return null;
@@ -2384,53 +2378,41 @@ function trainMakeup(unit) {
   const ps = String(cp.partner);
   const ordered = cp.position === 'front' || cp.position === 'rear';
   const mineFront = cp.position === 'front';
-  const lbl = front => front ? 'front 3 carriages' : 'back 3 carriages';
-  // When the order is unknown neither half may be numbered at all: calling an
-  // unplaced carriage "4" would point the rider at the wrong end of the train.
   const halves = [
-    { label: ordered ? lbl(mineFront) : 'one half',
-      cars: ordered ? (mineFront ? [1, 2, 3] : [4, 5, 6]) : null,
-      v: halfVerdict(sn, ordered ? (mineFront ? 1 : 4) : null),
-      set: String(sn) },
-    { label: ordered ? lbl(!mineFront) : 'the other half',
-      cars: ordered ? (mineFront ? [4, 5, 6] : [1, 2, 3]) : null,
-      v: halfVerdict(ps, ordered ? (mineFront ? 4 : 1) : null),
-      set: ps },
+    { cars: ordered ? (mineFront ? [1, 2, 3] : [4, 5, 6]) : null,
+      v: halfVerdict(sn, ordered ? (mineFront ? 1 : 4) : null), set: String(sn) },
+    { cars: ordered ? (mineFront ? [4, 5, 6] : [1, 2, 3]) : null,
+      v: halfVerdict(ps, ordered ? (mineFront ? 4 : 1) : null), set: ps },
   ];
   if (ordered && !mineFront) halves.reverse();
-  return { cars: 6, six: true, ordered, sets: [String(sn), ps],
-           head: '6 carriages (two halves joined)', halves };
+  return { cars: 6, six: true, ordered, sets: [String(sn), ps], halves };
 }
 
-// The verdict block for the service card. Replaces the old per-set recital AND
-// the separate "other half" paragraph: one train, one answer.
 function makeupHtml(unit) {
   const mk = trainMakeup(unit);
   if (!mk) return '';
   const bad = mk.halves.filter(h => h.v.bad);
   let out = '';
   if (!bad.length) {
-    // Wording kept verbatim: src/shot_couple.py asserts a clean 6-car still
-    // reads as clean, which is the false-alarm direction of the same bug.
-    out += '<div class="svnone">No open reports for this train.'
-         + (mk.six ? ' Both halves are clean.' : '') + '</div>';
-  } else if (!mk.six) {
-    const v = bad[0].v;
-    out += `<div class="svalert"><b>${esc(cap1(v.what))}</b>${
-      v.car ? 'Worst in ' + esc(v.car) + '.' : ''}</div>`;
+    out += '<div class="svnone">No open reports for this train.</div>';
   } else {
-    const clean = mk.halves.filter(h => !h.v.bad);
-    const head = bad.length === 2 ? 'Reports in both halves'
-      : cap1(bad[0].label) + ': ' + bad[0].v.what;
-    out += `<div class="svalert"><b>${esc(head)}</b>`
-      + esc(mk.halves.map(h => cap1(h.label) + ' \u2014 ' + h.v.what
-            + (h.v.car ? ', worst ' + h.v.car : '') + '.').join(' '))
-      + ' ' + esc(!mk.ordered
-          ? 'We cannot tell yet which end of the train the reported half is.'
-          : clean.length
-            ? 'Board the ' + clean[0].label.replace(' 3 carriages', '') + ' half.'
-            : '')
-      + '</div>';
+    const entries = [];
+    bad.forEach(h => {
+      const cars = h.v.cars.length ? h.v.cars : [null];
+      cars.forEach(car => entries.push({ car, what: h.v.what }));
+    });
+    const known = entries.filter(e => e.car != null);
+    const labels = known.map(e => e.car);
+    const head = labels.length === 1
+      ? 'Carriage ' + labels[0] + ': ' + known[0].what
+      : labels.length > 1
+        ? 'Reports in carriages ' + labels.slice(0, -1).join(', ') +
+          ' and ' + labels[labels.length - 1]
+        : 'Carriage not known: ' + entries[0].what;
+    const lines = entries.map(e => e.car == null
+      ? 'Carriage not known \u2014 ' + e.what + '.'
+      : 'Carriage ' + e.car + ' \u2014 ' + e.what + '.').join(' ');
+    out += `<div class="svalert"><b>${esc(head)}</b>${esc(lines)}</div>`;
   }
   out += `<div class="svsets">${mk.six ? 'Sets' : 'Set'} AM ${
     mk.sets.map(esc).join(' + AM ')} \u00b7 reports are filed per set</div>`;
@@ -2553,8 +2535,7 @@ function trainDiagram(unit) {
     // the rider is being told to avoid.
     const seam = (n === 6 && i === 4) ? ' seam' : '';
     out += `<div class="dcar${seam}${cnt ? ' bad lvl' + lvl : ''}"
-       title="Carriage ${i} of ${n}${cnt ? ` \u2014 ${cnt} report${cnt > 1 ? 's' : ''}` : ''}${
-          isMine ? '' : ' (other half)'}">
+       title="Carriage ${i} of ${n}${cnt ? ` \u2014 ${cnt} report${cnt > 1 ? 's' : ''}` : ''}">
        ${carSvg(cabEnd, variant, false)}
        <span class="dnum">${i}</span>
        ${cnt ? `<span class="dflag" aria-hidden="true">${cnt}</span>` : ''}
@@ -2576,8 +2557,8 @@ function trainDiagram(unit) {
             it
             is labelled as a join, not as a set number. The numbers appear
             once, under the verdict, as provenance. */
-        ordered ? '<span class="dkey dim2">two halves joined</span>' : ''}
-      ${six && !ordered ? '<span class="dkey dim2">6-car: we can&rsquo;t tell which half yet</span>' : ''}
+        ordered ? '<span class="dkey dim2">Carriages 1–6 joined</span>' : ''}
+      ${six && !ordered ? '<span class="dkey dim2">6-car: carriage not known</span>' : ''}
       ${six_unk ? `<span class="dkey dim2">${six_unk} report${six_unk > 1 ? 's' : ''} car unknown</span>` : ''}
     </div>
   </div>`;
@@ -2609,7 +2590,7 @@ function reportBlock(unit) {
     ${cp && cp.partner ? `<div class="couple">Joined train
        ${cp.source === 'at'
          ? (cp.position
-             ? `<span class="inf" title="Front/back is estimated from each half&rsquo;s position.">i</span>`
+             ? `<span class="inf" title="Carriage order is estimated from train positions.">i</span>`
              : `<span class="inf" title="Car count and set numbers from Auckland Transport; which end is which is not known yet.">i</span>`)
          : `<span class="inf" title="Inferred from train positions, not published by AT">?</span>`}</div>` : ''}
     ${/* The diagram above shades the offending carriage, so repeating
@@ -2618,8 +2599,7 @@ function reportBlock(unit) {
       (wc && !(f.cars && Object.keys(f.cars).length))
         ? `<div class="avoid">Most reports: <b>${esc(wc)}</b>${
             f.worst_car_n > 1 ? ` (${f.worst_car_n|0})` : ''}</div>` : ''}
-    ${six ? `<div class="avoid dim">${six} report${six>1?'s':''} from a 6-car
-       service &mdash; carriage can't be tied to this unit</div>` : ''}
+    ${six ? `<div class="avoid dim">Carriage not known \u2014 ${six} report${six>1?'s':''} from a 6-car service</div>` : ''}
     <div class="popacts">
       <button class="btn fbopen" data-unit="${esc(unit)}">Report this train</button>
       <button class="btn ghost loglink" data-set="${esc(sn)}">History (${sf.n|0})</button>
@@ -2724,7 +2704,7 @@ function logHtml(reports) {
           : (r.carriage_label ? `<span class="tag">${esc(r.carriage_label)}</span>` : '')}
         ${r.route ? `<span class="tag" title="Service this was reported on">${esc(r.route)}${r.service && r.service !== r.unit ? ' \u00b7 ' + esc(r.service) : ''}</span>` : ''}
         ${r.attribution === 'shared'
-          ? '<span class="tag warnish" title="Two units were coupled; we can\u2019t tell which half">6-car</span>'
+          ? '<span class="tag warnish" title="Two units were coupled; carriage attribution unknown">6-car</span>'
           : ''}
         ${badge}
         ${r.about_people
@@ -3676,7 +3656,7 @@ function openService(i) {
   // "Train AM 593" was the top of the metadata problem: to a rider it is just
   // a train, and what they need is its LENGTH so they know where to stand.
   const mk = sn ? trainMakeup('AM ' + sn) : null;
-  body += fact('Train', mk ? (mk.cars === 6 ? '6 carriages (two halves joined)'
+  body += fact('Train', mk ? (mk.cars === 6 ? '6 carriages'
                                             : '3 carriages') : null);
   if (!sn) {
     body += '<div class="svnone">AT has not named a train for this service '
@@ -4542,7 +4522,7 @@ function fuRender() {
     // rather than implied, because a report files against a set and a rider
     // a report against either half applies to the service.
     if (live.partner_set) h += fuStat('Coupled to', 'AM ' + live.partner_set +
-      (live.ordered ? '' : ' (halves not yet ordered)'));
+      (live.ordered ? '' : ' (carriage order unknown)'));
   }
 
   h += '<h3>In the archive</h3>';
