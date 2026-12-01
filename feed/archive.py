@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT); INSERT OR IGNORE INT
   try:
    now=int(ts or time.time()); rows=[]
    for e in entities:
-    v=e.get('vehicle') or {}; tr=v.get('trip') or {}; vd=v.get('vehicle') or {}; unit=vd.get('label') or vd.get('id') or v.get('vehicle_descriptor') or v.get('label')
+    v=e.get('vehicle') or {}; tr=v.get('trip') or {}; vd=v.get('vehicle') or {}; unit=(vd.get('label') or vd.get('id')) if isinstance(vd,dict) else vd
+    unit=unit or v.get('vehicle_descriptor') or v.get('label')
     if not unit:continue
     lat=v.get('position',{}).get('latitude'); lon=v.get('position',{}).get('longitude'); speed=v.get('position',{}).get('speed'); bear=v.get('position',{}).get('bearing')
     def n(x,s=1):
