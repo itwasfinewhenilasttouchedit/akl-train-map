@@ -34,7 +34,7 @@
 <!-- ?v= is a content hash injected by src/stamp_assets.py at build time.
      An etag only helps if the browser bothers to revalidate; mobile
      Safari often will not. A changed URL cannot be served from cache. -->
-<link rel="stylesheet" href="/static/pixel.css?v=6593612639">
+<link rel="stylesheet" href="/static/pixel.css?v=56af0af031">
 <script src="/static/vendor/leaflet.js"></script>
 <style>
   :root { --bg:#0d1117; --panel:#161c24; --fg:#e8edf2; --muted:#8a97a6;
@@ -276,7 +276,7 @@
   .svnone { margin-top:8px; font-size:11.5px; color:var(--muted); }
   /* Set numbers, demoted. They are provenance — a report files against a set,
      and the number is the only handle we share with AT and the depot — but to
-     a rider on a platform it is one train, so they must not lead the card. */
+     a rider on a platform it is a single service, so they must not lead the card. */
   .svsets { margin-top:6px; font-size:10.5px; color:var(--muted);
             font-variant-numeric:tabular-nums; }
   /* ---- fleet screen, opened from the menu ----
@@ -412,13 +412,6 @@
   .jun { margin-top:5px; font-size:11px; line-height:1.4; }
 
   /* ---- visual carriage selector ---- */
-  #lenpick { display:flex; gap:6px; }
-  #lenpick .len { flex:1; display:flex; flex-direction:column; align-items:center;
-                  gap:1px; background:#0f141b; color:var(--muted);
-                  border:1px solid var(--edge); border-radius:7px;
-                  padding:6px 2px; font:inherit; font-size:11.5px; cursor:pointer; }
-  #lenpick .len:hover { border-color:#3b4654; }
-  #lenpick .len.on { background:#1d2836; border-color:var(--red); color:var(--fg); }
   #carpick { display:flex; gap:6px; }
   /* Six cars plus "not sure" in one row needs tighter cells; the labels are
      single digits so they still read fine. */
@@ -486,6 +479,11 @@
      even at zoom 13 where every label is on. */
   .stname.t1 { font-size:12.5px; }
   .stname.t3 { font-size:11px; opacity:.92; }
+  /* A coupled 6-car service is two train-length arrows. Keep the second
+     hidden until the map is close enough to read it, so the default map is
+     unchanged and zooming is pure CSS rather than a marker rebuild. */
+  .car2 { display:none; }
+  #map.z-all .car2 { display:inline; }
   /* Departure board rows. Grid rather than flex so the times align down the
      column — a board where the numbers wander is harder to scan than a list. */
   /* Scheduled time gets its OWN column rather than sitting inside .btime.
@@ -780,9 +778,8 @@
   /* THE OTHER HALF IS NOT DIMMED.
      It used to be `opacity:.42`, commented "present for orientation, but not
      ours to judge" — the old premise, where the partner was a different set
-     we had no standing to report on. That premise is gone: this is ONE train
-     with an open gangway, and the card now tells the rider which half to sit
-     in.
+     we had no standing to report on. That premise is gone: this is one
+     six-car consist, and the card now tells the rider which half to sit in.
      Dimming was wrong twice. It contradicted the sentence beside it, and —
      measured — it faded the WARNING: a reported carriage in the far half
      shaded rgba(213,41,35,.34) inside a .42-opacity box composites to ~.14
@@ -1346,25 +1343,13 @@
     </div>
 
     <!-- Visual carriage picker. A 3-car set is AMP+AMT+AMA; many services run
-         as SIX cars (two sets coupled), so the rider first says how long the
-         train was and the picker redraws. Positions count from the FRONT in
-         the direction of travel, which is the only reference a rider actually
-         has — "car B" is meaningless on a 6-car.
-         "Not sure" stays a first-class answer: a forced guess would point
-         people away from the wrong carriage, which is worse than no data. -->
+         as SIX cars (two sets coupled). When the feed knows the consist, the
+         carriage layout is derived from that data. Positions count from the
+         FRONT in the direction of travel, which is the only reference a rider
+         actually has — "car B" is meaningless on a 6-car. "Not sure" stays a
+         first-class answer: a forced guess would point people away from the
+         wrong carriage, which is worse than no data. -->
     <div class="hint" id="fbconsist"></div>
-    <label class="f">How long was the train?</label>
-    <div id="lenpick" role="radiogroup" aria-label="Train length">
-      <button type="button" class="len" data-n="3" role="radio" aria-checked="false">
-        3 cars <span class="cs">one unit</span>
-      </button>
-      <button type="button" class="len" data-n="6" role="radio" aria-checked="false">
-        6 cars <span class="cs">two units</span>
-      </button>
-      <button type="button" class="len" data-n="" role="radio" aria-checked="false">
-        Not sure
-      </button>
-    </div>
     <label class="f">Which carriage? <span class="muted">(helps others avoid it)</span></label>
     <div id="carpick" role="radiogroup" aria-label="Which carriage"></div>
     <div class="hint" id="carnote"></div>
@@ -2078,7 +2063,7 @@ function skullBadge(flag, shifted) {
     </g>`;
 }
 
-function icon(colour, bearing, oos, moving, flag) {
+function icon(colour, bearing, oos, moving, flag, cars = 3) {
   const b = (bearing == null ? 0 : bearing);
   const badge = warnBadge(flag) + skullBadge(flag, hasFault(flag));
   const cls = 'train' + (hasFault(flag) ? ' flagged' : '')
@@ -2095,11 +2080,17 @@ function icon(colour, bearing, oos, moving, flag) {
               fill="#161c24" stroke="${colour}" stroke-width="2"/>
         ${badge}</svg>` });
   }
-  return L.divIcon({ className:cls, iconSize:[32,32], iconAnchor:[12,12],
-    html:`<svg width="32" height="32" viewBox="0 0 32 32">
+  // The larger viewport leaves room for the trailing arrow at every bearing,
+  // while the shifted viewBox and anchor preserve the lead arrow's old map
+  // position. Badges stay in their original coordinates relative to the lead.
+  return L.divIcon({ className:cls, iconSize:[40,40], iconAnchor:[20,20],
+    html:`<svg width="40" height="40" viewBox="-8 -8 40 40">
       <g transform="rotate(${b.toFixed(0)} 12 12)">
         <path d="M12 1.5 L20 21 L12 16.5 L4 21 Z" fill="${colour}"
               stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>
+        ${cars >= 6 ? `<path class="car2" transform="translate(0 7)"
+              d="M12 1.5 L20 21 L12 16.5 L4 21 Z" fill="${colour}"
+              stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>` : ''}
       </g>
       ${badge}</svg>` });
 }
@@ -2224,7 +2215,8 @@ function refreshFlags() {
     const t = m._t;
     if (!t) continue;
     const flag = markerFlag(t);
-    m.setIcon(icon(t.colour, t.bearing, t.in_service === false, t.moving, flag));
+    m.setIcon(icon(t.colour, t.bearing, t.in_service === false, t.moving, flag,
+                   m._cars || 3));
     m.setZIndexOffset((t.in_service === false ? 200 : 400) +
                       (hasFault(flag) ? 500 : 0));
     if (m.getPopup()) m.getPopup().setContent(popupFor(t));
@@ -2326,8 +2318,8 @@ function peeHtml(unit) {
 //
 // The original bug: reports are keyed on the set, but a rider boards a
 // SERVICE. AT names only one set against a trip, so AM 593 coupled to AM 851
-// showed a clean panel while 851's severe report sat one carriage away,
-// through an open gangway, on the train the rider was about to get on.
+// showed a clean panel while 851's severe report was on the other half
+// of the train the rider was about to get on.
 //
 // `partnerFlag`/`partnerWarnText` fixed that by bolting an "Other half: …"
 // paragraph on after this set's own verdict — which fixed the honesty and
@@ -2434,13 +2426,10 @@ function makeupHtml(unit) {
       + esc(mk.halves.map(h => cap1(h.label) + ' \u2014 ' + h.v.what
             + (h.v.car ? ', worst ' + h.v.car : '') + '.').join(' '))
       + ' ' + esc(!mk.ordered
-          ? 'It is one 6-car train, so you can walk between them \u2014 but we '
-            + 'cannot tell yet which end of the train the reported half is.'
+          ? 'We cannot tell yet which end of the train the reported half is.'
           : clean.length
-            ? 'It is one train, so you can walk between them \u2014 sit in the '
-              + clean[0].label.replace(' 3 carriages', '') + ' half.'
-            : 'It is one train, so you can walk between them, but both halves '
-              + 'have reports.')
+            ? 'Board the ' + clean[0].label.replace(' 3 carriages', '') + ' half.'
+            : '')
       + '</div>';
   }
   out += `<div class="svsets">${mk.six ? 'Sets' : 'Set'} AM ${
@@ -2850,19 +2839,14 @@ async function openForm(unit) {
   document.getElementById('fbref').value = '';
   document.getElementById('fbwhen').value = new Date().toISOString().slice(0,10);
   fbCar = null;
-  // Prefill the length when we have inferred this train is a coupled 6-car.
-  // The rider can still override — the inference can be wrong, and they were
-  // actually there.
+  // The feed determines the consist; riders choose only a carriage.
   const cp = COUPLES[String(setNo(unit))];
   // Use AT's published carriage count where we have it. A single-unit trip is
-  // a genuine 3-car answer, not an absence of information.
+  // drawn with the common 3-car layout, but no consist is submitted.
   setLen(cp ? ((cp.consist|0) || 6) : null);
   const ch = document.getElementById('fbconsist');
-  // One sentence, same for both sources. Which feed told us is not a fact the
-  // rider can act on; the car count and the chance to correct it are.
   ch.textContent = !cp || !cp.partner ? ''
-    : `${(cp.consist|0) || 6} cars (sets ${setNo(unit)} + ${cp.partner}) `
-      + '\u2014 change it below if not.';
+    : `${(cp.consist|0) || 6} cars (sets ${setNo(unit)} + ${cp.partner})`;
   catChanged();
   document.getElementById('fbwrap').classList.add('on');
   document.getElementById('fbnote').focus();
@@ -2873,23 +2857,13 @@ function closeForm() {
   fbTarget = null;
 }
 
-// Carriage picker. Two pieces of state: how long the train was, and which car.
-// Kept as variables rather than read from the DOM at submit time so "nothing
-// picked" stays explicitly null instead of becoming a silent default.
+// Carriage picker. The feed supplies the train length; this state is kept
+// separately so an unknown length remains explicitly null at submit time.
 let fbCar = null;      // 1-based position from the front
-let fbLen = null;      // 3, 6, or null = rider didn't know
+let fbLen = null;      // 3, 6, or null = length unavailable from the feed
 
 function setLen(n) {
   fbLen = n || null;
-  document.querySelectorAll('#lenpick .len').forEach(b => {
-    const on = (b.dataset.n || '') === String(n || '');
-    b.classList.toggle('on', on);
-    b.setAttribute('aria-checked', on ? 'true' : 'false');
-  });
-  // A car choice that no longer exists on the new length must be dropped, not
-  // silently kept — picking "car 5" then switching to 3 cars would otherwise
-  // submit an impossible position (the server rejects it, but the user would
-  // never understand why).
   if (fbCar && fbLen && fbCar > fbLen) fbCar = null;
   drawCars();
 }
@@ -3051,8 +3025,8 @@ function drawCars() {
           + 'which of the two coupled sets that is right now, so this helps '
           + 'other riders but won\u2019t be pinned to one unit.')
     : (fbLen === 3 ? 'Counting from the front of the train.'
-                   : 'Tell us the length above if you remember \u2014 it makes '
-                     + 'the carriage much more useful.');
+                   : 'Train length is unavailable from the feed, so carriage '
+                     + 'position cannot be verified.');
   el.querySelectorAll('.car').forEach(b => {
     b.onclick = () => {
       const p = parseInt(b.dataset.p, 10);
@@ -3061,10 +3035,6 @@ function drawCars() {
     };
   });
 }
-
-document.querySelectorAll('#lenpick .len').forEach(b => {
-  b.onclick = () => setLen(b.dataset.n ? parseInt(b.dataset.n, 10) : null);
-});
 
 document.getElementById('fbcancel').onclick = closeForm;
 document.getElementById('fbwrap').onclick = e => {
@@ -3211,8 +3181,11 @@ async function tick() {
     ? new Set(d.services.map(s => s.lead_id))
     : null;
   const svcBySet = new Map();
-  for (const s of (d.services || []))
+  const svcByLead = new Map();
+  for (const s of (d.services || [])) {
+    svcByLead.set(s.lead_id, s);
     for (const sn of (s.set_nos || [])) svcBySet.set(sn, s);
+  }
 
   for (const t of (d.trains || [])) {
     // A 6-car service is two coupled sets, and AT gives each its own GPS. Both
@@ -3235,22 +3208,25 @@ async function tick() {
     const oos = t.in_service === false;
     const popup = popupFor(t);
     const flag = markerFlag(t);
+    const svc = svcByLead.get(t.id)
+      || svcBySet.get(t.set_no) || svcBySet.get(Number(t.set_no));
+    const cars = (svc || {}).cars || t.cars || 3;
     let m = markers.get(t.id);
     if (m) {
       m.setLatLng([t.lat, t.lon]);
-      m.setIcon(icon(t.colour, t.bearing, oos, t.moving, flag));
+      m.setIcon(icon(t.colour, t.bearing, oos, t.moving, flag, cars));
       m.setZIndexOffset((oos ? 200 : 400) + (hasFault(flag) ? 500 : 0));
       m.getPopup().setContent(popup);
     } else {
       m = L.marker([t.lat, t.lon],
-            {icon:icon(t.colour, t.bearing, oos, t.moving, flag),
+            {icon:icon(t.colour, t.bearing, oos, t.moving, flag, cars),
              zIndexOffset: (oos ? 200 : 400) + (hasFault(flag) ? 500 : 0)})
              // services draw above stabled stock; flagged units above everything,
              // so a warning is never buried under an unflagged train
             .bindPopup(popup);
       markers.set(t.id, m); trainLayer.addLayer(m);
     }
-    m._route = t.route; m._t = t;
+    m._route = t.route; m._t = t; m._cars = cars;
   }
   for (const [id,m] of markers)
     if (!seen.has(id)) { trainLayer.removeLayer(m); markers.delete(id); }
@@ -4564,7 +4540,7 @@ function fuRender() {
     h += fuStat('Formation', (live.cars || 3) + ' carriages');
     // The partner is a FACT about this minute's consist, and it is named
     // rather than implied, because a report files against a set and a rider
-    // walking through the gangway is on both.
+    // a report against either half applies to the service.
     if (live.partner_set) h += fuStat('Coupled to', 'AM ' + live.partner_set +
       (live.ordered ? '' : ' (halves not yet ordered)'));
   }

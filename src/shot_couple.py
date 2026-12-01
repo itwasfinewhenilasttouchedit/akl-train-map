@@ -4,7 +4,7 @@
 The bug this exists for: reports are keyed on the SET, but a rider boards a
 SERVICE. AT names only one set against a trip, so AM 593 coupled to AM 851
 showed a clean popup and a clean service panel while 851's severe smell report
-sat one carriage away through an open gangway. The station board flagged it
+sat on the other half of the train the rider was about to board. The station board flagged it
 (it keys on the reported set) and the service panel did not — the map
 contradicting itself on the same train.
 
@@ -65,6 +65,16 @@ def run(pg, skin):
     pg.evaluate(FIXTURE)
     pg.wait_for_timeout(200)
 
+    # --- report form: consist comes from the feed --------------------------
+    pg.evaluate("openForm('AMP 593')")
+    pg.wait_for_selector("#fbwrap.on", timeout=5000)
+    check(pg.locator("#lenpick").count() == 0,
+          "report form has no rider length picker")
+    check(pg.locator("#carpick .car:not(.nosure)").count() == 6,
+          "coupled 6-car prefill draws six carriages")
+    pg.keyboard.press("Escape")
+    pg.wait_for_timeout(200)
+
     # --- the service panel -------------------------------------------------
     pg.evaluate("openService(0)")
     pg.wait_for_selector("#svwrap.on", timeout=5000)
@@ -78,14 +88,15 @@ def run(pg, skin):
           "service panel states the partner's fault")
     check("no open reports for this train" not in body,
           "service panel does NOT claim the train is clean")
-    check("walk between" in body or "6-car" in body or "one 6-car" in body
-          or "6 carriages" in body,
-          "service panel explains the halves are one train")
-    # The point of the rewrite: the verdict is in CARRIAGES, not set numbers.
+    check("6 carriages" in body,
+          "service panel explains the six-car formation")
+    check("walk between" not in body and "gangway" not in body,
+          "service panel makes no walking or gangway claim")
+    # The service panel must not imply passage between coupled units.
     # 593 is the front half, so the fault must be placed at the BACK and the
     # rider told where to sit — "AM 851 has a severe report" is depot talk.
     check("back 3 carriages" in body, "panel places the fault by carriage, not set")
-    check("sit in the front" in body, "panel says where to sit")
+    check("board the front half" in body, "panel says where to board")
     # The carriage number in the words must be the one shaded in the diagram.
     # Car 2 of the REAR set is absolute carriage 5; saying "car 2" beside a
     # diagram with carriage 5 shaded is the card contradicting itself.
@@ -109,6 +120,8 @@ def run(pg, skin):
           "popup places the fault by carriage, not by 'other half'")
     check("pee train" in html or "open report" in html,
           "popup states the partner's fault")
+    check("walk between" not in html and "gangway" not in html,
+          "popup makes no walking or gangway claim")
     # The detail history is a SERVICE history: both set queries are merged by
     # report id, while each row keeps its own set/car provenance.
     merged = pg.evaluate("mergeReports([[{id:1,set_no:593,occurred_at:'2026-01-01'},"
