@@ -34,7 +34,7 @@
 <!-- ?v= is a content hash injected by src/stamp_assets.py at build time.
      An etag only helps if the browser bothers to revalidate; mobile
      Safari often will not. A changed URL cannot be served from cache. -->
-<link rel="stylesheet" href="/static/pixel.css?v=6593612639">
+<link rel="stylesheet" href="/static/pixel.css?v=56af0af031">
 <script src="/static/vendor/leaflet.js"></script>
 <style>
   :root { --bg:#0d1117; --panel:#161c24; --fg:#e8edf2; --muted:#8a97a6;
@@ -412,13 +412,6 @@
   .jun { margin-top:5px; font-size:11px; line-height:1.4; }
 
   /* ---- visual carriage selector ---- */
-  #lenpick { display:flex; gap:6px; }
-  #lenpick .len { flex:1; display:flex; flex-direction:column; align-items:center;
-                  gap:1px; background:#0f141b; color:var(--muted);
-                  border:1px solid var(--edge); border-radius:7px;
-                  padding:6px 2px; font:inherit; font-size:11.5px; cursor:pointer; }
-  #lenpick .len:hover { border-color:#3b4654; }
-  #lenpick .len.on { background:#1d2836; border-color:var(--red); color:var(--fg); }
   #carpick { display:flex; gap:6px; }
   /* Six cars plus "not sure" in one row needs tighter cells; the labels are
      single digits so they still read fine. */
@@ -1351,25 +1344,13 @@
     </div>
 
     <!-- Visual carriage picker. A 3-car set is AMP+AMT+AMA; many services run
-         as SIX cars (two sets coupled), so the rider first says how long the
-         train was and the picker redraws. Positions count from the FRONT in
-         the direction of travel, which is the only reference a rider actually
-         has — "car B" is meaningless on a 6-car.
-         "Not sure" stays a first-class answer: a forced guess would point
-         people away from the wrong carriage, which is worse than no data. -->
+         as SIX cars (two sets coupled). When the feed knows the consist, the
+         carriage layout is derived from that data. Positions count from the
+         FRONT in the direction of travel, which is the only reference a rider
+         actually has — "car B" is meaningless on a 6-car. "Not sure" stays a
+         first-class answer: a forced guess would point people away from the
+         wrong carriage, which is worse than no data. -->
     <div class="hint" id="fbconsist"></div>
-    <label class="f">How long was the train?</label>
-    <div id="lenpick" role="radiogroup" aria-label="Train length">
-      <button type="button" class="len" data-n="3" role="radio" aria-checked="false">
-        3 cars <span class="cs">one unit</span>
-      </button>
-      <button type="button" class="len" data-n="6" role="radio" aria-checked="false">
-        6 cars <span class="cs">two units</span>
-      </button>
-      <button type="button" class="len" data-n="" role="radio" aria-checked="false">
-        Not sure
-      </button>
-    </div>
     <label class="f">Which carriage? <span class="muted">(helps others avoid it)</span></label>
     <div id="carpick" role="radiogroup" aria-label="Which carriage"></div>
     <div class="hint" id="carnote"></div>
@@ -2862,19 +2843,14 @@ async function openForm(unit) {
   document.getElementById('fbref').value = '';
   document.getElementById('fbwhen').value = new Date().toISOString().slice(0,10);
   fbCar = null;
-  // Prefill the length when we have inferred this train is a coupled 6-car.
-  // The rider can still override — the inference can be wrong, and they were
-  // actually there.
+  // The feed determines the consist; riders choose only a carriage.
   const cp = COUPLES[String(setNo(unit))];
   // Use AT's published carriage count where we have it. A single-unit trip is
-  // a genuine 3-car answer, not an absence of information.
+  // drawn with the common 3-car layout, but no consist is submitted.
   setLen(cp ? ((cp.consist|0) || 6) : null);
   const ch = document.getElementById('fbconsist');
-  // One sentence, same for both sources. Which feed told us is not a fact the
-  // rider can act on; the car count and the chance to correct it are.
   ch.textContent = !cp || !cp.partner ? ''
-    : `${(cp.consist|0) || 6} cars (sets ${setNo(unit)} + ${cp.partner}) `
-      + '\u2014 change it below if not.';
+    : `${(cp.consist|0) || 6} cars (sets ${setNo(unit)} + ${cp.partner})`;
   catChanged();
   document.getElementById('fbwrap').classList.add('on');
   document.getElementById('fbnote').focus();
@@ -2885,23 +2861,13 @@ function closeForm() {
   fbTarget = null;
 }
 
-// Carriage picker. Two pieces of state: how long the train was, and which car.
-// Kept as variables rather than read from the DOM at submit time so "nothing
-// picked" stays explicitly null instead of becoming a silent default.
+// Carriage picker. The feed supplies the train length; this state is kept
+// separately so an unknown length remains explicitly null at submit time.
 let fbCar = null;      // 1-based position from the front
-let fbLen = null;      // 3, 6, or null = rider didn't know
+let fbLen = null;      // 3, 6, or null = length unavailable from the feed
 
 function setLen(n) {
   fbLen = n || null;
-  document.querySelectorAll('#lenpick .len').forEach(b => {
-    const on = (b.dataset.n || '') === String(n || '');
-    b.classList.toggle('on', on);
-    b.setAttribute('aria-checked', on ? 'true' : 'false');
-  });
-  // A car choice that no longer exists on the new length must be dropped, not
-  // silently kept — picking "car 5" then switching to 3 cars would otherwise
-  // submit an impossible position (the server rejects it, but the user would
-  // never understand why).
   if (fbCar && fbLen && fbCar > fbLen) fbCar = null;
   drawCars();
 }
@@ -3063,8 +3029,8 @@ function drawCars() {
           + 'which of the two coupled sets that is right now, so this helps '
           + 'other riders but won\u2019t be pinned to one unit.')
     : (fbLen === 3 ? 'Counting from the front of the train.'
-                   : 'Tell us the length above if you remember \u2014 it makes '
-                     + 'the carriage much more useful.');
+                   : 'Train length is unavailable from the feed, so carriage '
+                     + 'position cannot be verified.');
   el.querySelectorAll('.car').forEach(b => {
     b.onclick = () => {
       const p = parseInt(b.dataset.p, 10);
@@ -3073,10 +3039,6 @@ function drawCars() {
     };
   });
 }
-
-document.querySelectorAll('#lenpick .len').forEach(b => {
-  b.onclick = () => setLen(b.dataset.n ? parseInt(b.dataset.n, 10) : null);
-});
 
 document.getElementById('fbcancel').onclick = closeForm;
 document.getElementById('fbwrap').onclick = e => {

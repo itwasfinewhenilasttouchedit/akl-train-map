@@ -65,6 +65,16 @@ def run(pg, skin):
     pg.evaluate(FIXTURE)
     pg.wait_for_timeout(200)
 
+    # --- report form: consist comes from the feed --------------------------
+    pg.evaluate("openForm('AMP 593')")
+    pg.wait_for_selector("#fbwrap.on", timeout=5000)
+    check(pg.locator("#lenpick").count() == 0,
+          "report form has no rider length picker")
+    check(pg.locator("#carpick .car:not(.nosure)").count() == 6,
+          "coupled 6-car prefill draws six carriages")
+    pg.keyboard.press("Escape")
+    pg.wait_for_timeout(200)
+
     # --- the service panel -------------------------------------------------
     pg.evaluate("openService(0)")
     pg.wait_for_selector("#svwrap.on", timeout=5000)

@@ -285,7 +285,7 @@ body.pixel #jpgo:active { transform: translate(2px, 2px); }
 
 /* Selected: ao fill, white text, plus a copper inset ring so the state is
    never carried by hue alone. */
-body.pixel .cat.on, body.pixel .sev.on, body.pixel .len.on,
+body.pixel .cat.on, body.pixel .sev.on,
 body.pixel .car.on, body.pixel .beh.on {
   background: var(--e-ao) !important;
   color: #ffffff !important;
@@ -774,12 +774,12 @@ body.pixel #jp select, body.pixel .vote {
   border: 2px solid var(--e-ao) !important;
 }
 
-/* consist-length and carriage pickers */
-body.pixel #lenpick .len, body.pixel #carpick .car {
+/* Carriage picker */
+body.pixel #carpick .car {
   background: #ffffff !important; color: var(--e-muted) !important;
   border: 2px solid var(--e-ao) !important;
 }
-body.pixel #lenpick .len.on, body.pixel #carpick .car.on,
+body.pixel #carpick .car.on,
 body.pixel .vote.on {
   background: var(--e-ao) !important; color: #ffffff !important;
   border-color: var(--e-ao-dk) !important;
