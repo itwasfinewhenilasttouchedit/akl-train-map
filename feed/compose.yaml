@@ -1,0 +1,21 @@
+services:
+  akl-feed:
+    build: .
+    container_name: akl-feed
+    restart: unless-stopped
+    environment:
+      FEED_DB: /data/feed.db
+      CR_SECRET_URL: http://control-room:8787/agent/secrets
+      CR_SECRET_TOKEN: ${CR_SECRET_TOKEN}
+    volumes:
+      - ./data:/data
+    networks: [hermes_bridge]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+networks:
+  hermes_bridge:
+    external: true

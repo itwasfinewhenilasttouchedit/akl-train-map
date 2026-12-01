@@ -1,0 +1,141 @@
+from __future__ import annotations
+import asyncio, json, logging, os, sqlite3, time
+from pathlib import Path
+from datetime import datetime, timezone
+import httpx
+from fastapi import FastAPI, Header, HTTPException
+
+DB=Path(os.getenv('FEED_DB','/data/feed.db')); LOG=logging.getLogger('akl-feed')
+AT='https://api.at.govt.nz'; JP_KEY='693150c317fc42c5a2f871aee3f586af'
+SOURCES={'serviceinfo':{'ok':0,'last':0,'errors':0},'vehicles':{'ok':0,'last':0,'errors':0},'alerts':{'ok':0,'last':0,'errors':0},'consist':{'ok':0,'last':0,'errors':0}}
+
+# Station parent codes are the public serviceinfo stop codes.
+STATIONS=['133','134','125','106','101','100','135','123','102','121','120','115','97','127','113','128','124','107','109','9218','117','98','119','244','144','277','112','605','132','131','146','136','129','105','126','140','114','122','99','108','103','141','606','130','142','143','104','277','9218']
+
+def db():
+ c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
+
+def init():
+ DB.parent.mkdir(parents=True,exist_ok=True); c=db(); c.executescript('''PRAGMA journal_mode=WAL;
+ CREATE TABLE IF NOT EXISTS snapshots(source TEXT PRIMARY KEY,fetched_at REAL NOT NULL,ok INTEGER NOT NULL,payload TEXT NOT NULL,error TEXT);
+ CREATE TABLE IF NOT EXISTS departures(stop_code TEXT PRIMARY KEY,fetched_at REAL NOT NULL,payload TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS consists(trip_id TEXT PRIMARY KEY,fetched_at REAL NOT NULL,payload TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS poll_log(source TEXT NOT NULL,at REAL NOT NULL,http_status INTEGER,ms INTEGER);
+ CREATE INDEX IF NOT EXISTS poll_log_source_at ON poll_log(source,at);'''); c.commit(); c.close()
+
+def secret(name):
+ direct=os.getenv(name)
+ if direct:return direct.strip()
+ u,t=os.getenv('CR_SECRET_URL'),os.getenv('CR_SECRET_TOKEN')
+ if not(u and t): return ''
+ try:
+  r=httpx.get(u.rstrip('/')+'/'+name,headers={'Authorization':'Bearer '+t},timeout=10)
+  return (r.json().get('value') or '').strip() if r.status_code==200 else ''
+ except Exception: return ''
+
+def save_snapshot(source,payload,ok=True,error=None,status=None,started=None):
+ now=time.time(); c=db(); c.execute('INSERT INTO snapshots(source,fetched_at,ok,payload,error) VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET fetched_at=CASE WHEN excluded.ok=1 THEN excluded.fetched_at ELSE snapshots.fetched_at END,ok=excluded.ok,payload=CASE WHEN excluded.ok=1 THEN excluded.payload ELSE snapshots.payload END,error=excluded.error',(source,now,int(ok),json.dumps(payload,separators=(',',':')),error));
+ if started is not None:c.execute('INSERT INTO poll_log VALUES(?,?,?,?)',(source,now,status,int((time.monotonic()-started)*1000)))
+ c.execute('DELETE FROM poll_log WHERE at<?',(now-7*86400,)); c.commit(); c.close(); SOURCES[source]['errors']=0 if ok else SOURCES[source]['errors']+1; SOURCES[source]['ok']=int(ok); SOURCES[source]['last']=now if ok else SOURCES[source]['last']
+
+def store_departures(code,payload):
+ c=db();c.execute('INSERT INTO departures VALUES(?,?,?) ON CONFLICT(stop_code) DO UPDATE SET fetched_at=excluded.fetched_at,payload=excluded.payload',(code,time.time(),json.dumps(payload,separators=(',',':'))));c.commit();c.close()
+def store_consist(trip,payload):
+ c=db();c.execute('INSERT INTO consists VALUES(?,?,?) ON CONFLICT(trip_id) DO UPDATE SET fetched_at=excluded.fetched_at,payload=excluded.payload',(trip,time.time(),json.dumps(payload,separators=(',',':'))));c.commit();c.close()
+
+async def get_json(client,url,key,source):
+ h={'Ocp-Apim-Subscription-Key':key}; started=time.monotonic(); status=None
+ for attempt in range(4):
+  try:
+   r=await client.get(url,headers=h); status=r.status_code; r.raise_for_status(); return r.json(),status,started
+  except Exception:
+   if attempt==3: raise
+   await asyncio.sleep(2**attempt)
+
+async def serviceinfo_loop():
+ key=JP_KEY
+ while True:
+  for code in STATIONS:
+   try:
+    async with httpx.AsyncClient(timeout=15) as c:
+     body,status,started=await get_json(c,f'{AT}/serviceinfo/v1/departures/{code}',key,'serviceinfo')
+    p=(body.get('response') or {}); p['stop_code']=code; store_departures(code,p); save_snapshot('serviceinfo',{'last_stop':code},True,status=status,started=started)
+   except Exception as e: save_snapshot('serviceinfo',{'last_stop':code},False,error=str(e)[:180],status=status if 'status' in locals() else None,started=started if 'started' in locals() else None)
+   await asyncio.sleep(1.2)
+  await asyncio.sleep(20)
+
+async def vehicles_loop():
+ from live import fetch_vehicles
+ while True:
+  started=time.monotonic()
+  try:
+   key=secret('AT_API_KEY'); entities=await fetch_vehicles(key) if key else []
+   rail=[]
+   for e in entities:
+    v=e.get('vehicle') or {}; trip=v.get('trip') or {}; route=str(trip.get('route_id') or '')
+    label=str(v.get('vehicle') or v.get('vehicle_descriptor') or v.get('label') or '')
+    if route in {'S-C-201','E-W-201','O-W-201','HUIA-404'} or label.strip().upper().startswith(('AMP','AMA')): rail.append(e)
+   save_snapshot('vehicles',{'vehicles':rail,'count':len(rail),'fetched_at':time.time()},True,status=200,started=started)
+  except Exception as e: save_snapshot('vehicles',{},False,error=str(e)[:180],status=None,started=started)
+  await asyncio.sleep(20)
+
+async def alerts_loop():
+ from alerts import fetch
+ while True:
+  started=time.monotonic()
+  try:
+   key=secret('AT_API_KEY'); payload=await fetch(key,{'S-C-201','E-W-201','O-W-201','HUIA-404'},set(),{}) if key else {}
+   save_snapshot('alerts',payload,True,status=200,started=started)
+  except Exception as e: save_snapshot('alerts',{},False,error=str(e)[:180],started=started)
+  await asyncio.sleep(300)
+
+async def consist_loop():
+ # Let the first vehicle snapshot arrive before selecting active trips.
+ await asyncio.sleep(45)
+ # Refresh consist for active trips only, using serviceinfo's public key.
+ while True:
+  try:
+   c=db(); row=c.execute("SELECT payload FROM snapshots WHERE source='vehicles'").fetchone(); c.close(); trips=[]
+   for e in (json.loads(row['payload']).get('vehicles',[]) if row else []):
+    t=(e.get('vehicle') or {}).get('trip') or {}; tid=t.get('trip_id')
+    if tid: trips.append(tid)
+   async with httpx.AsyncClient(timeout=12) as cl:
+    for tid in dict.fromkeys(trips):
+     try:
+      started=time.monotonic(); body,_,_=await get_json(cl,f'{AT}/serviceinfo/v1/vehicles/byTripId/{tid}',JP_KEY,'consist'); store_consist(tid,body); save_snapshot('consist',{'trip_id':tid},True,status=200,started=started)
+     except Exception as e: save_snapshot('consist',{'trip_id':tid},False,error=str(e)[:180],started=started if 'started' in locals() else None)
+  except Exception as e: LOG.warning('consist: %s',e)
+  await asyncio.sleep(600)
+
+app=FastAPI()
+def auth(x):
+ tok=secret('AKL_FEED_TOKEN')
+ if not tok or x != 'Bearer '+tok: raise HTTPException(401,'unauthorized')
+def wrap(source, payload, fetched):
+ age=max(0,time.time()-fetched); return {'source':source,'fetched_at':datetime.fromtimestamp(fetched,timezone.utc).isoformat(),'age_s':round(age,1),'stale':age>120,'data':payload}
+def snap(source):
+ c=db();r=c.execute('SELECT * FROM snapshots WHERE source=?',(source,)).fetchone();c.close();return wrap(source,json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
+@app.get('/health')
+def health():
+ c=db(); rows=c.execute('SELECT source,fetched_at,ok,error FROM snapshots').fetchall();c.close(); now=time.time(); return {'ok':all(r['ok'] for r in rows) if rows else False,'sources':{r['source']:{'last_ok':r['fetched_at'] if r['ok'] else None,'age_s':round(now-r['fetched_at'],1) if r['fetched_at'] else None,'error_count':SOURCES.get(r['source'],{}).get('errors',0),'error':r['error']} for r in rows}}
+@app.get('/v1/vehicles')
+def vehicles(authorization: str|None=Header(None)):
+ auth(authorization);return snap('vehicles')
+@app.get('/v1/alerts')
+def alert_api(authorization: str|None=Header(None)):
+ auth(authorization);return snap('alerts')
+@app.get('/v1/departures/{stop_code}')
+def dep(stop_code:str,authorization: str|None=Header(None)):
+ auth(authorization);c=db();r=c.execute('SELECT fetched_at,payload FROM departures WHERE stop_code=?',(stop_code,)).fetchone();c.close();return wrap('serviceinfo',json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
+@app.get('/v1/departures')
+def deps(authorization: str|None=Header(None)):
+ auth(authorization);c=db();rs=c.execute('SELECT stop_code,fetched_at,payload FROM departures').fetchall();c.close();return {'source':'serviceinfo','fetched_at':datetime.now(timezone.utc).isoformat(),'age_s':0,'stale':False,'data':{r['stop_code']:wrap('serviceinfo',json.loads(r['payload']),r['fetched_at']) for r in rs}}
+@app.get('/v1/consist/{trip_id}')
+def consist(trip_id:str,authorization: str|None=Header(None)):
+ auth(authorization);c=db();r=c.execute('SELECT fetched_at,payload FROM consists WHERE trip_id=?',(trip_id,)).fetchone();c.close();return wrap('serviceinfo',json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
+@app.get('/v1/snapshot')
+def snapshot(authorization: str|None=Header(None)):
+ auth(authorization);return {'vehicles':snap('vehicles'),'alerts':snap('alerts'),'departures':deps(authorization),'serviceinfo':snap('serviceinfo')}
+@app.on_event('startup')
+async def startup():
+ init(); app.state.tasks=[asyncio.create_task(x()) for x in (serviceinfo_loop,vehicles_loop,alerts_loop,consist_loop)]
