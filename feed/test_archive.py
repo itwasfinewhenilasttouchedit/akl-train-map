@@ -1,10 +1,53 @@
+import asyncio
 import tempfile
 import json
 import os
 from pathlib import Path
 from archive import Archive
 from live import STOP_IDS, index_cancellations, index_updates
-from feed import split_entities, next_interval, rail_vehicle_entities
+import feed as feed_module
+from feed import split_entities, next_interval, rail_vehicle_entities, serviceinfo_pause
+
+
+def test_serviceinfo_pause_active_is_20_seconds(monkeypatch):
+ sleeps = []
+ async def fake_sleep(seconds): sleeps.append(seconds)
+ monkeypatch.setattr(feed_module.asyncio, 'sleep', fake_sleep)
+ feed_module.REALTIME_STATE['mode'] = 'active'
+ asyncio.run(serviceinfo_pause())
+ assert sleeps == [20]
+
+
+def test_serviceinfo_pause_idle_ends_at_idle_interval(monkeypatch):
+ now = [0]
+ sleeps = []
+ class Clock:
+  def time(self): return now[0]
+ async def fake_sleep(seconds):
+  sleeps.append(seconds); now[0] += seconds
+ monkeypatch.setenv('FEED_IDLE_INTERVAL_S', '10')
+ monkeypatch.setattr(feed_module.asyncio, 'get_running_loop', lambda: Clock())
+ monkeypatch.setattr(feed_module.asyncio, 'sleep', fake_sleep)
+ feed_module.REALTIME_STATE['mode'] = 'idle'
+ asyncio.run(serviceinfo_pause())
+ assert sleeps == [5, 5]
+ assert now[0] == 10
+
+
+def test_serviceinfo_pause_idle_wakes_when_active(monkeypatch):
+ now = [0]
+ sleeps = []
+ class Clock:
+  def time(self): return now[0]
+ async def fake_sleep(seconds):
+  sleeps.append(seconds); now[0] += seconds; feed_module.REALTIME_STATE['mode'] = 'active'
+ monkeypatch.setenv('FEED_IDLE_INTERVAL_S', '10')
+ monkeypatch.setattr(feed_module.asyncio, 'get_running_loop', lambda: Clock())
+ monkeypatch.setattr(feed_module.asyncio, 'sleep', fake_sleep)
+ feed_module.REALTIME_STATE['mode'] = 'idle'
+ asyncio.run(serviceinfo_pause())
+ assert sleeps == [5]
+ assert now[0] == 5
 
 
 def test_next_interval_idle_without_rail_trips():
