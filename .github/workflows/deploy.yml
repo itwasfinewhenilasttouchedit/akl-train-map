@@ -110,6 +110,7 @@ jobs:
           test -f src/test_order_latch_e2e.py || { echo "order-latch e2e gate missing"; exit 1; }
           test -f src/test_canonical.py || { echo "canonical-redirect gate missing"; exit 1; }
           test -f src/test_accesslog.py || { echo "access-log gate missing"; exit 1; }
+          test -f src/test_gtfs_sanity.py || { echo "gtfs sanity gate missing"; exit 1; }
           python src/test_feedback.py
           python src/test_consist_at.py
           python src/test_alerts.py
@@ -142,6 +143,7 @@ jobs:
           # degrade to disabled rather than 500 the site, and a user agent
           # containing a double quote must not desynchronise the log parser.
           ARCHIVE_DB=off python src/test_accesslog.py
+          python src/test_gtfs_sanity.py
           # /api/fleet merges the archive's unit table with service.py's live
           # services[]. Neither half is testable in the browser: the dev
           # server has no AT key (no live units) and the CI container's

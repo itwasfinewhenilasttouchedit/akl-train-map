@@ -14,6 +14,8 @@ import io
 import json
 import re
 import math
+import os
+import sys
 import zipfile
 import urllib.request
 from pathlib import Path
@@ -23,6 +25,11 @@ OUT = Path(__file__).resolve().parent.parent / "output"
 OUT.mkdir(exist_ok=True)
 ZIP = OUT / "gtfs.zip"
 GTFS_URL = "https://gtfs.at.govt.nz/gtfs.zip"
+
+# AT's 2026-12-02 GTFS dropped three rail lines; fail a collapsed map so the
+# S21 pull deploy rolls back instead of shipping it.
+REQUIRED_LINES = ("S-C", "E-W", "O-W")
+MIN_STOPS = 80
 
 # AT publishes the SAME schedule two ways: this keyless zip, and a keyed
 # GTFS API at /gtfs/v3/* (separate from the realtime API). Verified they
@@ -43,6 +50,15 @@ LINE_COLOUR = {"S-C": "#e4002b", "E-W": "#f5a623", "O-W": "#00a650",
 COLOUR_OVERRIDE = {"HUIA": "#c678dd"}
 LINE_NAME = {"S-C": "Southern / Onehunga loop", "E-W": "Eastern / Western",
              "O-W": "Onehunga", "HUIA": "Huia"}
+
+
+def sanity_check(route_meta: dict, web_stops: dict) -> list[str]:
+    """Return problems that indicate a collapsed rail map."""
+    problems = [f"missing required rail line {line}" for line in REQUIRED_LINES
+                if line not in route_meta]
+    if len(web_stops) < MIN_STOPS:
+        problems.append(f"only {len(web_stops)} rail stops (minimum {MIN_STOPS})")
+    return problems
 
 
 def download() -> None:
@@ -233,6 +249,21 @@ def main() -> None:
             "name": LINE_NAME.get(short, routes[rid].get("route_long_name") or short),
             "colour": colour,
         }
+
+    problems = sanity_check(route_meta, stops)
+    if problems:
+        version = feed_version(z) or "unknown"
+        if os.environ.get("GTFS_SANITY") == "off":
+            print("WARNING: GTFS SANITY CHECK DISABLED; continuing with invalid feed",
+                  file=sys.stderr)
+            for problem in problems:
+                print(f"GTFS SANITY WARNING: {problem}", file=sys.stderr)
+            print(f"  feed_version: {version}", file=sys.stderr)
+        else:
+            for problem in problems:
+                print(f"GTFS SANITY FAIL: {problem}", file=sys.stderr)
+            print(f"  feed_version: {version}", file=sys.stderr)
+            raise SystemExit(1)
 
     # median scheduled hop duration between stop code pairs (route-scoped)
     hop_samples: dict[str, list[int]] = defaultdict(list)
