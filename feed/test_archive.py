@@ -1,6 +1,44 @@
 import tempfile
+import json
 from pathlib import Path
 from archive import Archive
+from live import STOP_IDS, index_cancellations, index_updates
+
+
+def test_tripupdate_indexing_skips_unmapped_stops_and_carries_dates():
+ if not STOP_IDS:
+  STOP_IDS.update(json.loads((Path(__file__).parent / 'output' / 'rail_geo.json').read_text())['stop_ids'])
+ mapped_id = next(iter(STOP_IDS))
+ entities = [
+  {'trip_update': {'trip': {'trip_id': 'T1', 'route_id': 'S-C-201'},
+                   'stop_time_update': [
+                    {'stop_id': mapped_id, 'departure': {'time': 100}},
+                    {'stop_id': 'NOPE', 'departure': {'time': 200}},
+                   ]}},
+  {'trip_update': {'trip': {'trip_id': 'T2', 'route_id': 'S-C-201',
+                            'schedule_relationship': '3',
+                            'start_time': '08:00:00', 'start_date': '20261202'},
+                   'stop_time_update': [
+                    {'stop_id': mapped_id, 'schedule_relationship': 1},
+                    {'stop_id': 'NOPE', 'schedule_relationship': 1},
+                   ]}},
+  {'trip_update': {'trip': {'trip_id': 'T3', 'route_id': 'E-W-201',
+                            'schedule_relationship': 3,
+                            'start_date': '20261202'}}},
+ ]
+ updates = index_updates(entities)
+ cancellations = index_cancellations(entities)
+ assert updates['T1']['code'] == STOP_IDS[mapped_id]
+ assert updates['T1']['code'] != 'NOPE'
+ assert updates['T1']['route_id'] == 'S-C-201'
+ assert cancellations['T2']['cancelled'] is True
+ assert cancellations['T3']['cancelled'] is True
+ assert cancellations['T2']['skipped'] == [STOP_IDS[mapped_id]]
+ assert 'NOPE' not in cancellations['T2']['skipped']
+ assert cancellations['T2']['start_time'] == '08:00:00'
+ assert cancellations['T2']['start_date'] == '20261202'
+ assert cancellations['T3']['start_date'] == '20261202'
+
 
 def test_trip_delay_dedupe_and_cancel():
  with tempfile.TemporaryDirectory() as d:

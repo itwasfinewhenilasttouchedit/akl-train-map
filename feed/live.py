@@ -302,52 +302,10 @@ def next_call(trip: dict, lat: float, lon: float, now: float):
     return prev_code, nxt_code, due, prog
 
 
-def unit_label(raw: str) -> str | None:
- s=' '.join((raw or '').split()); return s or None
-
-def num(v):
- try:return float(v) if v is not None and not isinstance(v,bool) else None
- except (TypeError,ValueError):return None
-
 async def fetch_tripupdates(key: str) -> list[dict]:
  async with httpx.AsyncClient(timeout=25) as c:
   r=await c.get(TRIPUPDATES,headers={'Ocp-Apim-Subscription-Key':key}); r.raise_for_status()
   return ((r.json().get('response') or {}).get('entity') or [])
-
-def _stop_code(stop_id):
- return STOP_IDS.get(stop_id) or stop_id
-
-def index_updates(entities):
- out={}
- for e in entities:
-  tu=e.get('trip_update') or {}; trip=tu.get('trip') or {}; tid=trip.get('trip_id')
-  if not tid:continue
-  best=None; stu=tu.get('stop_time_update'); items=stu if isinstance(stu,list) else [stu] if stu else []
-  for s in items:
-   if not isinstance(s,dict):continue
-   ev=s.get('departure') or s.get('arrival') or {}; t=num(ev.get('time'))
-   if t is None:continue
-   cand={'code':_stop_code(s.get('stop_id')),'t':t,'delay':num(ev.get('delay')),'seq':s.get('stop_sequence'),'route_id':trip.get('route_id')}
-   if best is None or cand['t']>best['t']:best=cand
-  lab=unit_label(((tu.get('vehicle') or {}).get('label') or ''))
-  if best is None and not lab:continue
-  if best is None:best={'code':None,'t':None,'delay':num(tu.get('delay')),'seq':None,'route_id':trip.get('route_id')}
-  if best.get('delay') is None:best['delay']=num(tu.get('delay'))
-  if lab:best['unit']=lab
-  out[tid]=best
- return out
-
-def index_cancellations(entities):
- out={}
- for e in entities:
-  tu=e.get('trip_update') or {}; trip=tu.get('trip') or {}; tid=trip.get('trip_id')
-  if not tid:continue
-  skipped=[]; stu=tu.get('stop_time_update'); items=stu if isinstance(stu,list) else [stu] if stu else []
-  for s in items:
-   if isinstance(s,dict) and str(s.get('schedule_relationship') or '')=='1':skipped.append(_stop_code(s.get('stop_id')))
-  if str(trip.get('schedule_relationship') or '')=='3' or skipped:
-   out[tid]={'cancelled':str(trip.get('schedule_relationship') or '')=='3','skipped':skipped,'route_id':trip.get('route_id'),'unit':unit_label(((tu.get('vehicle') or {}).get('label') or ''))}
- return out
 
 async def fetch_vehicles(key: str) -> list[dict]:
     async with httpx.AsyncClient(timeout=25) as c:
@@ -421,7 +379,8 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for e in entities:
         tu = e.get("trip_update") or {}
-        tid = (tu.get("trip") or {}).get("trip_id")
+        trip = tu.get("trip") or {}
+        tid = trip.get("trip_id")
         if not tid:
             continue
         stu = tu.get("stop_time_update")
@@ -436,7 +395,8 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             if not code or t is None:
                 continue
             cand = {"code": code, "t": t, "delay": num(ev.get("delay")),
-                    "seq": s.get("stop_sequence")}
+                    "seq": s.get("stop_sequence"),
+                    "route_id": trip.get("route_id")}
             if best is None or cand["t"] > best["t"]:      # latest event seen
                 best = cand
         # The vehicle label, when tripupdates carries one. This matters well
@@ -455,7 +415,8 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             # serving cached data behind an error banner.
             if best is None:
                 out.setdefault(tid, {"code": None, "t": None,
-                                     "delay": None, "seq": None})["unit"] = lab
+                                     "delay": None, "seq": None,
+                                     "route_id": trip.get("route_id")})["unit"] = lab
                 continue
             best["unit"] = lab
         if best:
@@ -508,6 +469,7 @@ def index_cancellations(entities: list[dict]) -> dict[str, dict]:
         if rel == "3" or skipped:
             out[str(tid)] = {"cancelled": rel == "3", "skipped": skipped,
                              "route_id": trip.get("route_id"),
+                             "unit": unit_label(((tu.get("vehicle") or {}).get("label") or "")),
                              "start_time": trip.get("start_time"),
                              "start_date": trip.get("start_date")}
     return out
