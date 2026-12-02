@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Station-page contracts: facts, crawlable departures and fallback behaviour."""
-import os, sys, tempfile, unittest
+import os, re, sys, tempfile, unittest
 os.environ["FEEDBACK_DB"] = tempfile.mktemp()
 os.environ["ARCHIVE_DB"] = "off"
 os.environ["ORDER_LATCH"] = tempfile.mktemp()
@@ -27,7 +27,20 @@ class TestStationPages(unittest.TestCase):
         self.assertNotIn("first train", r.text.lower())
         self.assertNotIn("frequency", r.text.lower())
 
-    def test_waitemata_has_no_self_journey(self):
+    def test_station_copy_has_rider_line_names_and_deduped_neighbours(self):
+        for slug in ('glen-eden', 'waitemata', 'newmarket', 'penrose', 'onehunga', 'pukekohe'):
+            r = self.client.get('/station/' + slug)
+            self.assertEqual(r.status_code, 200)
+            visible = re.sub(r'<script.*?</script>', '', r.text, flags=re.S)
+            self.assertNotRegex(visible, r'(?<![A-Za-z])[EOS]-[WC](?![A-Za-z])')
+            neighbours = re.search(r'Neighbouring stations</h2><ul class="cols">(.*?)</ul>', visible, re.S)
+            if neighbours:
+                names = re.findall(r'<a class="chip"[^>]*>([^<]+)</a>', neighbours.group(1))
+                self.assertEqual(len(names), len(set(names)), slug)
+        glen = re.sub(r'<script.*?</script>', '', self.client.get('/station/glen-eden').text, flags=re.S)
+        self.assertIn('Onehunga–West services', glen)
+        self.assertNotIn('Onehunga Line', glen)
+
         r = self.client.get("/station/waitemata")
         self.assertEqual(r.status_code, 200)
         self.assertNotIn("Journey to Waitematā", r.text)
