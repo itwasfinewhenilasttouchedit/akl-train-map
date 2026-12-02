@@ -15,13 +15,16 @@ import json
 import re
 import math
 import os
+import shutil
 import sys
 import zipfile
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from collections import Counter, defaultdict
 
-OUT = Path(__file__).resolve().parent.parent / "output"
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "output"
 OUT.mkdir(exist_ok=True)
 ZIP = OUT / "gtfs.zip"
 GTFS_URL = "https://gtfs.at.govt.nz/gtfs.zip"
@@ -59,6 +62,43 @@ def sanity_check(route_meta: dict, web_stops: dict) -> list[str]:
     if len(web_stops) < MIN_STOPS:
         problems.append(f"only {len(web_stops)} rail stops (minimum {MIN_STOPS})")
     return problems
+
+
+def keep_last_good(problems: list[str], version: str) -> bool:
+    """Restore validated geometry from the previous image, if available."""
+    fallback_dir = Path(os.environ.get("GEO_LASTGOOD_DIR") or ROOT / "lastgood")
+    server = fallback_dir / "rail_geo.json"
+    web = fallback_dir / "rail_geo.web.json"
+    try:
+        server_data = json.loads(server.read_text())
+        web_data = json.loads(web.read_text())
+        if not isinstance(server_data, dict) or not isinstance(web_data, dict):
+            raise ValueError("fallback files must contain JSON objects")
+        if not isinstance(web_data.get("routes"), dict) or not isinstance(web_data.get("stops"), dict):
+            raise ValueError("web fallback lacks routes/stops dictionaries")
+        web_problems = sanity_check(web_data["routes"], web_data["stops"])
+        if web_problems:
+            raise ValueError("web fallback failed sanity check: " + "; ".join(web_problems))
+        if server.stat().st_size <= 1_000_000:
+            raise ValueError("server fallback is not larger than 1 MB")
+        if isinstance(server_data.get("routes"), dict) and isinstance(server_data.get("stops"), dict):
+            server_problems = sanity_check(server_data["routes"], server_data["stops"])
+            if server_problems:
+                raise ValueError("server fallback failed sanity check: " + "; ".join(server_problems))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        print(f"GTFS SANITY FAIL: invalid last-good geometry ({exc})", file=sys.stderr)
+        return False
+
+    OUT.mkdir(exist_ok=True)
+    shutil.copyfile(server, OUT / "rail_geo.json")
+    shutil.copyfile(web, ROOT / "web" / "rail_geo.json")
+    payload = {"fallback": True, "problems": problems,
+               "rejected_feed_version": version,
+               "at": datetime.now(timezone.utc).isoformat()}
+    (OUT / "geo_fallback.json").write_text(json.dumps(payload))
+    print(f"WARNING: keeping last good rail geometry from {fallback_dir}; map will not reflect this GTFS release",
+          file=sys.stderr)
+    return True
 
 
 def download() -> None:
@@ -263,6 +303,9 @@ def main() -> None:
             for problem in problems:
                 print(f"GTFS SANITY FAIL: {problem}", file=sys.stderr)
             print(f"  feed_version: {version}", file=sys.stderr)
+            if keep_last_good(problems, version):
+                return
+            print("no valid last-good geometry; refusing to build", file=sys.stderr)
             raise SystemExit(1)
 
     # median scheduled hop duration between stop code pairs (route-scoped)
@@ -407,6 +450,7 @@ def main() -> None:
     print("wrote", wp, wp.stat().st_size, "bytes",
           {k: len(v["path"]) for k, v in web_shapes.items()})
     print("routes:", route_meta)
+    (OUT / "geo_fallback.json").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

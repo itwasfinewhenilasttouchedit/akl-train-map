@@ -381,6 +381,13 @@ def _revision() -> str | None:
 
 
 REVISION = _revision()
+GEO_FALLBACK = None
+try:
+    _fallback_path = Path(__file__).resolve().parent.parent / "output" / "geo_fallback.json"
+    if _fallback_path.exists():
+        GEO_FALLBACK = json.loads(_fallback_path.read_text())
+except (OSError, json.JSONDecodeError):
+    GEO_FALLBACK = None
 
 
 @app.get("/api/health")
@@ -398,7 +405,8 @@ async def api_health() -> dict:
             "last_fetch": STATE["fetched"], "error": STATE["error"],
             # Lets a deploy be verified from outside, which it previously
             # could not be -- see _revision().
-            "revision": REVISION}
+            "revision": REVISION,
+            "geo_fallback": GEO_FALLBACK}
 
 
 @app.get("/api/archive")

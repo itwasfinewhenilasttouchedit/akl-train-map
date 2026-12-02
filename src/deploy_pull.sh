@@ -136,12 +136,33 @@ fi
 # re-pointed after the new image proves it answers /api/health, so a commit
 # that fails to build or boot cannot take the site down.
 CAND_TAG="akl-train-map:candidate"
+rm -f lastgood/*
+LIVE_GEOMETRY_CONTAINER="akl-geometry-seed-$$"
+if docker create --name "$LIVE_GEOMETRY_CONTAINER" akl-train-map:local >/dev/null 2>&1; then
+  if docker cp "$LIVE_GEOMETRY_CONTAINER:/app/output/rail_geo.json" lastgood/rail_geo.json \
+      && docker cp "$LIVE_GEOMETRY_CONTAINER:/app/web/rail_geo.json" lastgood/rail_geo.web.json; then
+    log "seeded last-good rail geometry from live image"
+  else
+    log "could not seed last-good rail geometry from live image; build will fail closed if GTFS is bad"
+  fi
+  docker rm "$LIVE_GEOMETRY_CONTAINER" >/dev/null 2>&1 || true
+else
+  log "live image akl-train-map:local unavailable; build will fail closed if GTFS is bad"
+fi
+cleanup_lastgood() { rm -f lastgood/*; }
+trap cleanup_lastgood EXIT
+
 log "building candidate image (arm64, expect ~40s warm / ~2m cold)"
 if ! docker build --quiet -t "$CAND_TAG" -f Dockerfile . ; then
   log "build FAILED at $REMOTE_SHA; live container untouched"
   rollback
   exit 1
 fi
+FALLBACK_JSON="$(docker run --rm --entrypoint cat "$CAND_TAG" /app/output/geo_fallback.json 2>/dev/null || true)"
+if [ -n "$FALLBACK_JSON" ]; then
+  log "WARNING geometry kept from previous image: $FALLBACK_JSON"
+fi
+cleanup_lastgood
 
 # -------------------------------------------------------- smoke-test candidate
 # Boot the candidate on a spare port with its own throwaway state dir, so the
