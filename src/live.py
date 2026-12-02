@@ -33,6 +33,8 @@ from datetime import datetime, timezone, timedelta
 
 import httpx
 
+import feed_client
+
 LOG = logging.getLogger("akl.live")
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -463,16 +465,25 @@ def index_cancellations(entities: list[dict]) -> dict[str, dict]:
 async def collect() -> dict:
     """One poll of the realtime feed -> live train list."""
     t0 = time.time()
-    key = api_key()
-    if not key:
-        import live_infer                                  # keyless fallback
-        d = await live_infer.collect()
-        d["source"] = "departures-inference"
-        return d
-
-    entities, updates = await fetch_both(key)
-    pred = index_updates(updates)
-    cancels = index_cancellations(updates)
+    feed_age, feed_stale = 0.0, False
+    if feed_client.enabled():
+        vehicles, v_age, v_stale = await feed_client.get("vehicles")
+        tripdata, t_age, t_stale = await feed_client.get("tripupdates")
+        entities = (vehicles or {}).get("vehicles") or []
+        pred = (tripdata or {}).get("trips") or {}
+        cancels = (tripdata or {}).get("cancelled") or {}
+        feed_age = max(v_age, t_age)
+        feed_stale = v_stale or t_stale
+    else:
+        key = api_key()
+        if not key:
+            import live_infer                                  # keyless fallback
+            d = await live_infer.collect()
+            d["source"] = "departures-inference"
+            return d
+        entities, updates = await fetch_both(key)
+        pred = index_updates(updates)
+        cancels = index_cancellations(updates)
     now = time.time()
     trains, stale, no_trip, with_pred, oos = [], 0, 0, 0, 0
 
@@ -610,6 +621,8 @@ async def collect() -> dict:
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "poll_ms": int((time.time() - t0) * 1000),
         "source": "gtfs-realtime",
+        **({"feed_age_s": round(feed_age, 1), "stale": bool(feed_stale)}
+           if feed_client.enabled() else {}),
         "vehicles_in_feed": len(entities),
         "trip_updates": len(pred),
         # trip_id -> unit for EVERY trip the feeds name a vehicle for, including

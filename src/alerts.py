@@ -45,6 +45,8 @@ from typing import Any
 
 import httpx
 
+import feed_client
+
 log = logging.getLogger(__name__)
 
 URL = "https://api.at.govt.nz/realtime/legacy/servicealerts"
@@ -146,6 +148,12 @@ async def fetch(key: str, rail_routes: set[str], rail_stop_ids: set[str],
     rest of the app uses, so the client never has to know AT's ids.
     """
     now = time.time()
+    if feed_client.enabled():
+        data, age, stale = await feed_client.get("alerts")
+        out = dict(data or {"now": [], "upcoming": []})
+        out["feed_age_s"] = round(age, 1)
+        out["stale"] = bool(stale)
+        return out
     if _cache[1] is not None and now - _cache[0] < CACHE_TTL_S:
         return _cache[1]
 
