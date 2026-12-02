@@ -3,7 +3,7 @@ from pathlib import Path
 from archive import Archive
 
 def test_archive_rows():
- with tempfile.TemporaryDirectory(dir='/opt/data/cache') as d:
+ with tempfile.TemporaryDirectory() as d:
   a=Archive(Path(d)/'archive.db'); a.open()
   e={'vehicle':{'vehicle':'AMP 701','timestamp':95,'trip':{'trip_id':'T1','route_id':'S-C-201'},'position':{'latitude':-36.9,'longitude':174.8,'speed':12.3,'bearing':90}}}
   assert a.record_vehicles([e],100)==1
