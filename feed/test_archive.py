@@ -3,6 +3,22 @@ import json
 from pathlib import Path
 from archive import Archive
 from live import STOP_IDS, index_cancellations, index_updates
+from feed import split_entities
+
+
+def test_combined_entities_split_by_type():
+ entities = [
+  {'vehicle': {'vehicle': 'AMP 701'}}, {'vehicle': {'vehicle': 'AMP 702'}},
+  {'trip_update': {'trip': {'trip_id': 'T1'}}}, {'trip_update': {'trip': {'trip_id': 'T2'}}},
+  {'alert': {'header_text': {'translation': [{'text': 'x'}]}}},
+ ]
+ parts = split_entities(entities)
+ assert len(parts['vehicles']) == 2
+ assert len(parts['tripupdates']) == 2
+ assert len(parts['alerts']) == 1
+ assert all('vehicle' in e for e in parts['vehicles'])
+ assert all('trip_update' in e for e in parts['tripupdates'])
+ assert 'alert' in parts['alerts'][0]
 
 
 def test_tripupdate_indexing_skips_unmapped_stops_and_carries_dates():

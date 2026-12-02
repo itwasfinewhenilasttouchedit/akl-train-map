@@ -1,4 +1,4 @@
-"""Rail service alerts from AT's GTFS-realtime `servicealerts` feed.
+"""Rail service alerts from AT's combined GTFS-realtime feed.
 
 This feed was not consumed at all before. A field census of every reachable AT
 endpoint found 50 populated fields we ignored, and this was the largest gap by
@@ -37,17 +37,12 @@ Failure is non-fatal by design: on any error the last good list is served and
 """
 from __future__ import annotations
 
-import gzip
 import json
 import logging
 import time
 from typing import Any
 
-import httpx
-
 log = logging.getLogger(__name__)
-
-URL = "https://api.at.govt.nz/realtime/legacy/servicealerts"
 
 # Human-authored notices; they do not change on a 20-second cadence.
 CACHE_TTL_S = 300
@@ -139,38 +134,17 @@ def _rail_entities(alert: dict, rail_routes: set[str],
 
 async def fetch(key: str, rail_routes: set[str], rail_stop_ids: set[str],
                 stop_code: dict[str, str] | None = None,
-                station_name=None) -> dict:
+                station_name=None, entities: list[dict] | None = None) -> dict:
     """Rail alerts, bucketed into now/upcoming. Cached; never raises.
 
     `stop_code`/`station_name` translate AT stop_ids into the station names the
     rest of the app uses, so the client never has to know AT's ids.
     """
     now = time.time()
-    if _cache[1] is not None and now - _cache[0] < CACHE_TTL_S:
-        return _cache[1]
-
-    try:
-        headers = {"Ocp-Apim-Subscription-Key": key, "Accept-Encoding": "gzip"}
-        async with httpx.AsyncClient(timeout=25) as c:
-            r = await c.get(URL, headers=headers)
-            r.raise_for_status()
-            body = r.content
-            # httpx normally decompresses, but AT has returned a gzip body with
-            # no/err Content-Encoding before; sniff the magic bytes to be sure.
-            if body[:2] == b"\x1f\x8b":
-                body = gzip.decompress(body)
-            raw = json.loads(body.decode())
-    except Exception as e:                                    # noqa: BLE001
-        log.warning("servicealerts fetch failed: %s", e)
-        if _cache[1] is not None:
-            stale = dict(_cache[1])
-            stale["error"] = str(e)[:200]
-            stale["stale"] = True
-            return stale
-        return {"now": [], "upcoming": [], "error": str(e)[:200],
-                "total_feed": 0, "generated": int(now)}
-
-    entities = ((raw.get("response") or {}).get("entity")) or []
+    if entities is None:
+        if _cache[1] is not None and now - _cache[0] < CACHE_TTL_S:
+            return _cache[1]
+        entities = []
     buckets: dict[str, list[dict]] = {"now": [], "upcoming": []}
 
     for e in entities:

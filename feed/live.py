@@ -5,8 +5,8 @@ heading, speed, occupancy and the **unit number** (e.g. "AMP 973"). It needs a
 registered AT API key — free from https://dev-portal.at.govt.nz — supplied as
 AT_API_KEY, or pulled from the control-room key manager (see secret_key()).
 
-One request to /realtime/legacy/vehiclelocations returns every vehicle in
-Auckland (~1500); we keep the rail ones. Each in-service entity carries a
+One request to AT's combined `/realtime/legacy` endpoint returns every
+vehicle in Auckland (~1500); we keep the rail ones. Each in-service entity carries a
 trip_id, so the GTFS schedule built by build_static.py tells us which station
 is next and when it is due — no departures polling at all.
 
@@ -36,10 +36,11 @@ import httpx
 LOG = logging.getLogger("akl.live")
 
 ROOT = Path(__file__).resolve().parent.parent
+GEO_PATH = Path("/output/rail_geo.json")
 try:
-    GEO = json.loads((ROOT / "output" / "rail_geo.json").read_text())
+    GEO = json.loads(GEO_PATH.read_text())
 except FileNotFoundError:
-    # The standalone feed only uses fetch_vehicles(); geometry belongs to the app.
+    # Keep imports usable in local/test checkouts without the compose mount.
     GEO = {"stops": {}, "shapes": {}, "shape_cum": {}, "routes": {}, "trips": {}, "stop_ids": {}}
 STOPS: dict[str, dict] = GEO["stops"]
 SHAPES: dict[str, list] = GEO["shapes"]
@@ -48,20 +49,13 @@ ROUTES: dict[str, dict] = GEO["routes"]
 TRIPS: dict[str, dict] = GEO.get("trips", {})
 
 BASE = "https://api.at.govt.nz"
-VEHICLES = f"{BASE}/realtime/legacy/vehiclelocations"
-TRIPUPDATES = f"{BASE}/realtime/legacy/tripupdates"
+COMBINED = f"{BASE}/realtime/legacy"
 RAIL_ROUTE_IDS = {"S-C-201", "E-W-201", "O-W-201", "HUIA-404"}
 RAIL_UNIT_PREFIXES = ("AMP", "AMA")
 
-# Trip updates are fetched at 1/3 the rate of positions. See fetch_both() for
-# the reasoning; in short, a `delay` is stable over minutes while a position is
-# not, and AT's free tier allows 35,000 calls/month. Mutable list rather than
-# two module globals so fetch_both() can write it without a `global`.
-# [0] = fetch time, [1] = last good entity list (None until the first success).
-UPDATES_TTL_S = 60
-_updates_cache: list = [0.0, None]
-RAIL_ROUTE_IDS = {"S-C-201", "E-W-201", "O-W-201", "HUIA-404"}
 STOP_IDS: dict[str, str] = GEO.get("stop_ids", {})
+if not STOP_IDS:
+    LOG.warning("rail geometry missing or has no stop_ids: %s", GEO_PATH)
 NZ = timezone(timedelta(hours=13))        # NZDT; GTFS times are local service time
 
 # Rail units identify themselves by label prefix. Verified against a full feed
@@ -302,62 +296,11 @@ def next_call(trip: dict, lat: float, lon: float, now: float):
     return prev_code, nxt_code, due, prog
 
 
-async def fetch_tripupdates(key: str) -> list[dict]:
- async with httpx.AsyncClient(timeout=25) as c:
-  r=await c.get(TRIPUPDATES,headers={'Ocp-Apim-Subscription-Key':key}); r.raise_for_status()
-  return ((r.json().get('response') or {}).get('entity') or [])
-
-async def fetch_vehicles(key: str) -> list[dict]:
+async def fetch_combined(key: str) -> list[dict]:
     async with httpx.AsyncClient(timeout=25) as c:
-        r = await c.get(VEHICLES, headers={"Ocp-Apim-Subscription-Key": key})
+        r = await c.get(COMBINED, headers={"Ocp-Apim-Subscription-Key": key})
         r.raise_for_status()
-        body = r.json()
-    resp = body.get("response") or {}
-    return resp.get("entity") or []
-
-
-async def fetch_both(key: str) -> tuple[list[dict], list[dict]]:
-    """Vehicle positions and trip updates, concurrently.
-
-    Trip updates carry the *predicted* arrival/departure time and delay per
-    stop, which is what makes an ETA honest — the GTFS schedule alone only says
-    when a train was supposed to be there.
-
-    The two feeds are deliberately NOT fetched at the same rate. Positions move
-    every few seconds and must be fresh. A `delay` does not: it is a number of
-    seconds that drifts over minutes, and we apply it to a timetable time, so a
-    delay up to a minute old gives an ETA that is wrong by at most that drift —
-    invisible next to the 30 s granularity the UI shows. Refetching it every
-    20 s spent 4,320 calls/day of a 35,000/month quota to re-learn the same
-    number. Positions stay at full rate; updates are cached for UPDATES_TTL_S.
-    """
-    h = {"Ocp-Apim-Subscription-Key": key}
-    async with httpx.AsyncClient(timeout=25) as c:
-        async def get(url: str) -> list[dict]:
-            try:
-                r = await c.get(url, headers=h)
-                r.raise_for_status()
-                return (r.json().get("response") or {}).get("entity") or []
-            except Exception as e:
-                LOG.warning("feed %s failed: %s", url.rsplit("/", 1)[-1], e)
-                return []
-
-        now = time.time()
-        fresh = _updates_cache[1] is not None and now - _updates_cache[0] < UPDATES_TTL_S
-        if fresh:
-            # Serve the cached updates; only pay for positions this poll.
-            return await get(VEHICLES), _updates_cache[1]
-
-        vehicles, updates = await asyncio.gather(get(VEHICLES), get(TRIPUPDATES))
-        if updates:
-            # Only cache a non-empty answer: caching [] would blind every ETA
-            # for the whole TTL on one transient failure.
-            _updates_cache[0], _updates_cache[1] = now, updates
-        elif _updates_cache[1] is not None:
-            # The fetch failed. Last good beats nothing, same reasoning as
-            # consist_at's STALE_OK_S.
-            return vehicles, _updates_cache[1]
-        return vehicles, updates
+        return ((r.json().get("response") or {}).get("entity") or [])
 
 
 def index_updates(entities: list[dict]) -> dict[str, dict]:
@@ -400,8 +343,8 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             if best is None or cand["t"] > best["t"]:      # latest event seen
                 best = cand
         # The vehicle label, when tripupdates carries one. This matters well
-        # beyond delays: tripupdates knows a vehicle for roughly 2.5x as many
-        # rail trips as vehiclelocations does (measured 28 vs 11), because a
+        # beyond delays: the combined feed knows a vehicle for roughly 2.5x as many
+        # rail trips as the position stream does (measured 28 vs 11), because a
         # train is assigned to its next run before it starts physically
         # reporting against it. Where both feeds had a label they agreed on it
         # in every case, so this is extra coverage, not a conflicting source.
@@ -485,7 +428,9 @@ async def collect() -> dict:
         d["source"] = "departures-inference"
         return d
 
-    entities, updates = await fetch_both(key)
+    entities = await fetch_combined(key)
+    updates = [e for e in entities if "trip_update" in e]
+    entities = [e for e in entities if "vehicle" in e]
     pred = index_updates(updates)
     cancels = index_cancellations(updates)
     now = time.time()

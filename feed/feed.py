@@ -66,45 +66,82 @@ async def serviceinfo_loop():
    await asyncio.sleep(1.2)
   await asyncio.sleep(20)
 
-async def vehicles_loop():
- from live import fetch_vehicles
- while True:
-  started=time.monotonic()
-  try:
-   key=secret('AT_API_KEY'); entities=await fetch_vehicles(key) if key else []
-   rail=[]
-   for e in entities:
-    v=e.get('vehicle') or {}; trip=v.get('trip') or {}; route=str(trip.get('route_id') or '')
-    label=str(v.get('vehicle') or v.get('vehicle_descriptor') or v.get('label') or '')
-    if route in {'S-C-201','E-W-201','O-W-201','HUIA-404'} or label.strip().upper().startswith(('AMP','AMA')): rail.append(e)
-   save_snapshot('vehicles',{'vehicles':rail,'count':len(rail),'fetched_at':time.time()},True,status=200,started=started); ARCHIVE.record_vehicles(rail); ARCHIVE.record_poll('vehicles',ok=1,http_status=200,ms=int((time.monotonic()-started)*1000),items=len(rail))
-  except Exception as e: save_snapshot('vehicles',{},False,error=str(e)[:180],status=None,started=started); ARCHIVE.record_poll('vehicles',ok=0,error=str(e))
-  await asyncio.sleep(20)
+def split_entities(entities):
+    out = {"vehicles": [], "tripupdates": [], "alerts": []}
+    for entity in entities:
+        if "vehicle" in entity:
+            out["vehicles"].append(entity)
+        if "trip_update" in entity:
+            out["tripupdates"].append(entity)
+        if "alert" in entity:
+            out["alerts"].append(entity)
+    return out
 
-async def tripupdates_loop():
- from live import fetch_tripupdates,index_updates,index_cancellations
- while True:
-  started=time.monotonic()
-  try:
-   key=secret('AT_API_KEY'); entities=await fetch_tripupdates(key) if key else []
-   raw_updates=index_updates(entities); cancelled=index_cancellations(entities)
-   raw_updates={tid:item for tid,item in raw_updates.items() if item.get('route_id') in {'S-C-201','E-W-201','O-W-201','HUIA-404'} or str(item.get('unit') or '').upper().startswith(('AMP','AMA'))}
-   cancelled={tid:item for tid,item in cancelled.items() if item.get('route_id') in {'S-C-201','E-W-201','O-W-201','HUIA-404'} or str(item.get('unit') or '').upper().startswith(('AMP','AMA'))}
-   updates={tid:{k:item.get(k) for k in ('code','t','delay','seq','unit')} for tid,item in raw_updates.items()}
-   payload={'trips':updates,'cancelled':cancelled,'count':len(updates),'fetched_at':time.time()}
-   save_snapshot('tripupdates',payload,True,status=200,started=started); items=ARCHIVE.record_tripupdates(updates,cancelled); ARCHIVE.record_poll('tripupdates',ok=1,http_status=200,ms=int((time.monotonic()-started)*1000),items=items)
-  except Exception as e: save_snapshot('tripupdates',{},False,error=str(e)[:180],started=started); ARCHIVE.record_poll('tripupdates',ok=0,error=str(e))
-  await asyncio.sleep(60)
 
-async def alerts_loop():
- from alerts import fetch
- while True:
-  started=time.monotonic()
-  try:
-   key=secret('AT_API_KEY'); payload=await fetch(key,{'S-C-201','E-W-201','O-W-201','HUIA-404'},set(),{}) if key else {}
-   save_snapshot('alerts',payload,True,status=200,started=started); ARCHIVE.record_alerts(payload); ARCHIVE.record_poll('alerts',ok=1,http_status=200,ms=int((time.monotonic()-started)*1000),items=len(payload.get('now',[]))+len(payload.get('upcoming',[])))
-  except Exception as e: save_snapshot('alerts',{},False,error=str(e)[:180],started=started); ARCHIVE.record_poll('alerts',ok=0,error=str(e))
-  await asyncio.sleep(300)
+def _snapshot_payload(source):
+    c = db(); row = c.execute("SELECT payload FROM snapshots WHERE source=?", (source,)).fetchone(); c.close()
+    return json.loads(row[0]) if row else {}
+
+
+def process_vehicles(entities):
+    started = time.monotonic()
+    from live import RAIL_ROUTE_IDS, RAIL_UNIT_PREFIXES
+    rail = []
+    for e in entities:
+        v = e.get("vehicle") or {}; trip = v.get("trip") or {}
+        route = str(trip.get("route_id") or "")
+        label = str(v.get("vehicle") or v.get("vehicle_descriptor") or v.get("label") or "")
+        if route in RAIL_ROUTE_IDS or label.strip().upper().startswith(RAIL_UNIT_PREFIXES):
+            rail.append(e)
+    save_snapshot("vehicles", {"vehicles": rail, "count": len(rail), "fetched_at": time.time()}, True)
+    ARCHIVE.record_vehicles(rail)
+
+
+def process_tripupdates(entities):
+    from live import index_updates, index_cancellations, RAIL_ROUTE_IDS, RAIL_UNIT_PREFIXES
+    raw_updates = index_updates(entities); cancelled = index_cancellations(entities)
+    raw_updates = {tid: item for tid, item in raw_updates.items() if item.get("route_id") in RAIL_ROUTE_IDS or str(item.get("unit") or "").upper().startswith(RAIL_UNIT_PREFIXES)}
+    cancelled = {tid: item for tid, item in cancelled.items() if item.get("route_id") in RAIL_ROUTE_IDS or str(item.get("unit") or "").upper().startswith(RAIL_UNIT_PREFIXES)}
+    updates = {tid: {k: item.get(k) for k in ("code", "t", "delay", "seq", "unit")} for tid, item in raw_updates.items()}
+    payload = {"trips": updates, "cancelled": cancelled, "count": len(updates), "fetched_at": time.time()}
+    save_snapshot("tripupdates", payload, True)
+    ARCHIVE.record_tripupdates(updates, cancelled)
+
+
+async def process_alerts(entities):
+    from alerts import fetch
+    from live import RAIL_ROUTE_IDS, STOP_IDS, station
+    payload = await fetch("", RAIL_ROUTE_IDS, set(STOP_IDS), STOP_IDS, station, entities=entities)
+    save_snapshot("alerts", payload, True)
+    ARCHIVE.record_alerts(payload)
+
+
+async def realtime_loop():
+    last_alerts = 0.0
+    while True:
+        started = time.monotonic(); status = None
+        try:
+            key = secret("AT_API_KEY")
+            if not key:
+                raise RuntimeError("AT_API_KEY unavailable")
+            async with httpx.AsyncClient(timeout=25) as client:
+                body, status, _ = await get_json(client, "https://api.at.govt.nz/realtime/legacy", key, "realtime")
+            entities = ((body.get("response") or {}).get("entity") or [])
+            parts = split_entities(entities)
+            process_vehicles(parts["vehicles"])
+            process_tripupdates(parts["tripupdates"])
+            now = time.monotonic()
+            if now - last_alerts >= 300 or not _snapshot_payload("alerts"):
+                await process_alerts(parts["alerts"]); last_alerts = now
+            else:
+                save_snapshot("alerts", _snapshot_payload("alerts"), True)
+            ARCHIVE.record_poll("realtime", ok=1, http_status=status, ms=int((time.monotonic()-started)*1000), items=len(entities))
+        except Exception as e:
+            for source in ("vehicles", "tripupdates", "alerts"):
+                save_snapshot(source, {}, False, error=str(e)[:180])
+            ARCHIVE.record_poll("realtime", ok=0, http_status=status, ms=int((time.monotonic()-started)*1000), items=0, error=str(e))
+        await asyncio.sleep(20)
+
 
 async def consist_loop():
  # Let the first vehicle snapshot arrive before selecting active trips.
@@ -171,4 +208,4 @@ def archive_stop(stop_code:str,since:int=0,authorization: str|None = Header(defa
  auth(authorization); return [dict(r) for r in ARCHIVE.c.execute('SELECT * FROM stop_event WHERE stop_code=? AND last_seen>=? ORDER BY last_seen',(stop_code,since))]
 @app.on_event('startup')
 async def startup():
- init(); app.state.tasks=[asyncio.create_task(x()) for x in (serviceinfo_loop,vehicles_loop,tripupdates_loop,alerts_loop,consist_loop)]
+ init(); app.state.tasks=[asyncio.create_task(x()) for x in (serviceinfo_loop,realtime_loop,consist_loop)]

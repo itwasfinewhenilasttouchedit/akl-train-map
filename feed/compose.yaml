@@ -11,6 +11,7 @@ services:
       CR_SECRET_TOKEN: ${CR_SECRET_TOKEN:?set CR_SECRET_TOKEN}
     volumes:
       - ./data:/data
+      - ./output:/output:ro
     networks: [feed]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=4)"]
