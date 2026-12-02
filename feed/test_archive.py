@@ -2,6 +2,19 @@ import tempfile
 from pathlib import Path
 from archive import Archive
 
+def test_trip_delay_dedupe_and_cancel():
+ with tempfile.TemporaryDirectory() as d:
+  a=Archive(Path(d)/'archive.db'); a.open()
+  trips={'T2':{'code':'101','t':100,'delay':30,'seq':2,'unit':'AMP 701'}}
+  cancelled={'T3':{'cancelled':True,'skipped':[],'route_id':'S-C-201'}}
+  assert a.record_tripupdates(trips,cancelled,100)==2
+  assert a.record_tripupdates(trips,cancelled,101)==0
+  trips['T2']['delay']=45
+  assert a.record_tripupdates(trips,cancelled,102)==1
+  assert a.c.execute('select count(*) from trip_delay').fetchone()[0]==3
+  assert a.c.execute('select cancelled from trip_delay where trip_pk=2').fetchone()[0]==1
+  a.close()
+
 def test_archive_rows():
  with tempfile.TemporaryDirectory() as d:
   a=Archive(Path(d)/'archive.db'); a.open()

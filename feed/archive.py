@@ -10,6 +10,9 @@ class Archive:
  def open(self):
   self.path.parent.mkdir(parents=True,exist_ok=True); self.c=sqlite3.connect(self.path,check_same_thread=False); self.c.row_factory=sqlite3.Row; self.c.execute('PRAGMA journal_mode=WAL'); self.c.execute('PRAGMA synchronous=NORMAL')
   self.c.executescript('''CREATE TABLE IF NOT EXISTS unit(unit_pk INTEGER PRIMARY KEY,unit TEXT UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS trip(trip_pk INTEGER PRIMARY KEY,trip_id TEXT UNIQUE NOT NULL,route TEXT,origin TEXT,terminus TEXT,dest TEXT); CREATE TABLE IF NOT EXISTS place(place_pk INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS obs(ts INTEGER NOT NULL,unit_pk INTEGER NOT NULL,trip_pk INTEGER,lat REAL,lon REAL,bearing INTEGER,speed_dkmh INTEGER,delay_s INTEGER,progress REAL,fix_age_s INTEGER,flags INTEGER NOT NULL DEFAULT 0,consist INTEGER,partner_pk INTEGER,pos INTEGER,c_src INTEGER,o_src INTEGER,occ INTEGER,from_pk INTEGER,to_pk INTEGER,plat TEXT,eta_s INTEGER,near_pk INTEGER,near_m INTEGER,skipped TEXT,PRIMARY KEY(unit_pk,ts)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS stop_event(stop_event_pk INTEGER PRIMARY KEY,trip_pk INTEGER,stop_code TEXT,stop_seq INTEGER,sched_arr INTEGER,sched_dep INTEGER,exp_arr INTEGER,exp_dep INTEGER,plat_arr TEXT,plat_dep TEXT,status TEXT,monitored INTEGER,on_hold INTEGER,in_congestion INTEGER,first_seen INTEGER,last_seen INTEGER,seen INTEGER,rev TEXT,UNIQUE(trip_pk,stop_code,stop_seq,rev)); CREATE INDEX IF NOT EXISTS stop_code_dep ON stop_event(stop_code,sched_dep); CREATE INDEX IF NOT EXISTS stop_last ON stop_event(last_seen); CREATE TABLE IF NOT EXISTS poll(source TEXT NOT NULL,ts INTEGER NOT NULL,ok INTEGER NOT NULL,http_status INTEGER,ms INTEGER,items INTEGER,error TEXT,PRIMARY KEY(source,ts)); CREATE TABLE IF NOT EXISTS alert(alert_pk INTEGER PRIMARY KEY,alert_id TEXT NOT NULL,rev TEXT NOT NULL,bucket TEXT,header TEXT,description TEXT,effect TEXT,effect_detail TEXT,cause TEXT,severity TEXT,routes TEXT,stations TEXT,starts INTEGER,ends INTEGER,first_seen INTEGER NOT NULL,last_seen INTEGER NOT NULL,seen INTEGER NOT NULL DEFAULT 1,UNIQUE(alert_id,rev)); CREATE TABLE IF NOT EXISTS alert_poll(ts INTEGER PRIMARY KEY,ok INTEGER NOT NULL,total_feed INTEGER,rail_now INTEGER,rail_soon INTEGER,error TEXT); CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT); INSERT OR IGNORE INTO meta VALUES('schema_version','1');'''); self.c.commit()
+  self.c.execute('CREATE TABLE IF NOT EXISTS trip_delay(ts INTEGER NOT NULL,trip_pk INTEGER NOT NULL,stop_code TEXT,delay_s INTEGER,seq INTEGER,cancelled INTEGER NOT NULL DEFAULT 0)')
+  self.c.execute('CREATE INDEX IF NOT EXISTS trip_delay_lookup ON trip_delay(trip_pk,stop_code,ts)')
+  self.c.commit()
   for t,d,col in [('unit',self.units,'unit'),('trip',self.trips,'trip_id'),('place',self.places,'name')]:
    for r in self.c.execute(f'SELECT {t}_pk,{col} FROM {t}'): d[r[1]]=r[0]
  def close(self):
@@ -63,6 +66,27 @@ class Archive:
   for u in units:self._unit(u)
   for u in units:self.c.execute('UPDATE obs SET consist=?,partner_pk=?,c_src=1 WHERE trip_pk=? AND unit_pk=?',(len(units),self._unit(self.consists[trip_id]['partner_by_unit'][u]),tpk,self._unit(u)))
   self.c.commit();return len(units)
+ def record_tripupdates(self,trips,cancelled,ts=None):
+  now=int(ts or time.time()); written=0
+  try:
+   for tid,item in (trips or {}).items():
+    if not isinstance(item,dict):continue
+    tpk=self._trip({'trip_id':tid})
+    code=item.get('code'); delay=item.get('delay'); delay=int(delay) if delay is not None else None; seq=item.get('seq')
+    old=self.c.execute('SELECT delay_s,cancelled FROM trip_delay WHERE trip_pk=? AND stop_code IS ? ORDER BY ts DESC LIMIT 1',(tpk,code)).fetchone()
+    if not old or old['delay_s'] != delay or old['cancelled'] != 0:
+     self.c.execute('INSERT INTO trip_delay VALUES(?,?,?,?,?,0)',(now,tpk,code,delay,seq)); written+=1
+   for tid,item in (cancelled or {}).items():
+    if not isinstance(item,dict):continue
+    tpk=self._trip({'trip_id':tid}); skipped=item.get('skipped') or []
+    codes=skipped or [None]
+    for code in codes:
+     old=self.c.execute('SELECT delay_s,cancelled FROM trip_delay WHERE trip_pk=? AND stop_code IS ? ORDER BY ts DESC LIMIT 1',(tpk,code)).fetchone()
+     if not old or old['delay_s'] is not None or old['cancelled'] != 1:
+      self.c.execute('INSERT INTO trip_delay VALUES(?,?,?,?,?,1)',(now,tpk,code,None,item.get('seq'))); written+=1
+   self.c.commit(); return written
+  except Exception:
+   self.c.rollback(); return 0
  def _rev(self,x):return hashlib.sha1(json.dumps(x,sort_keys=True,default=str).encode()).hexdigest()[:12]
  def _items(self,p):
   if isinstance(p,dict):

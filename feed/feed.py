@@ -9,7 +9,7 @@ from archive import Archive
 
 DB=Path(os.getenv('FEED_DB','/data/feed.db')); ARCHIVE=Archive(os.getenv('ARCHIVE_DB','/data/archive.db')); LOG=logging.getLogger('akl-feed')
 AT='https://api.at.govt.nz'; JP_KEY='693150c317fc42c5a2f871aee3f586af'
-SOURCES={'serviceinfo':{'ok':0,'last':0,'errors':0},'vehicles':{'ok':0,'last':0,'errors':0},'alerts':{'ok':0,'last':0,'errors':0},'consist':{'ok':0,'last':0,'errors':0}}
+SOURCES={'serviceinfo':{'ok':0,'last':0,'errors':0},'vehicles':{'ok':0,'last':0,'errors':0},'tripupdates':{'ok':0,'last':0,'errors':0},'alerts':{'ok':0,'last':0,'errors':0},'consist':{'ok':0,'last':0,'errors':0}}
 
 # Station parent codes are the public serviceinfo stop codes.
 STATIONS=['133','134','125','106','101','100','135','123','102','121','120','115','97','127','113','128','124','107','109','9218','117','98','119','244','144','277','112','605','132','131','146','136','129','105','126','140','114','122','99','108','103','141','606','130','142','143','104','277','9218']
@@ -81,6 +81,21 @@ async def vehicles_loop():
   except Exception as e: save_snapshot('vehicles',{},False,error=str(e)[:180],status=None,started=started); ARCHIVE.record_poll('vehicles',ok=0,error=str(e))
   await asyncio.sleep(20)
 
+async def tripupdates_loop():
+ from live import fetch_tripupdates,index_updates,index_cancellations
+ while True:
+  started=time.monotonic()
+  try:
+   key=secret('AT_API_KEY'); entities=await fetch_tripupdates(key) if key else []
+   raw_updates=index_updates(entities); cancelled=index_cancellations(entities)
+   raw_updates={tid:item for tid,item in raw_updates.items() if item.get('route_id') in {'S-C-201','E-W-201','O-W-201','HUIA-404'} or str(item.get('unit') or '').upper().startswith(('AMP','AMA'))}
+   cancelled={tid:item for tid,item in cancelled.items() if item.get('route_id') in {'S-C-201','E-W-201','O-W-201','HUIA-404'} or str(item.get('unit') or '').upper().startswith(('AMP','AMA'))}
+   updates={tid:{k:item.get(k) for k in ('code','t','delay','seq','unit')} for tid,item in raw_updates.items()}
+   payload={'trips':updates,'cancelled':cancelled,'count':len(updates),'fetched_at':time.time()}
+   save_snapshot('tripupdates',payload,True,status=200,started=started); items=ARCHIVE.record_tripupdates(updates,cancelled); ARCHIVE.record_poll('tripupdates',ok=1,http_status=200,ms=int((time.monotonic()-started)*1000),items=items)
+  except Exception as e: save_snapshot('tripupdates',{},False,error=str(e)[:180],started=started); ARCHIVE.record_poll('tripupdates',ok=0,error=str(e))
+  await asyncio.sleep(60)
+
 async def alerts_loop():
  from alerts import fetch
  while True:
@@ -126,6 +141,9 @@ def vehicles(authorization: str|None = Header(default=None)):
 @app.get('/v1/alerts')
 def alert_api(authorization: str|None = Header(default=None)):
  auth(authorization);return snap('alerts')
+@app.get('/v1/tripupdates')
+def tripupdates(authorization: str|None = Header(default=None)):
+ auth(authorization);return snap('tripupdates')
 @app.get('/v1/departures/{stop_code}')
 def dep(stop_code:str,authorization: str|None = Header(default=None)):
  auth(authorization);c=db();r=c.execute('SELECT fetched_at,payload FROM departures WHERE stop_code=?',(stop_code,)).fetchone();c.close();return wrap('serviceinfo',json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
@@ -137,11 +155,11 @@ def consist(trip_id:str,authorization: str|None = Header(default=None)):
  auth(authorization);c=db();r=c.execute('SELECT fetched_at,payload FROM consists WHERE trip_id=?',(trip_id,)).fetchone();c.close();return wrap('serviceinfo',json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
 @app.get('/v1/snapshot')
 def snapshot(authorization: str|None = Header(default=None)):
- auth(authorization);return {'vehicles':snap('vehicles'),'alerts':snap('alerts'),'departures':deps(authorization),'serviceinfo':snap('serviceinfo')}
+ auth(authorization);return {'vehicles':snap('vehicles'),'tripupdates':snap('tripupdates'),'alerts':snap('alerts'),'departures':deps(authorization),'serviceinfo':snap('serviceinfo')}
 @app.get('/v1/archive/stats')
 def archive_stats(authorization: str|None = Header(default=None)):
  auth(authorization); c=ARCHIVE.c; out={}
- for t in ('unit','trip','place','obs','stop_event','poll','alert','alert_poll'): out[t]={'rows':c.execute('SELECT count(*) FROM '+t).fetchone()[0]}
+ for t in ('unit','trip','place','obs','stop_event','trip_delay','poll','alert','alert_poll'): out[t]={'rows':c.execute('SELECT count(*) FROM '+t).fetchone()[0]}
  try: out['_dbstat']={r['name']:r['bytes'] for r in c.execute("SELECT name,sum(pgsize) bytes FROM dbstat GROUP BY name")}
  except sqlite3.OperationalError: out['_dbstat']=None
  page=c.execute('PRAGMA page_count').fetchone()[0]*c.execute('PRAGMA page_size').fetchone()[0]; free=c.execute('PRAGMA freelist_count').fetchone()[0]*c.execute('PRAGMA page_size').fetchone()[0]; out['_pages']={'page_count_bytes':page,'freelist_bytes':free,'used_bytes':page-free}; return out
@@ -153,4 +171,4 @@ def archive_stop(stop_code:str,since:int=0,authorization: str|None = Header(defa
  auth(authorization); return [dict(r) for r in ARCHIVE.c.execute('SELECT * FROM stop_event WHERE stop_code=? AND last_seen>=? ORDER BY last_seen',(stop_code,since))]
 @app.on_event('startup')
 async def startup():
- init(); app.state.tasks=[asyncio.create_task(x()) for x in (serviceinfo_loop,vehicles_loop,alerts_loop,consist_loop)]
+ init(); app.state.tasks=[asyncio.create_task(x()) for x in (serviceinfo_loop,vehicles_loop,tripupdates_loop,alerts_loop,consist_loop)]
