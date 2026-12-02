@@ -49,6 +49,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import feed_client
+
 BASE = "https://api.at.govt.nz/serviceinfo/v1/departures/"
 
 # A station is up to four platforms, each its own stop_code, each its own HTTP
@@ -90,6 +92,10 @@ def _key() -> str:
 
 
 def _fetch(stop_code: str) -> list[dict]:
+    if feed_client.enabled():
+        data, _age, _stale = feed_client.get_sync(
+            "departures/" + urllib.parse.quote(str(stop_code), safe=""))
+        return ((data or {}).get("movements") or [])
     key = _key()
     if not key:
         return []

@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import archive   # noqa: E402
 import accesslog # noqa: E402
 import live      # noqa: E402
+import feed_client  # noqa: E402
 import alerts    # noqa: E402
 import board
 import consist   # noqa: E402
@@ -155,9 +156,9 @@ async def alert_poller() -> None:
     while True:
         try:
             key = live.api_key()
-            if key:
+            if key or feed_client.enabled():
                 payload = await alerts.fetch(
-                    key,
+                    key or "",
                     rail_routes=live.RAIL_ROUTE_IDS,
                     rail_stop_ids=set(live.STOP_IDS),
                     stop_code=live.STOP_IDS,
@@ -348,11 +349,22 @@ def _revision() -> str | None:
         return env.strip()[:40] or None
     try:
         git = Path(__file__).resolve().parent.parent / ".git"
+        if git.is_file():
+            line = git.read_text().strip()
+            if line.startswith("gitdir:"):
+                git = Path(line.split(":", 1)[1].strip())
+                if not git.is_absolute():
+                    git = (git.parent / git).resolve()
+        common = git
+        commondir = git / "commondir"
+        if commondir.exists():
+            raw = commondir.read_text().strip()
+            common = (git / raw).resolve() if not Path(raw).is_absolute() else Path(raw)
         head = (git / "HEAD").read_text().strip()
         if not head.startswith("ref:"):
             return head[:40]  # detached HEAD is already a sha
         ref = head.split(None, 1)[1].strip()
-        direct = git / ref
+        direct = common / ref
         if direct.exists():
             return direct.read_text().strip()[:40]
         # Packed refs: a freshly cloned or gc'd repo has no loose ref file.
@@ -1584,11 +1596,11 @@ async def api_alerts() -> dict:
     set rather than raising, because an alerts outage must not break the map.
     """
     key = live.api_key()
-    if not key:
+    if not key and not feed_client.enabled():
         return {"now": [], "upcoming": [], "error": "no api key",
                 "total_feed": 0, "generated": 0}
     return await alerts.fetch(
-        key,
+        key or "",
         rail_routes=live.RAIL_ROUTE_IDS,
         rail_stop_ids=set(live.STOP_IDS),
         stop_code=live.STOP_IDS,

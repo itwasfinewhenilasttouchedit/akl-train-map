@@ -55,6 +55,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import feed_client
+
 LOG = logging.getLogger("akl.consist_at")
 
 BASE = "https://api.at.govt.nz/serviceinfo/v1/vehicles/byTripId/"
@@ -106,7 +108,26 @@ def set_number(label: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _unit_labels(body) -> list[str]:
+    if not isinstance(body, list):
+        return []
+    out = []
+    for v in body:
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, dict):
+            lbl = v.get("label") or v.get("vehicleRef") or v.get("id")
+            if lbl:
+                out.append(str(lbl))
+    return out
+
+
 def _fetch(trip_id: str) -> list[str]:
+    if feed_client.enabled():
+        data, _age, _stale = feed_client.get_sync(
+            "consist/" + urllib.parse.quote(str(trip_id), safe=""))
+        body = data.get("response") if isinstance(data, dict) else data
+        return _unit_labels(body)
     key = _key()
     if not key:
         return []
