@@ -58,6 +58,16 @@ async def get_json(client,url,key,source):
    if attempt==3: raise
    await asyncio.sleep(2**attempt)
 
+async def serviceinfo_pause():
+ if REALTIME_STATE['mode']=='active':
+  await asyncio.sleep(20)
+  return
+ deadline=asyncio.get_running_loop().time()+int(os.getenv('FEED_IDLE_INTERVAL_S',IDLE_INTERVAL_S))
+ while REALTIME_STATE['mode']=='idle':
+  remaining=deadline-asyncio.get_running_loop().time()
+  if remaining<=0:return
+  await asyncio.sleep(min(5,remaining))
+
 async def serviceinfo_loop():
  key=JP_KEY
  while True:
@@ -68,7 +78,7 @@ async def serviceinfo_loop():
     p=(body.get('response') or {}); p['stop_code']=code; store_departures(code,p); ARCHIVE.record_departures(p); ARCHIVE.record_poll('serviceinfo',ok=1,http_status=status,ms=int((time.monotonic()-started)*1000),items=len(ARCHIVE._items(p))); save_snapshot('serviceinfo',{'last_stop':code},True,status=status,started=started)
    except Exception as e: ARCHIVE.record_poll('serviceinfo',ok=0,error=str(e)); save_snapshot('serviceinfo',{'last_stop':code},False,error=str(e)[:180],status=status if 'status' in locals() else None,started=started if 'started' in locals() else None)
    await asyncio.sleep(1.2)
-  await asyncio.sleep(20)
+  await serviceinfo_pause()
 
 def split_entities(entities):
     out = {"vehicles": [], "tripupdates": [], "alerts": []}
