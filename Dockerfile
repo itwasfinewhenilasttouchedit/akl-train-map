@@ -4,7 +4,7 @@
 # 31 MB GTFS zip and reduces it to a ~178 KB simplified web file plus the full
 # ~12 MB server file). Doing it here rather than at boot means:
 #   - startup is fast and needs no network beyond the realtime feed
-#   - a bad GTFS fetch breaks the build, not the running site
+#   - a bad GTFS fetch keeps the last known-good geometry, or fails closed
 # The trade-off is that geometry is only as fresh as the last deploy; AT
 # changes rail alignments rarely, and a rebuild is one redeploy.
 
@@ -22,12 +22,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
 COPY web/ ./web/
+COPY lastgood/ ./lastgood/
 
-# Build the geometry into the image.
+# Build the geometry into the image; discard the fallback staging area.
 RUN python src/build_static.py && \
     test -s output/rail_geo.json && \
     test -s web/rail_geo.json && \
-    rm -f output/gtfs.zip
+    rm -f output/gtfs.zip && \
+    rm -rf lastgood
 
 # The feedback DB lives on the mounted volume, NOT in output/ — mounting a
 # volume over output/ would shadow the rail_geo.json built above.

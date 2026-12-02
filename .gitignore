@@ -54,6 +54,8 @@ docs/SECURITY_AUDIT.md
 __pycache__/
 *.pyc
 output/
+lastgood/*
+!lastgood/.keep
 _*.db
 _*.html
 
