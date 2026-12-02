@@ -63,7 +63,7 @@ DISPLAY_NAMES = {"Fruitvale": "Fruitvale Rd", "Waitemata": "Waitematā"}
 LINES: dict[str, dict] = {
     "southern-onehunga": {"routes": ["S-C"],  "name": "Southern Line"},
     "eastern-western":   {"routes": ["E-W"],  "name": "Eastern & Western Line"},
-    "onehunga-western":  {"routes": ["O-W"],  "name": "Onehunga Line"},
+    "onehunga-western":  {"routes": ["O-W"],  "name": "Onehunga–West services"},
     "te-huia":           {"routes": ["HUIA"], "name": "Te Huia"},
 }
 
@@ -331,29 +331,39 @@ def _station_ids(name: str) -> set[str]:
     return {sid for s in stations() if s["name"] == name for sid in s["ids"]}
 
 
+def _route_display(route: str) -> str:
+    """Rider-facing route name; GTFS short codes never appear in HTML."""
+    return next((meta["name"] for meta in LINES.values() if route in meta["routes"]),
+                (live.GEO.get("routes", {}).get(route) or {}).get("name") or route)
+
+
 def _station_facts(name: str, routes: list[str]) -> tuple[list[tuple[str, str]], int | None]:
     """Return adjacent stations and median scheduled minutes to Waitematā."""
     geo = live.GEO
     ids = _station_ids(name)
     stop_names = {sid: next((s["name"] for s in stations() if sid in s["ids"]), "")
                   for sid in (geo.get("stops") or {})}
-    neighbours: set[tuple[str, str]] = set()
+    neighbours: dict[str, set[str]] = {}
     times: list[int] = []
     for tr in (geo.get("trips") or {}).values():
         if tr.get("route") not in routes:
             continue
+        route = _route_display(tr.get("route") or "")
         calls = tr.get("calls") or []
         for i, (sid, _) in enumerate(calls):
             if sid not in ids:
                 continue
-            if i > 0 and stop_names.get(calls[i - 1][0]) and stop_names[calls[i - 1][0]] != name:
-                neighbours.add((tr.get("route") or "", stop_names[calls[i - 1][0]]))
-            if i + 1 < len(calls) and stop_names.get(calls[i + 1][0]) and stop_names[calls[i + 1][0]] != name:
-                neighbours.add((tr.get("route") or "", stop_names[calls[i + 1][0]]))
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(calls):
+                    neighbour = stop_names.get(calls[j][0])
+                    if neighbour and neighbour != name:
+                        neighbours.setdefault(neighbour, set()).add(route)
             for j, (sid2, t2) in enumerate(calls):
                 if stop_names.get(sid2) == "Waitemata" and j > i:
                     times.append(round((t2 - calls[i][1]) / 60))
-    return sorted(neighbours, key=lambda x: (x[0], x[1])), (round(statistics.median(times)) if times else None)
+    # A station is one neighbour even when two through-routes call there.
+    return sorted(((n, " / ".join(sorted(rs))) for n, rs in neighbours.items()),
+                  key=lambda x: x[0]), (round(statistics.median(times)) if times else None)
 
 
 def _departure_html(departures: list[dict] | None, source: str) -> list[str]:
@@ -366,7 +376,7 @@ def _departure_html(departures: list[dict] | None, source: str) -> list[str]:
     rows.append('  <ul class="cols">')
     for d in departures[:6]:
         bits = [_esc(str(d.get("dep") or "")), _esc(str(d.get("dest") or "the listed destination"))]
-        if d.get("route"): bits.append(_esc(str(d["route"])))
+        if d.get("route"): bits.append(_route_display(str(d["route"])))
         if d.get("platform"): bits.append("platform " + _esc(str(d["platform"])))
         rows.append('    <li><strong>' + ' · '.join(bits) + '</strong></li>')
     rows.append('  </ul>')
@@ -380,8 +390,7 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
     routes = _routes_at(name)
     geo_routes = live.GEO.get("routes") or {}
     display_name = DISPLAY_NAMES.get(name, name)
-    rnames = [(geo_routes.get(r) or {}).get("name") or r for r in routes]
-    rnames = [DISPLAY_NAMES.get(r, r) for r in rnames]
+    rnames = [_route_display(r) for r in routes]
     line_links = sorted({(s_, LINES[s_]["name"]) for s_ in LINES if any(r in routes for r in LINES[s_]["routes"])})
     neighbours, wait_minutes = _station_facts(name, routes)
 
@@ -402,8 +411,8 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
         body.append('  </ul>')
     if neighbours:
         body.append('  <h2>Neighbouring stations</h2><ul class="cols">')
-        for route, n_ in neighbours:
-            body.append(f'    <li><a class="chip" href="/station/{_esc(station_slug(n_))}">{_esc(DISPLAY_NAMES.get(n_, n_))}</a> <span class="sub">({_esc(route)})</span></li>')
+        for n_, routes_ in neighbours:
+            body.append(f'    <li><a class="chip" href="/station/{_esc(station_slug(n_))}">{_esc(DISPLAY_NAMES.get(n_, n_))}</a> <span class="sub">({_esc(routes_)})</span></li>')
         body.append('  </ul>')
     if wait_minutes is not None and name != "Waitemata":
         body.append(f'  <p><strong>Journey to Waitematā:</strong> about {wait_minutes} minutes on scheduled services.</p>')
@@ -435,6 +444,8 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
     desc = f"{display_name} train times: next departures, {', '.join(rnames) if rnames else 'Auckland rail'} services, nearby stations"
     if wait_minutes is not None:
         desc += f", and about {wait_minutes} minutes to Waitematā"
+    if len(desc) > 159:
+        desc = f"{display_name} train times: next departures, line services, nearby stations and live map."
     return _shell(
         title=title,
         desc=desc + ".",

@@ -939,7 +939,12 @@ class Archive:
             }
         return {"enabled": True, "known": True, "labels": list(labels),
                 "obs": n or 0, "first_ts": t0, "last_ts": t1,
-                "trips": nt or 0, "days": days, "days_active": len(days),
+                # Both figures come from the same unit rows and the same
+                # Pacific/Auckland calendar-day expression. Keeping the
+                # recorded count beside the activity count prevents the UI
+                # from combining a unit's dates with the archive-wide span.
+                "trips": nt or 0, "days": days,
+                "days_recorded": len(days), "days_active": len(days),
                 "top_speed": top_out, "coverage": self._coverage()}
 
     def get_unit_meta(self, set_no: int) -> dict | None:
