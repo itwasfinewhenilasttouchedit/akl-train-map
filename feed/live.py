@@ -150,6 +150,14 @@ def unit_label(raw: str) -> str | None:
     return s or None
 
 
+def vehicle_label(entity: dict) -> str | None:
+    """Return the normalized label from a GTFS-RT vehicle entity."""
+    vehicle = entity.get("vehicle") or {}
+    descriptor = vehicle.get("vehicle") or vehicle.get("vehicle_descriptor") or {}
+    raw = descriptor.get("label") if isinstance(descriptor, dict) else descriptor
+    return unit_label(raw or vehicle.get("label") or "")
+
+
 def is_rail_unit(unit: str | None) -> bool:
     """Is this vehicle label a train unit? Used to catch units with no trip."""
     return bool(unit) and unit.upper().startswith(RAIL_UNIT_PREFIXES)
@@ -348,7 +356,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
         # train is assigned to its next run before it starts physically
         # reporting against it. Where both feeds had a label they agreed on it
         # in every case, so this is extra coverage, not a conflicting source.
-        lab = unit_label(((tu.get("vehicle") or {}).get("label") or ""))
+        lab = vehicle_label({"vehicle": tu.get("vehicle") or {}})
         if lab:
             # A trip can carry a vehicle label with NO stop_time_update event
             # (the set is assigned before it starts reporting against the run).
@@ -412,7 +420,7 @@ def index_cancellations(entities: list[dict]) -> dict[str, dict]:
         if rel == "3" or skipped:
             out[str(tid)] = {"cancelled": rel == "3", "skipped": skipped,
                              "route_id": trip.get("route_id"),
-                             "unit": unit_label(((tu.get("vehicle") or {}).get("label") or "")),
+                             "unit": vehicle_label({"vehicle": tu.get("vehicle") or {}}),
                              "start_time": trip.get("start_time"),
                              "start_date": trip.get("start_date")}
     return out
@@ -439,7 +447,7 @@ async def collect() -> dict:
     for e in entities:
         v = e.get("vehicle") or {}
         trip = v.get("trip") or {}
-        unit = unit_label((v.get("vehicle") or {}).get("label", ""))
+        unit = vehicle_label(e)
         in_service = trip.get("route_id") in RAIL_ROUTE_IDS
 
         # Keep in-service rail trips AND any train unit without one: AT clears

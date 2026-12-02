@@ -42,8 +42,9 @@ class Archive:
  def record_vehicles(self,entities,ts=None):
   try:
    now=float(ts or time.time()); rows=[]
+   from live import vehicle_label
    for e in entities:
-    v=e.get('vehicle') or {}; tr=v.get('trip') or {}; vd=v.get('vehicle') or {}; unit=(vd.get('label') or vd.get('id')) if isinstance(vd,dict) else vd; unit=unit or v.get('vehicle_descriptor') or v.get('label')
+    v=e.get('vehicle') or {}; tr=v.get('trip') or {}; unit=vehicle_label(e)
     if not unit:continue
     pos=v.get('position') or {}; tid=tr.get('trip_id'); info=self.consists.get(tid); consist=partner=c_src=None
     if info: consist=info['count']; partner=self._unit(info['partner_by_unit'].get(' '.join(str(unit).split()))); c_src=1

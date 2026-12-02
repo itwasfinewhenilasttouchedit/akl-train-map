@@ -10,6 +10,10 @@ from archive import Archive
 DB=Path(os.getenv('FEED_DB','/data/feed.db')); ARCHIVE=Archive(os.getenv('ARCHIVE_DB','/data/archive.db')); LOG=logging.getLogger('akl-feed')
 AT='https://api.at.govt.nz'; JP_KEY='693150c317fc42c5a2f871aee3f586af'
 SOURCES={'serviceinfo':{'ok':0,'last':0,'errors':0},'vehicles':{'ok':0,'last':0,'errors':0},'tripupdates':{'ok':0,'last':0,'errors':0},'alerts':{'ok':0,'last':0,'errors':0},'consist':{'ok':0,'last':0,'errors':0}}
+ACTIVE_INTERVAL_S=20
+IDLE_INTERVAL_S=120
+REALTIME_STATE={'mode':'active','interval_s':ACTIVE_INTERVAL_S}
+REALTIME_SOURCES={'vehicles','tripupdates','alerts'}
 
 # Station parent codes are the public serviceinfo stop codes.
 STATIONS=['133','134','125','106','101','100','135','123','102','121','120','115','97','127','113','128','124','107','109','9218','117','98','119','244','144','277','112','605','132','131','146','136','129','105','126','140','114','122','99','108','103','141','606','130','142','143','104','277','9218']
@@ -83,18 +87,32 @@ def _snapshot_payload(source):
     return json.loads(row[0]) if row else {}
 
 
-def process_vehicles(entities):
-    started = time.monotonic()
-    from live import RAIL_ROUTE_IDS, RAIL_UNIT_PREFIXES
+def rail_vehicle_entities(entities):
+    from live import RAIL_ROUTE_IDS, RAIL_UNIT_PREFIXES, vehicle_label
     rail = []
     for e in entities:
         v = e.get("vehicle") or {}; trip = v.get("trip") or {}
         route = str(trip.get("route_id") or "")
-        label = str(v.get("vehicle") or v.get("vehicle_descriptor") or v.get("label") or "")
-        if route in RAIL_ROUTE_IDS or label.strip().upper().startswith(RAIL_UNIT_PREFIXES):
+        label = vehicle_label(e) or ""
+        if route in RAIL_ROUTE_IDS or label.upper().startswith(RAIL_UNIT_PREFIXES):
             rail.append(e)
+    return rail
+
+
+def process_vehicles(entities):
+    rail = rail_vehicle_entities(entities)
     save_snapshot("vehicles", {"vehicles": rail, "count": len(rail), "fetched_at": time.time()}, True)
     ARCHIVE.record_vehicles(rail)
+    return rail
+
+
+def next_interval(rail_vehicles, rail_trips):
+    active_vehicles = sum(bool(((e.get("vehicle") or {}).get("trip") or {}).get("trip_id")) for e in rail_vehicles)
+    active_trips = len(rail_trips) if hasattr(rail_trips, "__len__") else sum(1 for _ in rail_trips)
+    active = active_vehicles + active_trips > 0
+    active_s = int(os.getenv("FEED_ACTIVE_INTERVAL_S", ACTIVE_INTERVAL_S))
+    idle_s = int(os.getenv("FEED_IDLE_INTERVAL_S", IDLE_INTERVAL_S))
+    return active_s if active else idle_s
 
 
 def process_tripupdates(entities):
@@ -106,6 +124,7 @@ def process_tripupdates(entities):
     payload = {"trips": updates, "cancelled": cancelled, "count": len(updates), "fetched_at": time.time()}
     save_snapshot("tripupdates", payload, True)
     ARCHIVE.record_tripupdates(updates, cancelled)
+    return updates
 
 
 async def process_alerts(entities):
@@ -114,6 +133,13 @@ async def process_alerts(entities):
     payload = await fetch("", RAIL_ROUTE_IDS, set(STOP_IDS), STOP_IDS, station, entities=entities)
     save_snapshot("alerts", payload, True)
     ARCHIVE.record_alerts(payload)
+
+
+def set_realtime_mode(interval_s):
+    mode = "idle" if interval_s != int(os.getenv("FEED_ACTIVE_INTERVAL_S", ACTIVE_INTERVAL_S)) else "active"
+    if mode != REALTIME_STATE["mode"]:
+        LOG.info("realtime poll mode: %s -> %s (interval_s=%s)", REALTIME_STATE["mode"], mode, interval_s)
+    REALTIME_STATE.update(mode=mode, interval_s=interval_s)
 
 
 async def realtime_loop():
@@ -128,19 +154,22 @@ async def realtime_loop():
                 body, status, _ = await get_json(client, "https://api.at.govt.nz/realtime/legacy", key, "realtime")
             entities = ((body.get("response") or {}).get("entity") or [])
             parts = split_entities(entities)
-            process_vehicles(parts["vehicles"])
-            process_tripupdates(parts["tripupdates"])
+            rail_vehicles = process_vehicles(parts["vehicles"])
+            rail_trips = process_tripupdates(parts["tripupdates"])
             now = time.monotonic()
             if now - last_alerts >= 300 or not _snapshot_payload("alerts"):
                 await process_alerts(parts["alerts"]); last_alerts = now
             else:
                 save_snapshot("alerts", _snapshot_payload("alerts"), True)
             ARCHIVE.record_poll("realtime", ok=1, http_status=status, ms=int((time.monotonic()-started)*1000), items=len(entities))
+            interval_s = next_interval(rail_vehicles, rail_trips)
+            set_realtime_mode(interval_s)
         except Exception as e:
+            set_realtime_mode(int(os.getenv("FEED_ACTIVE_INTERVAL_S", ACTIVE_INTERVAL_S)))
             for source in ("vehicles", "tripupdates", "alerts"):
                 save_snapshot(source, {}, False, error=str(e)[:180])
             ARCHIVE.record_poll("realtime", ok=0, http_status=status, ms=int((time.monotonic()-started)*1000), items=0, error=str(e))
-        await asyncio.sleep(20)
+        await asyncio.sleep(REALTIME_STATE["interval_s"])
 
 
 async def consist_loop():
@@ -166,12 +195,21 @@ def auth(x):
  tok=secret('AKL_FEED_TOKEN')
  if not tok or x != 'Bearer '+tok: raise HTTPException(401,'unauthorized')
 def wrap(source, payload, fetched):
- age=max(0,time.time()-fetched); return {'source':source,'fetched_at':datetime.fromtimestamp(fetched,timezone.utc).isoformat(),'age_s':round(age,1),'stale':age>120,'data':payload}
+ age=max(0,time.time()-fetched); threshold=3*REALTIME_STATE["interval_s"] if source in REALTIME_SOURCES else 120
+ return {'source':source,'fetched_at':datetime.fromtimestamp(fetched,timezone.utc).isoformat(),'age_s':round(age,1),'stale':age>threshold,'data':payload}
 def snap(source):
  c=db();r=c.execute('SELECT * FROM snapshots WHERE source=?',(source,)).fetchone();c.close();return wrap(source,json.loads(r['payload']) if r else {},r['fetched_at'] if r else 0)
 @app.get('/health')
 def health():
- c=db(); rows=c.execute('SELECT source,fetched_at,ok,error FROM snapshots').fetchall();c.close(); now=time.time(); return {'ok':all(r['ok'] for r in rows) if rows else False,'sources':{r['source']:{'last_ok':r['fetched_at'] if r['ok'] else None,'age_s':round(now-r['fetched_at'],1) if r['fetched_at'] else None,'error_count':SOURCES.get(r['source'],{}).get('errors',0),'error':r['error']} for r in rows}}
+ c=db(); rows=c.execute('SELECT source,fetched_at,ok,error FROM snapshots').fetchall();c.close(); now=time.time()
+ sources={}
+ for r in rows:
+  age=round(now-r['fetched_at'],1) if r['fetched_at'] else None
+  entry={'last_ok':r['fetched_at'] if r['ok'] else None,'age_s':age,'error_count':SOURCES.get(r['source'],{}).get('errors',0),'error':r['error']}
+  if r['source'] in REALTIME_SOURCES:
+   entry.update(mode=REALTIME_STATE['mode'],interval_s=REALTIME_STATE['interval_s'],stale=age is None or age>3*REALTIME_STATE['interval_s'])
+  sources[r['source']]=entry
+ return {'ok':all(r['ok'] for r in rows) if rows else False,'realtime_mode':dict(REALTIME_STATE),'sources':sources}
 @app.get('/v1/vehicles')
 def vehicles(authorization: str|None = Header(default=None)):
  auth(authorization);return snap('vehicles')

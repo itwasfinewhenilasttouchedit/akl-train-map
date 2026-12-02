@@ -1,15 +1,48 @@
 import tempfile
 import json
+import os
 from pathlib import Path
 from archive import Archive
 from live import STOP_IDS, index_cancellations, index_updates
-from feed import split_entities
+from feed import split_entities, next_interval, rail_vehicle_entities
+
+
+def test_next_interval_idle_without_rail_trips():
+ assert next_interval([], {}) == 120
+
+
+def test_next_interval_active_with_vehicle_trip():
+ vehicle = {'vehicle': {'vehicle': {'label': 'AMP 552'}, 'trip': {'trip_id': 'T1'}}}
+ assert next_interval([vehicle], {}) == 20
+
+
+def test_next_interval_active_with_tripupdate():
+ assert next_interval([], {'T1': {}}) == 20
+
+
+def test_next_interval_environment_overrides(monkeypatch=None):
+ old_active, old_idle = os.environ.get('FEED_ACTIVE_INTERVAL_S'), os.environ.get('FEED_IDLE_INTERVAL_S')
+ try:
+  os.environ['FEED_ACTIVE_INTERVAL_S'] = '7'; os.environ['FEED_IDLE_INTERVAL_S'] = '11'
+  assert next_interval([], {}) == 11
+  assert next_interval([{'vehicle': {'trip': {'trip_id': 'T1'}}}], {}) == 7
+ finally:
+  for key, value in (('FEED_ACTIVE_INTERVAL_S', old_active), ('FEED_IDLE_INTERVAL_S', old_idle)):
+   if value is None: os.environ.pop(key, None)
+   else: os.environ[key] = value
+
+
+def test_rail_filter_keeps_parked_amp_and_drops_bus():
+ parked = {'vehicle': {'vehicle': {'label': 'AMP        552'}, 'trip': {}}}
+ bus = {'vehicle': {'vehicle': {'label': 'NB 1234'}, 'trip': {'route_id': ''}}}
+ assert rail_vehicle_entities([parked, bus]) == [parked]
 
 
 def test_combined_entities_split_by_type():
  entities = [
   {'vehicle': {'vehicle': 'AMP 701'}}, {'vehicle': {'vehicle': 'AMP 702'}},
-  {'trip_update': {'trip': {'trip_id': 'T1'}}}, {'trip_update': {'trip': {'trip_id': 'T2'}}},
+  {'trip_update': {'trip': {'trip_id': 'T1'}}},
+ {'trip_update': {'trip': {'trip_id': 'T2'}}},
   {'alert': {'header_text': {'translation': [{'text': 'x'}]}}},
  ]
  parts = split_entities(entities)
