@@ -1,0 +1,25 @@
+services:
+  akl-feed:
+    build: .
+    container_name: akl-feed
+    restart: unless-stopped
+    environment:
+      FEED_DB: /data/feed.db
+      # Secret-store endpoint and a scoped token for it. Compose refuses to
+      # start without the token: a blank one silently empties vehicles/alerts.
+      CR_SECRET_URL: ${CR_SECRET_URL:?set CR_SECRET_URL to your secret store}
+      CR_SECRET_TOKEN: ${CR_SECRET_TOKEN:?set CR_SECRET_TOKEN}
+    volumes:
+      - ./data:/data
+      - ./output:/output:ro
+    networks: [feed]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+networks:
+  feed:
+    name: ${FEED_NETWORK:?set FEED_NETWORK to the shared app network}
+    external: true
