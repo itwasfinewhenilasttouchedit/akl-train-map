@@ -28,16 +28,16 @@ HONESTY RULES BAKED IN
    name people; the ticker already hides them and a crawlable page is the
    worst possible place to start publishing them. Counts, category and
    carriage only.
-3. **No live departure times in the HTML.** The body is cached and crawled;
-   baking "08:06, 2 min" into it would publish a time that is wrong seconds
-   later and days wrong by the time Google renders it. Timetable facts
-   (which lines call here, first/last) are stable and safe; anything live is
-   fetched by the page's own JS from the existing API.
+3. **Departure times are explicitly labelled.** Station pages render a short
+   server-side next-departures snapshot from AT's live board, with a scheduled
+   timetable fallback when the board is unavailable. The page cache is short,
+   and the label prevents a scheduled estimate being mistaken for realtime.
 """
 from __future__ import annotations
 
 import html
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -46,6 +46,7 @@ import journey   # noqa: E402
 import live      # noqa: E402
 
 SITE = "https://hoki.co.nz"
+DISPLAY_NAMES = {"Fruitvale": "Fruitvale Rd", "Waitemata": "Waitematā"}
 
 # ONE PAGE PER AT ROUTE ID, not per colloquial line name.
 #
@@ -326,51 +327,91 @@ def _json_obj(value: dict) -> str:
     return _j.dumps(value, separators=(",", ":")).replace("</", "<\\/")
 
 
-def station_page(station: dict, summary: dict, couples: dict) -> str:
-    # `couples` is accepted but unused: the page reports an AGGREGATE, and
-    # front/back carriage placement needs the live train in front of you.
-    # Kept in the signature so the caller stays symmetric with line_page().
+def _station_ids(name: str) -> set[str]:
+    return {sid for s in stations() if s["name"] == name for sid in s["ids"]}
+
+
+def _station_facts(name: str, routes: list[str]) -> tuple[list[tuple[str, str]], int | None]:
+    """Return adjacent stations and median scheduled minutes to Waitematā."""
+    geo = live.GEO
+    ids = _station_ids(name)
+    stop_names = {sid: next((s["name"] for s in stations() if sid in s["ids"]), "")
+                  for sid in (geo.get("stops") or {})}
+    neighbours: set[tuple[str, str]] = set()
+    times: list[int] = []
+    for tr in (geo.get("trips") or {}).values():
+        if tr.get("route") not in routes:
+            continue
+        calls = tr.get("calls") or []
+        for i, (sid, _) in enumerate(calls):
+            if sid not in ids:
+                continue
+            if i > 0 and stop_names.get(calls[i - 1][0]) and stop_names[calls[i - 1][0]] != name:
+                neighbours.add((tr.get("route") or "", stop_names[calls[i - 1][0]]))
+            if i + 1 < len(calls) and stop_names.get(calls[i + 1][0]) and stop_names[calls[i + 1][0]] != name:
+                neighbours.add((tr.get("route") or "", stop_names[calls[i + 1][0]]))
+            for j, (sid2, t2) in enumerate(calls):
+                if stop_names.get(sid2) == "Waitemata" and j > i:
+                    times.append(round((t2 - calls[i][1]) / 60))
+    return sorted(neighbours, key=lambda x: (x[0], x[1])), (round(statistics.median(times)) if times else None)
+
+
+def _departure_html(departures: list[dict] | None, source: str) -> list[str]:
+    rows = ['  <h2>Next departures</h2>']
+    label = "live departures from Auckland Transport" if source == "at-live" else "scheduled departures from the timetable"
+    rows.append(f'  <p class="sub">Showing the next services ({_esc(label)}).</p>')
+    if not departures:
+        rows.append('  <p>No upcoming departures are available right now.</p>')
+        return rows
+    rows.append('  <ul class="cols">')
+    for d in departures[:6]:
+        bits = [_esc(str(d.get("dep") or "")), _esc(str(d.get("dest") or "the listed destination"))]
+        if d.get("route"): bits.append(_esc(str(d["route"])))
+        if d.get("platform"): bits.append("platform " + _esc(str(d["platform"])))
+        rows.append('    <li><strong>' + ' · '.join(bits) + '</strong></li>')
+    rows.append('  </ul>')
+    return rows
+
+
+def station_page(station: dict, summary: dict, couples: dict, departures: list[dict] | None = None,
+                 departure_source: str = "timetable") -> str:
     name = station["name"]
     slug = station_slug(name)
     routes = _routes_at(name)
     geo_routes = live.GEO.get("routes") or {}
+    display_name = DISPLAY_NAMES.get(name, name)
     rnames = [(geo_routes.get(r) or {}).get("name") or r for r in routes]
-    # Which of our line pages serve this station — a real internal link, not a
-    # keyword list: the page is only worth indexing if it goes somewhere.
-    line_links = sorted({
-        (slug_, LINES[slug_]["name"]) for slug_ in LINES
-        if any(r in routes for r in LINES[slug_]["routes"])
-    })
+    rnames = [DISPLAY_NAMES.get(r, r) for r in rnames]
+    line_links = sorted({(s_, LINES[s_]["name"]) for s_ in LINES if any(r in routes for r in LINES[s_]["routes"])})
+    neighbours, wait_minutes = _station_facts(name, routes)
 
     body = ['  <div class="card">']
-    body.append('    <p class="sub">Auckland train station'
-                + (f' &middot; {_esc(", ".join(rnames))}' if rnames else '')
-                + '</p>')
-    body.append('    <p>Find scheduled services calling at this station, then open the '
-                'live map for current departures and rider carriage reports. '
-                'The station location and line links below come from the baked '
-                'Auckland Transport timetable.</p>')
-    body.append('    <a class="mapcta" href="/?station=' + _esc(slug)
-                + '">Open live departures</a>')
+    body.append('    <p class="sub">Auckland train station' + (f' &middot; {_esc(", ".join(rnames))}' if rnames else '') + '</p>')
+    intro = f"{display_name} is served by " + (", ".join(rnames) if rnames else "the Auckland rail timetable") + "."
+    if wait_minutes is not None:
+        intro += f" Scheduled trains take about {wait_minutes} minutes to Waitematā."
+    body.append('    <p>' + _esc(intro) + ' Next departures and nearby stations are listed below from the same timetable data.</p>')
+    body.append('    <a class="mapcta" href="/?station=' + _esc(slug) + '">Open live departures</a>')
     body.append('  </div>')
+    body.extend(_departure_html(departures, departure_source))
 
     if line_links:
-        body.append('  <h2>Lines calling here</h2>')
-        body.append('  <ul class="cols">')
+        body.append('  <h2>Lines calling here</h2><ul class="cols">')
         for s_, n_ in line_links:
             body.append(f'    <li><a class="chip" href="/line/{_esc(s_)}">{_esc(n_)}</a></li>')
         body.append('  </ul>')
+    if neighbours:
+        body.append('  <h2>Neighbouring stations</h2><ul class="cols">')
+        for route, n_ in neighbours:
+            body.append(f'    <li><a class="chip" href="/station/{_esc(station_slug(n_))}">{_esc(DISPLAY_NAMES.get(n_, n_))}</a> <span class="sub">({_esc(route)})</span></li>')
+        body.append('  </ul>')
+    if wait_minutes is not None and name != "Waitemata":
+        body.append(f'  <p><strong>Journey to Waitematā:</strong> about {wait_minutes} minutes on scheduled services.</p>')
 
     body.append('  <h2>Open carriage reports</h2>')
     body.extend(_report_html(summary))
-
-    others = [s["name"] for s in stations() if s["name"] != name]
-    body.append('  <h2>Other stations</h2>')
-    body.append('  <ul class="cols">')
-    for n_ in others:
-        body.append(f'    <li><a class="chip" href="/station/{_esc(station_slug(n_))}">'
-                    f'{_esc(n_)}</a></li>')
-    body.append('  </ul>')
+    body.append('  <h2>Station index</h2>')
+    body.append('  <p><a href="/">Browse all Auckland stations on the live map.</a></p>')
 
     breadcrumb_line = line_links[0] if line_links else None
     crumbs = [("Home", f"{SITE}/")]
@@ -390,10 +431,13 @@ def station_page(station: dict, summary: dict, couples: dict) -> str:
         })
         + '</script>' + _breadcrumb(crumbs)
     )
+    title = f"{display_name} train times — next departures | Hoki"
+    desc = f"{display_name} train times: next departures, {', '.join(rnames) if rnames else 'Auckland rail'} services, nearby stations"
+    if wait_minutes is not None:
+        desc += f", and about {wait_minutes} minutes to Waitematā"
     return _shell(
-        title=f"{name} Station — live departures",
-        desc=(f"Live Auckland train departures from {name}. See station lines, "
-              "rider carriage reports, and the live map."),
+        title=title,
+        desc=desc + ".",
         canonical=f"{SITE}/station/{slug}",
         h1=f"{name} Train Station",
         body="\n".join(body),

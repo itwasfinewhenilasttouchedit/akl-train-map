@@ -138,6 +138,7 @@ jobs:
           # redirects; localhost/no-host probes must remain no-ops too.
           ARCHIVE_DB=off python src/test_canonical.py
           python src/test_seo.py
+          python src/test_station_page.py
           # Guards the access log. It handles client IP addresses and runs on
           # every request, so the gates that matter are: a bad log path must
           # degrade to disabled rather than 500 the site, and a user agent
