@@ -1854,6 +1854,21 @@ async def robots_txt() -> Response:
 # same no-cache shell policy: a cached page claiming a train is clean while the
 # live map warns is worse than no page at all.
 
+async def _station_departures(name: str) -> tuple[list[dict], str]:
+    """Use the same AT board/timetable fallback as /api/departures."""
+    try:
+        codes = _station_codes(name)
+        mv, _err = board.movements(codes) if codes else ([], "unknown station")
+    except Exception:
+        mv = []
+    if mv:
+        return board.to_departures(mv, list(live.GEO.get("trips") or {}), live.GEO, 6), "at-live"
+    try:
+        return journey.departures_at(name, datetime.now(feedback.NZ), 6), "timetable"
+    except Exception:
+        return [], "timetable"
+
+
 @app.get("/station/{slug}")
 async def station_page(slug: str) -> Response:
     # Old/colloquial names 301 to the current slug: Britomart -> Waitemata etc.
@@ -1866,9 +1881,12 @@ async def station_page(slug: str) -> Response:
     if not st:
         return Response("Unknown station.", status_code=404,
                         media_type="text/plain")
-    body = pages.station_page(st, feedback.summary(_live_trips()), _consist_map())
+    deps, dep_source = await _station_departures(st["name"])
+    body = pages.station_page(st, feedback.summary(_live_trips()), _consist_map(),
+                              departures=deps, departure_source=dep_source)
+    headers = {"Cache-Control": "max-age=60, must-revalidate"}
     return Response(body, media_type="text/html; charset=utf-8",
-                    headers=_SHELL_CACHE)
+                    headers=headers)
 
 
 @app.get("/line/{slug}")
