@@ -73,6 +73,7 @@ archive/
 # allow-list the ones deliberately sanitised for publication.
 compose.*.yaml
 !compose.yaml
+!feed/compose.env.yaml
 # Tracked on purpose: the pull deployer resets the working tree to origin/main,
 # so the self-hosted compose file must be reproducible from the repo. It holds
 # no secrets -- the AT key lives in .env (ignored below).
