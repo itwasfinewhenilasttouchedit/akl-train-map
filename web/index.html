@@ -4192,6 +4192,11 @@ function validSetNo(v) {
 function fleetSize() {
   return ((FLEET && FLEET.units) || []).filter(u => validSetNo(u.set_no)).length;
 }
+function riddenLabel() {
+  if (FLEET === null) return 'of … sets ridden';
+  const size = fleetSize();
+  return FLEET.error || !Number.isFinite(size) || size === 0 ? 'sets ridden' : `of ${size} sets ridden`;
+}
 function riddenUnits() { return RIDDEN_REMOTE; }
 async function requestFleetProgress() {
   if (!FLEET_AUTHENTICATED) {
@@ -4282,12 +4287,27 @@ async function loadAccountRides() {
     }).join('');
   } catch (e) { el.textContent = 'Could not load rides.'; }
 }
+async function loadAccountFleet() {
+  if (FLEET === null) {
+    try {
+      const r = await fetch('/api/fleet', {cache:'no-store'});
+      if (!r.ok) throw new Error('Could not load fleet.');
+      FLEET = await r.json();
+    } catch (e) {
+      const el = document.getElementById('acridden');
+      if (el) el.textContent = 'sets ridden';
+      return;
+    }
+  }
+  const el = document.getElementById('acridden');
+  if (el) el.textContent = riddenLabel();
+}
 function accountView(message='') {
   const b=document.getElementById('accountbody'); if(!b) return;
   if (!AUTH.authenticated) b.innerHTML=`<p>${esc(message || 'Sign in to track verified rides.')}</p><label for="acemail">Email address</label><input id="acemail" type="email" autocomplete="email"><button class="btn primary" id="acsend" type="button">Email me a sign-in link</button><div id="acstatus" aria-live="polite"></div>`;
   else if (AUTH.needs_username) b.innerHTML=`<p>Choose your public name</p><p class="hint">It shows on the public leaderboard.</p><label for="acname">Public name</label><div class="username-field"><span aria-hidden="true">@</span><input id="acname" type="text" autocomplete="nickname" placeholder="your-name"></div><div class="account-error" id="acerr" aria-live="polite"></div><button class="btn primary" id="acsave" type="button">Save name</button>`;
-  else b.innerHTML=`<section class="trainer-card"><div class="portrait">${hokiAvatar(AUTH.username,{owner:AUTH.owner,scale:3})}</div><div class="trainer-name">${esc(AUTH.username||'')} ${AUTH.owner?'♛':''}</div><div class="trainer-kicker">HOKI TRAINER CARD · ${AUTH.rank?'rank #'+(AUTH.rank|0):'unranked'}</div></section><div class="account-stats"><div><b>${AUTH.rides|0}</b><small>${FLEET === null ? 'of … sets ridden' : Array.isArray(FLEET.units) ? `of ${fleetSize()} sets ridden` : 'sets ridden'}</small></div><div><b>${AUTH.rank?'#'+(AUTH.rank|0):'—'}</b><small>rank</small></div></div><div class="pixel-progress"><span style="width:${Math.min(100,(AUTH.rides||0)*10)}%"></span></div><div class="account-badges"><span class="badge ${AUTH.rides>=1?'earned':'locked'}">★ First ride</span><span class="badge ${AUTH.rides>=5?'earned':'locked'}">◇ 5 sets</span><span class="badge ${AUTH.rides>=10?'earned':'locked'}">◇ 10 sets</span></div><h3>Recent verified rides</h3><div class="recent-rides" id="acrides">loading…</div><button class="btn primary" id="acride" type="button">I'm on a train</button><button class="btn ghost" id="acleader" type="button">View leaderboard</button><button class="btn" id="aclogout" type="button">Sign out</button>`;
-  if (AUTH.authenticated && !AUTH.needs_username) { loadAccountRides(); }
+  else b.innerHTML=`<section class="trainer-card"><div class="portrait">${hokiAvatar(AUTH.username,{owner:AUTH.owner,scale:3})}</div><div class="trainer-name">${esc(AUTH.username||'')} ${AUTH.owner?'♛':''}</div><div class="trainer-kicker">HOKI TRAINER CARD · ${AUTH.rank?'rank #'+(AUTH.rank|0):'unranked'}</div></section><div class="account-stats"><div><b>${AUTH.rides|0}</b><small id="acridden">${riddenLabel()}</small></div><div><b>${AUTH.rank?'#'+(AUTH.rank|0):'—'}</b><small>rank</small></div></div><div class="pixel-progress"><span style="width:${Math.min(100,(AUTH.rides||0)*10)}%"></span></div><div class="account-badges"><span class="badge ${AUTH.rides>=1?'earned':'locked'}">★ First ride</span><span class="badge ${AUTH.rides>=5?'earned':'locked'}">◇ 5 sets</span><span class="badge ${AUTH.rides>=10?'earned':'locked'}">◇ 10 sets</span></div><h3>Recent verified rides</h3><div class="recent-rides" id="acrides">loading…</div><button class="btn primary" id="acride" type="button">I'm on a train</button><button class="btn ghost" id="acleader" type="button">View leaderboard</button><button class="btn" id="aclogout" type="button">Sign out</button>`;
+  if (AUTH.authenticated && !AUTH.needs_username) { loadAccountRides(); loadAccountFleet(); }
   const send=document.getElementById('acsend'); if(send) send.onclick=async()=>{const r=await fetch('/api/auth/request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('acemail').value})}); const d=await r.json(); document.getElementById('acstatus').textContent=d.message || `Check your email — the link works once and expires in ${MAGIC_LINK_TTL_MINUTES} minutes. Check your spam folder.`;};
   const save=document.getElementById('acsave'); if(save) save.onclick=async()=>{const username=document.getElementById('acname').value.replace(/^\s*@/, ''); const r=await fetch('/api/auth/username',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username})}); const d=await r.json(); if(!r.ok || !d.ok){document.getElementById('acerr').textContent=d.message || d.error || 'Choose another name.'; return;} await refreshFleetAuth(); accountView();};
   const ride=document.getElementById('acride'); if(ride) ride.onclick=()=>openRide();
