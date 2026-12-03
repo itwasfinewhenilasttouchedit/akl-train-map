@@ -56,6 +56,9 @@ concurrency:
 
 jobs:
   gate:
+    # needed only for the release refresh step
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -91,6 +94,9 @@ jobs:
         # verified CSS fix stays invisible behind a mobile browser's heuristic
         # cache -- which has actually happened here. Fails if not regenerated.
         run: python src/stamp_assets.py --check
+
+      - name: Fetch last-good rail geometry
+        run: mkdir -p lastgood && curl -fsSL -o lastgood/rail_geo.json https://github.com/itwasfinewhenilasttouchedit/akl-train-map/releases/download/geo-lastgood/rail_geo.json && curl -fsSL -o lastgood/rail_geo.web.json https://github.com/itwasfinewhenilasttouchedit/akl-train-map/releases/download/geo-lastgood/rail_geo.web.json || echo 'no last-good geometry release; build must pass sanity on its own'
 
       - name: Build rail geometry
         # live.py reads output/rail_geo.json at IMPORT time, so the unit suites
@@ -218,6 +224,19 @@ jobs:
           # asserts only what holds in both environments and prints the mix.
           docker exec shotci python /sf.py http://127.0.0.1:8080 /out
           docker exec shotci python /sa.py http://127.0.0.1:8080 /out
+
+      - name: Refresh last-good geometry release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if test -f output/geo_fallback.json; then
+            echo 'fallback in use; release left as is'
+            exit 0
+          fi
+          cp output/rail_geo.json /tmp/rail_geo.json
+          cp web/rail_geo.json /tmp/rail_geo.web.json
+          gh release upload geo-lastgood /tmp/rail_geo.json /tmp/rail_geo.web.json --clobber --repo ${{ github.repository }}
 
       - name: Collect render screenshots
         # Uploaded even when the suite fails -- a failed visual run is exactly

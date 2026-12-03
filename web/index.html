@@ -4596,9 +4596,10 @@ function fuRender() {
     // Days active OUT OF the days the archive covers at all — "3 days" alone
     // is meaningless when the window itself is 5 days old, and would read as
     // a long absence on a window that is short.
-    const recordedDays = Number.isFinite(a.days_recorded) ? a.days_recorded : (a.days || []).length;
-    const activeDays = Math.min(a.days_active || 0, recordedDays);
-    h += fuStat('Days active', activeDays + ' of ' + recordedDays + ' recorded');
+    const activeDays = Number.isFinite(c.calendar_days)
+      ? Math.min(a.days_active || 0, c.calendar_days) + ' of ' + c.calendar_days + ' days in the recording window'
+      : (a.days_active || 0) + ' days';
+    h += fuStat('Days active', activeDays);
     if (a.trips) h += fuStat('Distinct trips', a.trips.toLocaleString());
     if ((d.labels || []).length) h += fuStat('Feed labels', d.labels.join(', '));
 

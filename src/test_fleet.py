@@ -305,8 +305,10 @@ def main() -> int:
     ck(a1["obs"] > 0, f"the unit has observations ({a1['obs']})")
     ck(a1["days"] and a1["days_active"] == len(a1["days"]),
        f"days_active is the number of days with rows ({a1['days_active']})")
-    ck(a1["days_recorded"] == len(a1["days"]) and a1["days_active"] <= a1["days_recorded"],
-       "active days never exceeds the same unit's recorded calendar days")
+    ck(isinstance(a1["coverage"]["calendar_days"], int)
+       and a1["coverage"]["calendar_days"] >= 1
+       and a1["days_active"] <= a1["coverage"]["calendar_days"],
+       "active days never exceed the recording window calendar days")
     ck(all(d_["fixes"] > 0 for d_ in a1["days"]),
        "no day is reported with zero fixes -- absent means absent")
     ck(sum(d_["fixes"] for d_ in a1["days"]) == a1["obs"],
