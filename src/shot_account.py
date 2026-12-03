@@ -80,9 +80,10 @@ def main():
       page.fill('#acname','@rider'); page.click('#acsave'); page.wait_for_timeout(150)
       check('leading @ stripped before username request', bodies[-1].get('username') == 'rider')
       check('signed-in view shows name rides rank', '@rider' in page.locator('#accountbody').inner_text() and 'rank #4' in page.locator('#accountbody').inner_text())
+      check('signed-in Fleet hides account link', page.locator('#flaccountlink').is_visible() is False)
       check('first ride badge is locked at zero rides', 'locked' in page.locator('.account-badges .badge').first.get_attribute('class'))
       check('empty ride log state is shown', "No verified rides yet" in page.locator('#acrides').inner_text())
-      check('fleet size loads without opening fleet panel', page.locator('#acfleet').inner_text() == '1')
+      check('fleet total is labeled on ridden stat', 'of … sets ridden' in page.locator('.account-stats').inner_text())
       ride_log=[{'set_no':390,'created_at':int(__import__('time').time())-3600}]
       page.evaluate('accountView()'); page.wait_for_timeout(100)
       check('recent ride log renders set link', page.locator('#acrides .setlink').inner_text() == 'AM 390')
