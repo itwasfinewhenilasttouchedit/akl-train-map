@@ -376,6 +376,8 @@
             border-top:1px solid var(--line); padding:6px 0; font-size:12px; }
   .fustat .k { color:var(--muted); }
   .fustat .v { font-variant-numeric:tabular-nums; text-align:right; }
+  .fu-locked { border:1px dashed var(--line); border-radius:6px; padding:10px 8px;
+               margin:9px 0; font-size:12px; color:var(--muted); text-align:center; }
   #fu h3 { margin:12px 0 2px; font-size:12px; color:var(--muted);
            text-transform:uppercase; letter-spacing:.06em; }
   /* Per-day activity. A bar whose height is the day's fix count relative to
@@ -4324,7 +4326,7 @@ function openRide(){if(!AUTH.authenticated){openAccount();return;} if(window.clo
 function closeRide(){stopRide();document.getElementById('ridewrap').classList.remove('on'); if(RIDE_OPENER&&RIDE_OPENER.focus)RIDE_OPENER.focus();}
 function startRide(){if(!navigator.geolocation){rideStatus('<p class="account-error">This browser does not provide location.</p><button id="ridretry" class="btn" type="button">Try again</button>');return;} RIDE_SAMPLES=[];RIDE_STARTED=Date.now();RIDE_FINISHING=false;let probing=false;const min=location.search.includes('test=1')&&window.__RIDE_MIN_S!=null?window.__RIDE_MIN_S:60;const cap=60, probeAt=min<10?Math.max(1,min):15;rideStatus('<div class="ride-progress"><b>Matching your train…</b><div id="ridprogress">0 / 60 seconds · 0 samples</div><div class="pixel-progress"><span id="ridbar"></span></div><div id="ridaccuracy"></div><div id="ridnote" class="hint" aria-live="polite">Usually 15–30 seconds</div></div><p>Keep this open while you travel. You can cancel anytime.</p><button id="ridcancel" class="btn" type="button">Cancel</button>');document.getElementById('ridcancel').onclick=closeRide;async function probe(final=false){if(probing||RIDE_FINISHING||(RIDE_SAMPLES.length<4&&min>=10))return;probing=true;try{const r=await fetch('/api/ride/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({samples:RIDE_SAMPLES,final})});const d=await r.json();if(d.ok){RIDE_FINISHING=true;stopRide();RIDE_TOKEN=d.token;const cs=d.candidates||[];const coupled=cs.length>1;const dest=cs[0]&&cs[0].destination?` to ${esc(cs[0].destination)}`:'';const prompt=coupled?'Which set are you in?':`You're on ${esc(cs[0]&&cs[0].unit_label||'this train')}${dest}`;rideStatus(`<p>${prompt}</p>${cs.map(c=>`<button type="button" class="ride-candidate btn" data-set="${esc(c.set_no)}">${cs.length===1?'Confirm':esc(c.unit_label||('Set '+c.set_no))}</button>`).join('')}`);document.querySelectorAll('.ride-candidate').forEach(x=>x.onclick=()=>confirmRide(x.dataset.set));}else if(final||min<10){finishRide();}}catch(e){}finally{probing=false;}}RIDE_WATCH=navigator.geolocation.watchPosition(p=>{RIDE_SAMPLES.push({lat:p.coords.latitude,lon:p.coords.longitude,accuracy:p.coords.accuracy,speed:p.coords.speed,heading:p.coords.heading,timestamp:p.timestamp});const elapsed=Math.min(cap,Math.floor((Date.now()-RIDE_STARTED)/1000));const pr=document.getElementById('ridprogress');if(pr)pr.textContent=`${elapsed} / 60 seconds · ${RIDE_SAMPLES.length} samples`;const bar=document.getElementById('ridbar');if(bar)bar.style.width=`${Math.min(100,elapsed/60*100)}%`;const ac=document.getElementById('ridaccuracy');if(ac)ac.textContent=`Current accuracy: ${Math.round(p.coords.accuracy)} m`;if(elapsed>=cap)probe(true);else if(elapsed>=probeAt&&elapsed%5<2)probe(false);},async e=>{if(e.code===1){stopRide();classifyLocationError(e).then(state=>{rideStatus(`<p class="account-error">${esc(state.text)}</p><button id="ridretry" class="btn" type="button">Try again</button>`);document.getElementById('ridretry').onclick=startRide;});}else{const note=document.getElementById('ridnote');if(note)note.textContent='Waiting for GPS…';}},{enableHighAccuracy:true,maximumAge:0});if(min<10)setTimeout(()=>probe(false),min*1000);RIDE_TIMER=setInterval(()=>{const elapsed=Date.now()-RIDE_STARTED;if((min<10&&elapsed>=min*1000)||(elapsed>=cap*1000&&!RIDE_FINISHING)){if(min>=10&&RIDE_SAMPLES.length<4)finishRide();else probe(elapsed>=cap*1000);}},250);}
 async function finishRide(){if(RIDE_FINISHING)return;RIDE_FINISHING=true;stopRide();if(RIDE_SAMPLES.length<4){rideStatus('<p class="account-error">Not enough GPS fixes — try again with a clear view of the sky</p><button id="ridretry" class="btn" type="button">Try again</button>');document.getElementById('ridretry').onclick=startRide;return;}rideStatus('<p>Checking your ride…</p>');try{const r=await fetch('/api/ride/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({samples:RIDE_SAMPLES})});const d=await r.json();if(!r.ok||!d.ok){rideStatus(`<p class="account-error">${esc(d.message||'Ride could not be matched.')}</p><button id="ridretry" class="btn" type="button">Try again</button>`);document.getElementById('ridretry').onclick=startRide;return;}RIDE_TOKEN=d.token;const cs=d.candidates||[];const allCoupled=cs.length>1&&cs.every(c=>cs.every(o=>o===c||((c.coupled_with||[]).map(String).includes(String(o.set_no)))));const dest=cs[0]&&cs[0].destination?` to ${esc(cs[0].destination)}`:'';let prompt;if(cs.length===1)prompt=`You're on ${esc(cs[0].unit_label||'this train')}${dest}`;else if(allCoupled)prompt=`You're on ${cs.map(c=>esc(c.unit_label||('Set '+c.set_no))).join(' + ')}${dest}. Which set are you in?`;else prompt='Which train are you on?';rideStatus(`<p>${prompt}</p>${cs.map(c=>`<button type="button" class="ride-candidate btn" data-set="${esc(c.set_no)}">${cs.length===1?'Confirm':esc(c.unit_label||('Set '+c.set_no))}</button>`).join('')}`);document.querySelectorAll('.ride-candidate').forEach(x=>x.onclick=()=>confirmRide(x.dataset.set));}catch(e){rideStatus('<p class="account-error">Could not reach the ride service.</p><button id="ridretry" class="btn" type="button">Try again</button>');document.getElementById('ridretry').onclick=startRide;}}
-async function confirmRide(sn){const r=await fetch('/api/ride/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:RIDE_TOKEN,set_no:sn})});const d=await r.json();if(r.ok&&d.ok){RIDDEN_REMOTE.add(String(sn));AUTH.rides=d.rides||AUTH.rides;rideStatus(`<p class="verified-stamp">✓ VERIFIED</p><p>${d.already_ridden?'Already counted':'Ride recorded'} — ${AUTH.rides} sets ridden</p><button type="button" class="btn" id="ridclose">Close</button>`);document.getElementById('ridclose').onclick=closeRide;accountView();renderFleetProgress();}else rideStatus(`<p class="account-error">${esc(d.message||'Could not record ride.')}</p>`);}
+async function confirmRide(sn){const r=await fetch('/api/ride/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:RIDE_TOKEN,set_no:sn})});const d=await r.json();if(r.ok&&d.ok){RIDDEN_REMOTE.add(String(sn));AUTH.rides=d.rides||AUTH.rides;fuRender();rideStatus(`<p class="verified-stamp">✓ VERIFIED</p><p>${d.already_ridden?'Already counted':'Ride recorded'} — ${AUTH.rides} sets ridden</p><button type="button" class="btn" id="ridclose">Close</button>`);document.getElementById('ridclose').onclick=closeRide;accountView();renderFleetProgress();}else rideStatus(`<p class="account-error">${esc(d.message||'Could not record ride.')}</p>`);}
 
 function flRow(u) {
   const live = u.live;
@@ -4551,7 +4553,10 @@ function fuRender() {
   }
   const setNo = String(d.set_no || '').trim();
   const ridden = validSetNo(setNo) && riddenUnits().has(setNo);
-  if (riddenButton) riddenButton.hidden = true;
+  if (riddenButton) {
+    riddenButton.hidden = ridden;
+    riddenButton.textContent = AUTH.authenticated ? "I'm on a train" : 'Sign in';
+  }
   document.getElementById('futitle').textContent = (d.unit || ('AM ' + d.set_no)) + (d.name ? ' \u00b7 ' + d.name : '');
   note.textContent = d.note || '';
   note.hidden = !d.note;
@@ -4567,13 +4572,18 @@ function fuRender() {
   // lifetime figure. Derived from the response, never hardcoded — the window
   // grows every day and a baked "4.7 days" would rot immediately.
   const c = a.coverage || {};
-  if (c.first_ts && c.last_ts) {
+  if (!ridden) {
+    cov.textContent = '';
+    cov.hidden = true;
+  } else if (c.first_ts && c.last_ts) {
+    cov.hidden = false;
     const days = ((c.last_ts - c.first_ts) / 86400);
     cov.textContent = 'All figures below cover our own recording window only: ' +
       fuWhen(c.first_ts) + ' to ' + fuWhen(c.last_ts) + ' (' +
       days.toFixed(1) + ' days). Nothing before that was recorded, so this is ' +
       'not a service history.';
   } else {
+    cov.hidden = false;
     cov.textContent = 'No recording window — the archive holds no observations, ' +
       'so the figures below are only what is running right now.';
   }
@@ -4597,7 +4607,13 @@ function fuRender() {
       (live.ordered ? '' : ' (carriage order unknown)'));
   }
 
-  h += '<h3>In the archive</h3>';
+  if (!ridden) {
+    // SAFE innerHTML: setNo is escaped before it enters this literal teaser.
+    const target = validSetNo(setNo) ? 'AM ' + esc(setNo) + ' ' : '';
+    h += `<div class="fu-locked">🔒 ${AUTH.authenticated ? 'Ride ' + target : 'Sign in and ride ' + target}to unlock its stats</div>`;
+  } else {
+    h += '<h3>In the archive</h3>';
+
   if (!a.enabled) {
     h += `<div class="fustat"><span class="k">Archive off — no history is being recorded.</span></div>`;
   } else if (!a.known) {
@@ -4655,6 +4671,7 @@ function fuRender() {
         `<span>${esc(String(x.day).slice(8))}</span>`).join('') + '</div>';
     }
   }
+  }
 
   h += '<h3>Reports</h3>';
   const reps = d.reports || [];
@@ -4692,7 +4709,10 @@ async function openUnit(sn) {
   fuRender();
   document.getElementById('fuclose').focus();
   try {
-    const r = await fetch('/api/fleet/' + encodeURIComponent(sn), {cache: 'no-store'});
+    const unitRequest = fetch('/api/fleet/' + encodeURIComponent(sn), {cache: 'no-store'});
+    await refreshFleetAuth();
+    await requestFleetProgress();
+    const r = await unitRequest;
     FUNIT = await r.json();
   } catch (e) {
     FUNIT = {set_no: sn, unit: 'AM ' + sn, archive: {enabled: false}, reports: []};
@@ -4710,7 +4730,7 @@ function closeUnit() {
   const wrap = document.getElementById('fuwrap');
   if (!wrap) return;
   document.getElementById('fuclose').addEventListener('click', closeUnit);
-  document.getElementById('furidden').addEventListener('click', openRide);
+  document.getElementById('furidden').addEventListener('click', () => AUTH.authenticated ? openRide() : openAccount());
   document.getElementById('fumap').addEventListener('click', () => {
     const sn = FUNIT && FUNIT.set_no;
     closeUnit();

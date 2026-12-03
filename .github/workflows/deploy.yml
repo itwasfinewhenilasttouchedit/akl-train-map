@@ -186,7 +186,7 @@ jobs:
           # and the step could look like a plain assertion failure instead of
           # a missing gate.
           test -f src/shot_px.py && test -f src/shot_ui4.py && test -f src/shot_couple.py \
-            && test -f src/shot_account.py && test -f src/stage_fleet_dev.py && test -f tests/fixtures/parity_caps.json \
+            && test -f src/shot_account.py && test -f src/shot_dex.py && test -f src/stage_fleet_dev.py && test -f tests/fixtures/parity_caps.json \
             && test -f src/shot_fleet.py \
             || { echo "render suites missing from the checkout -- check .gitignore"; exit 1; }
           # Seed a synthetic archive + one fault report + one praise report so
@@ -225,6 +225,7 @@ jobs:
           docker cp src/shot_couple.py shotci:/sc.py
           docker cp src/shot_fleet.py shotci:/sf.py
           docker cp src/shot_account.py shotci:/sa.py
+          docker cp src/shot_dex.py shotci:/sd.py
           docker exec shotci python /s.py http://127.0.0.1:8080 /out
           docker exec shotci python /s4.py http://127.0.0.1:8080 /out
           docker exec shotci python /sc.py http://127.0.0.1:8080 /out
@@ -232,6 +233,7 @@ jobs:
           # the Fleet suite against the frozen staged fleet on :8081.
           docker exec shotci python /sf.py http://127.0.0.1:8081 /out
           docker exec shotci python /sa.py http://127.0.0.1:8080 /out
+          docker exec shotci python /sd.py http://127.0.0.1:8081 /out
 
       - name: Refresh last-good geometry release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
