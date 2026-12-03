@@ -4556,7 +4556,9 @@ function closeFleet() {
 (function () {
   const open = document.getElementById('fleetbtn');
   if (open) open.addEventListener('click', openFleet);
-  const ab = document.getElementById('accountbtn'); if (ab) ab.addEventListener('click', () => openAccount());  // not openAccount directly: the click event would arrive as `message` and print [object PointerEvent] const lb=document.getElementById('leaderboardbtn'); if(lb) lb.addEventListener('click',openLeaderboard); document.getElementById('leaderboardclose').addEventListener('click',closeLeaderboard);
+  const ab = document.getElementById('accountbtn'); if (ab) ab.addEventListener('click', () => openAccount());  // not openAccount directly: the click event would arrive as `message` and print [object PointerEvent]
+  const lb = document.getElementById('leaderboardbtn'); if (lb) lb.addEventListener('click', openLeaderboard);
+  document.getElementById('leaderboardclose').addEventListener('click', closeLeaderboard);
   const rb = document.getElementById('ridebtn'); if (rb) rb.addEventListener('click', openRide);
   const al = document.getElementById('flaccountlink'); if (al) al.addEventListener('click', () => openAccount());
   document.getElementById('accountclose').addEventListener('click', closeAccount);
