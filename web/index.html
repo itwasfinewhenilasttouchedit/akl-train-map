@@ -3129,7 +3129,7 @@ async function tick() {
     const cls = age < 45 ? '' : age < 150 ? 'stale' : 'dead';
     stat.innerHTML =
       `<span class="dot ${cls}"></span><b>${svc}</b> trains in service${
-        oosN ? ` <span class="age">+ ${oosN} units not in service</span>` : ''}
+        oosN ? ` <span class="age">+ ${oosN} not in service</span>` : ''}
        <div class="age">updated ${age}s ago · ${gps
           ? 'live GPS positions'
           : (d.stops_polled|0) + ' stations polled'}</div>`;
