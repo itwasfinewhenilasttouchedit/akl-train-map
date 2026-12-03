@@ -79,7 +79,8 @@ def main():
       page.fill('#acname','bad'); page.click('#acsave'); page.wait_for_timeout(80); check('server username error shown', 'That name is not available.' in page.locator('#acerr').inner_text())
       page.fill('#acname','@rider'); page.click('#acsave'); page.wait_for_timeout(150)
       check('leading @ stripped before username request', bodies[-1].get('username') == 'rider')
-      check('signed-in view shows name rides rank', '@rider' in page.locator('#accountbody').inner_text() and 'rank #4' in page.locator('#accountbody').inner_text())
+      # The trainer card shows rank in its own labelled row ("RANK  #4"), not as the old "rank #4" kicker.
+      check('signed-in view shows name rides rank', '@rider' in page.locator('#accountbody').inner_text() and '#4' in page.locator('.tc-row', has_text='Rank').inner_text())
       check('signed-in Fleet hides account link', page.locator('#flaccountlink').is_visible() is False)
       check('first ride badge is locked at zero rides', 'locked' in page.locator('.account-badges .badge').first.get_attribute('class'))
       check('empty ride log state is shown', "No verified rides yet" in page.locator('#acrides').inner_text())

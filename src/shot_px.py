@@ -439,10 +439,13 @@ def main():
                 m = re.findall(r"\d+", ground["bg"])
                 if len(m) >= 3:
                     r_, g_, b_ = int(m[0]), int(m[1]), int(m[2])
-                    # Warm == red channel leads blue. A neutral near-black has
-                    # r == b, which is exactly the look being fixed.
-                    check("board ground is warm, not neutral near-black",
-                          r_ > b_ + 8, f"rgb({r_},{g_},{b_})")
+                    # The daylight pass re-grounded the board in the livery: a
+                    # dusk ao (#0f2f5c), so blue leads red. What stays pinned is
+                    # the original point -- the ground must have a HUE, never the
+                    # neutral near-black (r == g == b) that read as a hole.
+                    check("board ground is livery dusk blue, not neutral near-black",
+                          b_ > r_ + 40 and max(r_, g_, b_) - min(r_, g_, b_) > 30,
+                          f"rgb({r_},{g_},{b_})")
                 if ground["head"]:
                     # contrast() consumes CSS rgb() strings directly.
                     cr = contrast(ground["head"], ground["bg"])
