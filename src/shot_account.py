@@ -64,6 +64,7 @@ def main():
           bodies.append(json.loads(body)); state['rides'] += 1; route.fulfill(json={'ok':True,'already_ridden':False,'rides':state['rides']})
         elif u.endswith('/api/fleet/progress'): route.fulfill(json={'authenticated':bool(state['authenticated']),'set_nos':[]})
         elif u.endswith('/api/fleet/leaderboard'): route.fulfill(json={'entries':[]})
+        elif u.endswith('/api/fleet/101'): route.fulfill(json={'set_no':101,'unit':'AMP 101','live':None,'archive':{'enabled':False},'reports':[]})
         elif u.endswith('/api/fleet'): route.fulfill(json={'units':fleet_units,'live_count':0,'archive':False})
         else: route.continue_()
       page.route('**/api/**', api)
@@ -84,6 +85,23 @@ def main():
       check('signed-in Fleet hides account link', page.locator('#flaccountlink').is_visible() is False)
       check('first ride badge is locked at zero rides', 'locked' in page.locator('.account-badges .badge').first.get_attribute('class'))
       check('empty ride log state is shown', "No verified rides yet" in page.locator('#acrides').inner_text())
+      # Regression: both leaderboard entry points must work, and closing the
+      # leaderboard must leave the menu navigation usable.
+      page.keyboard.press('Escape'); page.click('#menubtn'); page.click('#leaderboardbtn'); page.wait_for_timeout(100)
+      check('menu Leaderboard opens leaderboard', page.locator('#leaderboardwrap.on').count() == 1)
+      if page.locator('#leaderboardwrap.on').count(): page.click('#leaderboardclose')
+      page.wait_for_timeout(80)
+      check('leaderboard close closes menu leaderboard', page.locator('#leaderboardwrap.on').count() == 0)
+      page.evaluate("document.getElementById('leaderboardwrap').classList.remove('on')")
+      page.click('#menubtn'); page.click('#accountbtn'); page.wait_for_selector('#accountwrap.on')
+      page.click('#acleader'); page.wait_for_timeout(100)
+      check('trainer card Leaderboard opens leaderboard', page.locator('#leaderboardwrap.on').count() == 1)
+      page.click('#leaderboardclose'); page.wait_for_timeout(80)
+      check('leaderboard close closes trainer leaderboard', page.locator('#leaderboardwrap.on').count() == 0)
+      page.evaluate("document.getElementById('leaderboardwrap').classList.remove('on')")
+      page.click('#menubtn'); page.click('#fleetbtn'); page.wait_for_timeout(100)
+      check('Fleet opens after trainer leaderboard close', page.locator('#flwrap.on').count() == 1)
+      page.click('#flclose'); page.wait_for_timeout(80)
       page.wait_for_function("() => /^of \\d+ sets ridden$/.test(document.querySelector('#acridden')?.textContent || '')", timeout=5000)
       check('fleet total is labeled on ridden stat', re.fullmatch(r'of \d+ sets ridden', page.locator('#acridden').inner_text()) is not None)
       ride_log=[{'set_no':390,'created_at':int(__import__('time').time())-3600}]
@@ -92,6 +110,12 @@ def main():
       ride_log=[]; page.evaluate('accountView()'); page.wait_for_timeout(100)
       check('ride log empty state renders after refresh', 'No verified rides yet' in page.locator('#acrides').inner_text())
       page.screenshot(path=str(OUT/'account-signedin.png')); check('menu label becomes @rider', page.locator('#accountbtn').inner_text() == '@rider')
+      # Regression: Fleet -> set card -> Back must preserve the list, and the
+      # Account entry must still reopen the authenticated trainer card.
+      page.keyboard.press('Escape'); page.click('#menubtn'); page.click('#fleetbtn'); page.wait_for_selector('#flwrap.on'); page.wait_for_selector('#fllist .flrow');
+      page.click('#fllist .flrow[data-set="101"]'); page.wait_for_selector('#fuwrap.on'); check('Fleet row opens set card', '101' in page.locator('#futitle').inner_text())
+      page.click('#fuclose'); page.wait_for_timeout(80); check('set card Back returns to Fleet', page.locator('#flwrap.on').count() == 1 and page.locator('#fuwrap.on').count() == 0)
+      page.click('#flclose'); page.click('#menubtn'); page.click('#accountbtn'); page.wait_for_selector('#accountwrap.on'); check('Account reopens trainer card after Fleet navigation', page.locator('.trainer-card').count() == 1)
       # coupled candidates
       page.click('#acride'); page.click('#ridstart'); page.wait_for_timeout(2400); page.screenshot(path=str(OUT/'ride-candidates.png'), full_page=True)
       check('coupled candidate wording', 'Which set are you in?' in page.locator('#ridebody').inner_text())
