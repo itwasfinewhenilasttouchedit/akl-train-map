@@ -356,6 +356,27 @@ def check_columns(pg, tag, all_rows):
 
 
 def check_unit_page(pg, tag, all_rows):
+    # The dex lock hides archive stats until the viewer has ridden the set
+    # (shot_dex.py gates the lock itself), so view this page as a rider who has
+    # ridden every set. Keep these narrow routes off /api/fleet and /api/fleet/<n>.
+    auth_route = lambda route: route.fulfill(json={
+        "authenticated": True, "username": "@rider", "needs_username": False,
+        "rides": 1, "rank": None,
+    })
+    progress_route = lambda route: route.fulfill(json={
+        "authenticated": True,
+        "set_nos": [str(i) for i in range(1, 10000)],
+    })
+    pg.route("**/api/auth/me", auth_route)
+    pg.route("**/api/fleet/progress", progress_route)
+    try:
+        _check_unit_page(pg, tag, all_rows)
+    finally:
+        pg.unroute("**/api/auth/me", auth_route)
+        pg.unroute("**/api/fleet/progress", progress_route)
+
+
+def _check_unit_page(pg, tag, all_rows):
     """FEATURE 2: a row click opens the unit detail page, with real stats."""
     print(f"== [{tag}] 5. the unit detail page ==")
     # Pick a row that is RUNNING IN SERVICE and has archive observations, so
