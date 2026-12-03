@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Browser gate for the Account dialog and GPS ride flow."""
-import json, sys
+import json, re, sys
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -80,9 +80,11 @@ def main():
       page.fill('#acname','@rider'); page.click('#acsave'); page.wait_for_timeout(150)
       check('leading @ stripped before username request', bodies[-1].get('username') == 'rider')
       check('signed-in view shows name rides rank', '@rider' in page.locator('#accountbody').inner_text() and 'rank #4' in page.locator('#accountbody').inner_text())
+      check('signed-in Fleet hides account link', page.locator('#flaccountlink').is_visible() is False)
       check('first ride badge is locked at zero rides', 'locked' in page.locator('.account-badges .badge').first.get_attribute('class'))
       check('empty ride log state is shown', "No verified rides yet" in page.locator('#acrides').inner_text())
-      check('fleet size loads without opening fleet panel', page.locator('#acfleet').inner_text() == '1')
+      page.wait_for_function("() => /^of \\d+ sets ridden$/.test(document.querySelector('#acridden')?.textContent || '')", timeout=5000)
+      check('fleet total is labeled on ridden stat', re.fullmatch(r'of \d+ sets ridden', page.locator('#acridden').inner_text()) is not None)
       ride_log=[{'set_no':390,'created_at':int(__import__('time').time())-3600}]
       page.evaluate('accountView()'); page.wait_for_timeout(100)
       check('recent ride log renders set link', page.locator('#acrides .setlink').inner_text() == 'AM 390')
