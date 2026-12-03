@@ -107,6 +107,10 @@ src/shot*.py
 # shot_couple.py reproduces a report on the non-AT-named half of a six-car
 # service. It is fixture-driven because live pairings are not deterministic.
 !src/shot_couple.py
+# shot_dex.py gates the train dex lock: advanced unit stats stay hidden until
+# the signed-in rider has a verified ride on that set. Route-mocked, so it is
+# deterministic against the frozen fleet server.
+!src/shot_dex.py
 src/seed_feedback.py
 
 # Licensed third-party art — "Train Station Tileset" by Pixels On Ultra.
