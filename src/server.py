@@ -70,6 +70,9 @@ _SHELL_CACHE = {
 }
 
 POLL_SECONDS = 20
+# off = serve the TRAINS_CACHE snapshot only and never poll AT (CI render suites need a fixed fleet)
+LIVE_FEED = os.environ.get("LIVE_FEED", "on").strip().lower() != "off"
+
 # Service alerts are human-authored notices; they change on the order of hours.
 # Matched to alerts.CACHE_TTL_S so the archive poller and any browser request
 # share one upstream fetch instead of each paying for their own.
@@ -203,6 +206,9 @@ async def eventfinda_poller() -> None:
 
 
 async def poller() -> None:
+    if not LIVE_FEED:
+        LOG.info("LIVE_FEED=off: serving cached snapshot, not polling AT")
+        return
     while True:
         try:
             fresh = await live.collect()
