@@ -924,23 +924,41 @@ def _movement_matches(samples: list[tuple], target_speed_kmh, target_bearing) ->
 
 
 def _record_position_history(data: dict) -> None:
-    """Keep only server-side feed positions, never phone coordinates."""
+    """Keep only server-side feed positions, never phone coordinates.
+
+    A coupled service has one display lead but AT publishes a GPS fix for each
+    physical set.  Ride verification must follow the set the rider selected,
+    not copy the lead's fix to its partner: the two ends can be separated by a
+    full train length (or briefly carry fixes of different ages).
+    """
     now = float(data.get("ts") or time.time())
     trains = {t.get("id"): t for t in data.get("trains", [])}
+    trains_by_set = {}
+    for train in trains.values():
+        set_no = feedback.set_number(train.get("unit"))
+        if set_no is not None:
+            trains_by_set[set_no] = train
     for service in data.get("services", []):
         lead = trains.get(service.get("lead_id")) or {}
         sets = [int(x) for x in service.get("set_nos", []) if str(x).isdigit()]
-        if not sets or lead.get("lat") is None or lead.get("lon") is None:
+        if not sets:
             continue
-        try:
-            fix_age = min(120.0, max(0.0, float(lead.get("fix_age_s", 0))))
-        except (TypeError, ValueError, OverflowError):
-            fix_age = 0.0
-        item = {"feed_ts": now - fix_age, "lat": float(lead["lat"]), "lon": float(lead["lon"]),
-                "speed_kmh": lead.get("speed_kmh"), "bearing": lead.get("bearing"),
-                "line": lead.get("line"), "destination": lead.get("dest") or lead.get("to"),
-                "consist": sets, "units": list(service.get("units") or [])}
         for sn in sets:
+            # Do not borrow the displayed lead's location when AT omitted this
+            # set's own fix. A missing fix is a miss, not evidence for a ride.
+            train = trains_by_set.get(sn)
+            if train is None or train.get("lat") is None or train.get("lon") is None:
+                continue
+            try:
+                fix_age = min(120.0, max(0.0, float(train.get("fix_age_s", 0))))
+            except (TypeError, ValueError, OverflowError):
+                fix_age = 0.0
+            item = {"feed_ts": now - fix_age, "lat": float(train["lat"]), "lon": float(train["lon"]),
+                    "speed_kmh": train.get("speed_kmh"), "bearing": train.get("bearing"),
+                    # Service metadata remains service-level, as it was before.
+                    "line": lead.get("line") or train.get("line"),
+                    "destination": lead.get("dest") or lead.get("to") or train.get("dest") or train.get("to"),
+                    "consist": sets, "units": list(service.get("units") or [])}
             history = _POSITION_HISTORY.setdefault(sn, [])
             if not history or history[-1]["feed_ts"] != item["feed_ts"]:
                 history.append(item)

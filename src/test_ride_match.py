@@ -52,10 +52,13 @@ def feed(poll_ts, age):
     server._record_position_history({
         "ts": poll_ts,
         "trains": [
-            {"id": "lead", "lat": lat_at(fix_ts), "lon": 174.760000,
+            {"id": "lead", "unit": "AMP 701", "lat": lat_at(fix_ts), "lon": 174.760000,
              "speed_kmh": 88, "bearing": 0, "line": "Western",
              "dest": "Swanson", "fix_age_s": age},
-            {"id": "far", "lat": lat_at(fix_ts), "lon": 174.771000,
+            {"id": "rear", "unit": "AMP 702", "lat": lat_at(fix_ts), "lon": 174.760000,
+             "speed_kmh": 88, "bearing": 0, "line": "Western",
+             "dest": "Swanson", "fix_age_s": age},
+            {"id": "far", "unit": "AMP 799", "lat": lat_at(fix_ts), "lon": 174.771000,
              "speed_kmh": 88, "bearing": 0, "line": "Western", "dest": "Swanson",
              "fix_age_s": age},
         ],
@@ -95,6 +98,56 @@ gap_samples = list(samples); gap_samples[10] = dict(gap_samples[10], timestamp=g
 assert server._match(gap_samples)[0] == "gaps"
 server._POSITION_HISTORY.clear()
 assert server._match(samples)[0] == "no_live_data"
+for poll, age in zip((BASE, BASE + 20, BASE + 40, BASE + 60), (8, 16, 24, 30)):
+    feed(poll, age)
+
+# A coupled AM 1059/AM 443 has independent AT vehicle fixes.  A rider on the
+# rear AM 443 is over 75 m + phone accuracy from the displayed front AM 1059;
+# copying the lead position into both histories (the old recorder) rejects this
+# real rear-set track.  The rear also has its own older fix, so both timestamp
+# correction and velocity must come from AM 443 itself.
+server._POSITION_HISTORY.clear()
+def coupled_feed(poll_ts):
+    rear_fix_ts = poll_ts - 5
+    server._record_position_history({
+        "ts": poll_ts,
+        "trains": [
+            {"id": "front", "unit": "AM 1059", "lat": lat_at(poll_ts),
+             "lon": 174.758000, "speed_kmh": 88, "bearing": 0,
+             "line": "Southern", "dest": "Manukau", "fix_age_s": 0},
+            {"id": "rear", "unit": "AM 443", "lat": lat_at(rear_fix_ts),
+             "lon": 174.760000, "speed_kmh": 88, "bearing": 0,
+             "line": "Southern", "dest": "Manukau", "fix_age_s": 5},
+        ],
+        "services": [{"lead_id": "front", "set_nos": [1059, 443],
+                      "units": ["AM 1059", "AM 443"]}],
+    })
+
+for poll in (BASE, BASE + 20, BASE + 40, BASE + 60):
+    coupled_feed(poll)
+rear_samples = [{"timestamp": BASE + i, "lat": lat_at(BASE + i), "lon": 174.760000,
+                 "accuracy": 10, "speed": None, "heading": None}
+                for i in range(0, 61, 2)]
+assert server._POSITION_HISTORY[1059][-1]["lon"] == 174.758000
+assert server._POSITION_HISTORY[443][-1]["lon"] == 174.760000
+assert server._POSITION_HISTORY[1059][-1]["feed_ts"] == BASE + 60
+assert server._POSITION_HISTORY[443][-1]["feed_ts"] == BASE + 55
+reason, rear_candidates = server._match(rear_samples, restricted=443)
+assert reason == "ok"
+assert [x["set_no"] for x in rear_candidates] == [443]
+assert rear_candidates[0]["unit_label"] == "AM 443"
+assert rear_candidates[0]["coupled_with"] == [1059]
+assert server._match(rear_samples, restricted=1059)[0] == "no_train_nearby"
+# A missing rear fix is never replaced by the front fix.
+server._record_position_history({"ts": BASE + 80, "trains": [
+    {"id": "front", "unit": "AM 1059", "lat": lat_at(BASE + 80), "lon": 174.758,
+     "speed_kmh": 88, "bearing": 0, "fix_age_s": 0}],
+    "services": [{"lead_id": "front", "set_nos": [1059, 443],
+                  "units": ["AM 1059", "AM 443"]}]})
+assert server._POSITION_HISTORY[443][-1]["feed_ts"] == BASE + 55
+
+# Restore the general fixture for endpoint contract tests.
+server._POSITION_HISTORY.clear()
 for poll, age in zip((BASE, BASE + 20, BASE + 40, BASE + 60), (8, 16, 24, 30)):
     feed(poll, age)
 
