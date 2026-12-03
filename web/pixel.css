@@ -1381,3 +1381,811 @@ body.pixel .account-badges { display:flex; flex-wrap:wrap; gap:4px; margin:8px 0
 body.pixel .leader-row { display:grid; grid-template-columns:30px 34px 1fr auto; align-items:center; gap:6px; border-bottom:2px solid var(--e-line); min-height:44px; } body.pixel .leader-row.mine { background:#dcecf7; } body.pixel .leader-row .hoki-avatar { width:34px; height:32px; }
 body.pixel .verified-stamp { display:inline-block; border:3px double var(--e-pine); color:var(--e-pine); padding:6px; transform:rotate(-3deg); font:12px 'Press Start 2P',monospace; }
 @media (prefers-reduced-motion:reduce){ body.pixel .verified-stamp { transform:none; } }
+
+/* ===========================================================================
+   HIKARI DAYLIGHT PASS — closes the gap between the skin and the brief
+   ===========================================================================
+
+   The brief (pixel.css header): an E7 Shinkansen pixel-art print -- white
+   bodies, pale sky blue, green hills, pink blossom, bright daylight.
+
+   What shipped read as "E7 livery on parchment": ivory panels, a solid indigo
+   header, copper everywhere, and a GREY basemap filling ~85% of the screen.
+   The livery was right; the daylight was missing. This pass moves the colour
+   budget from the livery to the scene:
+
+     1. MAP     grey basemap -> sky-blue water, spring-green land, white roads
+                (an SVG gradient map keyed on the tile's own grey levels)
+     2. HORIZON an Auckland skyline in the header: Maungawhau, Rangitoto
+     3. BODIES  ivory panels -> white car bodies; copper pinstripe -> sky line
+     4. HEADER  solid indigo slab -> pale sky with the E7 band beneath it
+     5. PETALS  8px squares -> single notched petals that tumble as they drift
+
+   Indigo (ao) stays for text, borders, primary actions and the band: it is
+   the livery's accent, not its ground. Copper survives only in the band.
+
+   CONTRAST (WCAG relative luminance, computed against these hexes):
+     ao  #16417a on sky   #d8ecf9 ......  8.0:1  AAA  (header text)
+     ao  #16417a on white #ffffff ...... 10.3:1  AAA
+     ink #15202e on white #ffffff ...... 16.6:1  AAA
+     muted #566675 on white ............  5.9:1  AA
+     ao on water #a8d8f3 (labels only sit on white tags, not on water)
+   =========================================================================== */
+
+body.pixel {
+  --d-sky:     #d8ecf9;   /* header sky, hover tint   (was --e-sora-l) */
+  --d-sky-hi:  #eef7fd;   /* upper sky step                            */
+  --d-water:   #a8d8f3;
+  --d-land:    #e6f2d6;
+  --d-hill:    #7cbf63;
+  --d-hill-bk: #b4dc98;
+  --d-pine:    #2a6137;
+  --d-shadow:  rgba(21,101,168,.24);   /* sky-tinted hard shadow, not grey */
+
+  --panel: #ffffff;
+  --line:  #c4d9ea;
+  background: #ffffff;
+  background-image: none;
+}
+
+/* --- 1. the map: a gradient map, not a wash --------------------------------
+   Esri World_Light_Gray_Base, sampled: water 208, land 230-240, roads 255,
+   labels below ~190. The filter collapses each pixel to its grey, then maps
+   grey through a 21-step table (one step per 0.05) so water and land land on
+   different colours. Defined as an inline <svg> in index.html (#hikari-map);
+   Chrome won't resolve a filter in an external or data: SVG. Still applied to
+   .leaflet-tile-pane only, so no line or marker colour is altered. */
+body.pixel .leaflet-tile-pane { filter: url(#hikari-map); }
+/* #map (an id rule in index.html) paints the ground before tiles arrive. */
+body.pixel #map,
+body.pixel .leaflet-container { background: var(--d-water); }
+
+
+/* --- 3. car bodies ---------------------------------------------------------
+   White body, ao edge, a pale-sky inner line where copper was. Copper on
+   every panel read as gilt picture frames; on the train it is ONE stripe. */
+body.pixel #hud,
+body.pixel #legend,
+body.pixel #pickwrap,
+body.pixel #sp,
+body.pixel #toast,
+body.pixel #menu,
+body.pixel #ticker {
+  background: #ffffff !important;
+  box-shadow:
+    inset 0 0 0 2px #ffffff,
+    inset 0 0 0 4px var(--d-sky),
+    var(--px) var(--px) 0 0 var(--d-shadow) !important;
+}
+body.pixel .leaflet-popup-content-wrapper,
+body.pixel .leaflet-popup-tip {
+  background: #ffffff;
+  box-shadow: inset 0 0 0 2px var(--d-sky), var(--px) var(--px) 0 0 var(--d-shadow);
+}
+
+/* --- 2+4. the header IS the print, set in Auckland ---------------------------
+   Pale stepped sky, then an Auckland horizon, then the E7 side: 2px copper
+   pinstripe over a 6px ao band. Text goes ao on sky (8.0:1).
+   The horizon is two sprites on a 2px pixel grid, anchored to opposite ends
+   so they never overlap at phone or rail width:
+     left   the isthmus in spring green, with Maungawhau's cone and the dip
+            of its crater, and a smaller cone for rhythm, running out into
+            the water
+     right  Rangitoto on the harbour: the broad, symmetrical shield with the
+            summit cones on top, in hazy blue-green because it is far away
+   plus a 6px harbour band and a 2px light line behind both. The hills live
+   in the header rather than along the bottom of the map: Leaflet's map pane
+   is its own stacking context at z 400, so nothing outside it can sit
+   between the tiles and the lines. */
+body.pixel #hudbar,
+body.pixel #hudbar:hover {
+  color: var(--e-ao) !important;
+  text-shadow: none !important;
+  border-bottom: 0 !important;
+  padding-bottom: calc(var(--px) * 3 + 22px) !important;
+  image-rendering: pixelated;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='28' shape-rendering='crispEdges'%3E%3Cpath fill='%237cbf63' d='M0 22h2v6h-2zM2 22h2v6h-2zM4 22h2v6h-2zM6 22h2v6h-2zM8 22h2v6h-2zM10 22h2v6h-2zM12 22h2v6h-2zM14 22h2v6h-2zM16 22h2v6h-2zM18 22h2v6h-2zM20 22h2v6h-2zM22 22h2v6h-2zM24 22h2v6h-2zM26 20h2v8h-2zM28 18h2v10h-2zM30 16h2v12h-2zM32 16h2v12h-2zM34 14h2v14h-2zM36 12h2v16h-2zM38 10h2v18h-2zM40 8h2v20h-2zM42 10h2v18h-2zM44 8h2v20h-2zM46 8h2v20h-2zM48 10h2v18h-2zM50 8h2v20h-2zM52 10h2v18h-2zM54 12h2v16h-2zM56 14h2v14h-2zM58 16h2v12h-2zM60 16h2v12h-2zM62 18h2v10h-2zM64 20h2v8h-2zM66 22h2v6h-2zM68 24h2v4h-2zM70 24h2v4h-2zM72 26h2v2h-2zM74 26h2v2h-2zM76 26h2v2h-2zM78 26h2v2h-2zM80 26h2v2h-2zM82 26h2v2h-2zM84 24h2v4h-2zM86 24h2v4h-2zM88 24h2v4h-2zM90 24h2v4h-2zM92 24h2v4h-2zM94 24h2v4h-2zM96 22h2v6h-2zM98 22h2v6h-2zM100 22h2v6h-2zM102 22h2v6h-2zM104 22h2v6h-2zM106 22h2v6h-2zM108 22h2v6h-2zM110 22h2v6h-2zM112 22h2v6h-2zM114 22h2v6h-2zM116 22h2v6h-2zM118 22h2v6h-2zM120 22h2v6h-2zM122 22h2v6h-2zM124 22h2v6h-2zM126 22h2v6h-2zM128 22h2v6h-2zM130 22h2v6h-2zM132 22h2v6h-2zM134 22h2v6h-2zM136 20h2v8h-2zM138 20h2v8h-2zM140 20h2v8h-2zM142 20h2v8h-2zM144 20h2v8h-2zM146 20h2v8h-2zM148 18h2v10h-2zM150 18h2v10h-2zM152 20h2v8h-2zM154 20h2v8h-2zM156 22h2v6h-2zM158 24h2v4h-2zM160 24h2v4h-2zM162 24h2v4h-2zM164 24h2v4h-2zM166 24h2v4h-2zM168 24h2v4h-2zM170 24h2v4h-2zM172 24h2v4h-2zM174 24h2v4h-2zM176 24h2v4h-2zM178 24h2v4h-2zM180 24h2v4h-2zM182 24h2v4h-2zM184 26h2v2h-2zM186 26h2v2h-2zM188 26h2v2h-2zM190 26h2v2h-2zM192 26h2v2h-2z'/%3E%3Cpath fill='%232a6137' d='M0 22h2v2h-2zM2 22h2v2h-2zM4 22h2v2h-2zM6 22h2v2h-2zM8 22h2v2h-2zM10 22h2v2h-2zM12 22h2v2h-2zM14 22h2v2h-2zM16 22h2v2h-2zM18 22h2v2h-2zM20 22h2v2h-2zM22 22h2v2h-2zM24 22h2v2h-2zM26 20h2v2h-2zM28 18h2v2h-2zM30 16h2v2h-2zM32 16h2v2h-2zM34 14h2v2h-2zM36 12h2v2h-2zM38 10h2v2h-2zM40 8h2v2h-2zM42 10h2v2h-2zM44 8h2v2h-2zM46 8h2v2h-2zM48 10h2v2h-2zM50 8h2v2h-2zM52 10h2v2h-2zM54 12h2v2h-2zM56 14h2v2h-2zM58 16h2v2h-2zM60 16h2v2h-2zM62 18h2v2h-2zM64 20h2v2h-2zM66 22h2v2h-2zM68 24h2v2h-2zM70 24h2v2h-2zM72 26h2v2h-2zM74 26h2v2h-2zM76 26h2v2h-2zM78 26h2v2h-2zM80 26h2v2h-2zM82 26h2v2h-2zM84 24h2v2h-2zM86 24h2v2h-2zM88 24h2v2h-2zM90 24h2v2h-2zM92 24h2v2h-2zM94 24h2v2h-2zM96 22h2v2h-2zM98 22h2v2h-2zM100 22h2v2h-2zM102 22h2v2h-2zM104 22h2v2h-2zM106 22h2v2h-2zM108 22h2v2h-2zM110 22h2v2h-2zM112 22h2v2h-2zM114 22h2v2h-2zM116 22h2v2h-2zM118 22h2v2h-2zM120 22h2v2h-2zM122 22h2v2h-2zM124 22h2v2h-2zM126 22h2v2h-2zM128 22h2v2h-2zM130 22h2v2h-2zM132 22h2v2h-2zM134 22h2v2h-2zM136 20h2v2h-2zM138 20h2v2h-2zM140 20h2v2h-2zM142 20h2v2h-2zM144 20h2v2h-2zM146 20h2v2h-2zM148 18h2v2h-2zM150 18h2v2h-2zM152 20h2v2h-2zM154 20h2v2h-2zM156 22h2v2h-2zM158 24h2v2h-2zM160 24h2v2h-2zM162 24h2v2h-2zM164 24h2v2h-2zM166 24h2v2h-2zM168 24h2v2h-2zM170 24h2v2h-2zM172 24h2v2h-2zM174 24h2v2h-2zM176 24h2v2h-2zM178 24h2v2h-2zM180 24h2v2h-2zM182 24h2v2h-2zM184 26h2v2h-2zM186 26h2v2h-2zM188 26h2v2h-2zM190 26h2v2h-2zM192 26h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M14 25h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M46 11h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M120 25h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M140 23h2v2h-2z'/%3E%3C/svg%3E") no-repeat 0 calc(100% - 8px) / 200px 28px,
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='124' height='20' shape-rendering='crispEdges'%3E%3Cpath fill='%236f9e8c' d='M0 18h2v2h-2zM2 18h2v2h-2zM4 18h2v2h-2zM6 18h2v2h-2zM8 18h2v2h-2zM10 18h2v2h-2zM12 18h2v2h-2zM14 18h2v2h-2zM16 16h2v4h-2zM18 16h2v4h-2zM20 16h2v4h-2zM22 16h2v4h-2zM24 16h2v4h-2zM26 14h2v6h-2zM28 14h2v6h-2zM30 14h2v6h-2zM32 14h2v6h-2zM34 12h2v8h-2zM36 12h2v8h-2zM38 12h2v8h-2zM40 10h2v10h-2zM42 10h2v10h-2zM44 10h2v10h-2zM46 10h2v10h-2zM48 8h2v12h-2zM50 8h2v12h-2zM52 8h2v12h-2zM54 4h2v16h-2zM56 4h2v16h-2zM58 4h2v16h-2zM60 2h2v18h-2zM62 2h2v18h-2zM64 2h2v18h-2zM66 2h2v18h-2zM68 4h2v16h-2zM70 8h2v12h-2zM72 8h2v12h-2zM74 8h2v12h-2zM76 10h2v10h-2zM78 10h2v10h-2zM80 10h2v10h-2zM82 10h2v10h-2zM84 12h2v8h-2zM86 12h2v8h-2zM88 12h2v8h-2zM90 14h2v6h-2zM92 14h2v6h-2zM94 14h2v6h-2zM96 14h2v6h-2zM98 16h2v4h-2zM100 16h2v4h-2zM102 16h2v4h-2zM104 16h2v4h-2zM106 16h2v4h-2zM108 18h2v2h-2zM110 18h2v2h-2zM112 18h2v2h-2zM114 18h2v2h-2zM116 18h2v2h-2zM118 18h2v2h-2zM120 18h2v2h-2zM122 18h2v2h-2z'/%3E%3Cpath fill='%23557f70' d='M0 18h2v2h-2zM2 18h2v2h-2zM4 18h2v2h-2zM6 18h2v2h-2zM8 18h2v2h-2zM10 18h2v2h-2zM12 18h2v2h-2zM14 18h2v2h-2zM16 16h2v2h-2zM18 16h2v2h-2zM20 16h2v2h-2zM22 16h2v2h-2zM24 16h2v2h-2zM26 14h2v2h-2zM28 14h2v2h-2zM30 14h2v2h-2zM32 14h2v2h-2zM34 12h2v2h-2zM36 12h2v2h-2zM38 12h2v2h-2zM40 10h2v2h-2zM42 10h2v2h-2zM44 10h2v2h-2zM46 10h2v2h-2zM48 8h2v2h-2zM50 8h2v2h-2zM52 8h2v2h-2zM54 4h2v2h-2zM56 4h2v2h-2zM58 4h2v2h-2zM60 2h2v2h-2zM62 2h2v2h-2zM64 2h2v2h-2zM66 2h2v2h-2zM68 4h2v2h-2zM70 8h2v2h-2zM72 8h2v2h-2zM74 8h2v2h-2zM76 10h2v2h-2zM78 10h2v2h-2zM80 10h2v2h-2zM82 10h2v2h-2zM84 12h2v2h-2zM86 12h2v2h-2zM88 12h2v2h-2zM90 14h2v2h-2zM92 14h2v2h-2zM94 14h2v2h-2zM96 14h2v2h-2zM98 16h2v2h-2zM100 16h2v2h-2zM102 16h2v2h-2zM104 16h2v2h-2zM106 16h2v2h-2zM108 18h2v2h-2zM110 18h2v2h-2zM112 18h2v2h-2zM114 18h2v2h-2zM116 18h2v2h-2zM118 18h2v2h-2zM120 18h2v2h-2zM122 18h2v2h-2z'/%3E%3Cpath fill='%2386b5a2' d='M42 12h12v2h-12z'/%3E%3C/svg%3E") no-repeat calc(100% - 10px) calc(100% - 12px) / 124px 20px,
+    linear-gradient(#a8d8f3, #a8d8f3) no-repeat 0 calc(100% - 8px) / 100% 6px,
+    linear-gradient(#cbe8f8, #cbe8f8) no-repeat 0 calc(100% - 14px) / 100% 2px,
+    linear-gradient(to bottom,
+      var(--d-sky-hi) 0 40%,
+      var(--d-sky) 40% calc(100% - 8px),
+      var(--e-copper) calc(100% - 8px) calc(100% - 6px),
+      var(--e-ao) calc(100% - 6px) 100%) !important;
+}
+body.pixel #hudbar:hover { filter: brightness(.98); }
+body.pixel #bsub { color: var(--e-ao) !important; opacity: .8; }
+body.pixel #chev { color: var(--e-ao) !important; }
+
+/* --- buttons and bars: daylight, not parchment ----------------------------- */
+body.pixel button,
+body.pixel .pill {
+  box-shadow:
+    inset -2px -2px 0 var(--d-sky),
+    var(--px) var(--px) 0 0 var(--d-shadow);
+}
+body.pixel button:hover,
+body.pixel .pill:hover,
+body.pixel #menu .mitem:hover { background: var(--d-sky); }
+body.pixel .favbtn.unset {
+  background: rgba(255,255,255,.92);
+  color: var(--e-ao);
+  border-color: var(--e-sora);
+}
+body.pixel #menubtn {
+  box-shadow: inset 0 -3px 0 var(--e-ao), 3px 3px 0 0 var(--d-shadow);
+}
+body.pixel .stname { border-color: var(--e-sora) !important;
+  box-shadow: 2px 2px 0 0 var(--d-shadow) !important; }
+
+/* --- 5. blossoms -----------------------------------------------------------
+   Falling SAKURA PETALS, not flowers: cherry blossom comes down one petal at
+   a time. Each <i> keeps the smooth fall-and-drift from pixel.css (a petal
+   drifts; it does not step). Its ::before is the petal sprite, drawn with
+   box-shadow on a 2px pixel grid:
+
+        .  x  .  x  .        x = pale tip, either side of the notch
+        x  x  x  x  x   ->   frame A: face-on, 3 px wide, notched tip
+        .  x  x  x  .        frame B: turned away, a small diamond (mid-tumble)
+        .  .  x  .  .        base = deeper pink, where it left the stem
+
+   The two frames swap on their own short loop, so the petal tumbles while
+   it falls. The #f59bbd edge and #d4668f base keep it visible over white
+   panels, where pale pink alone vanishes. Still all inside the
+   prefers-reduced-motion block in pixel.css that shows #sakura at all. */
+body.pixel #sakura i {
+  width: 10px !important;
+  height: 8px !important;
+  background: none !important;
+  box-shadow: none !important;
+  opacity: 1 !important;
+}
+body.pixel #sakura i::before {
+  content: '';
+  position: absolute;
+  left: 0; top: 0;
+  width: 2px; height: 2px;
+  background: none;
+  animation: petal-tumble 1.6s steps(1) infinite;
+}
+body.pixel #sakura i:nth-child(2n)::before { animation-duration: 2.2s; }
+body.pixel #sakura i:nth-child(3n)::before { animation-delay: -.7s; }
+@keyframes petal-tumble {
+  0%, 100% {
+    box-shadow:
+      2px 0 0 #ffd3e3, 6px 0 0 #ffd3e3,
+      0 2px 0 #f59bbd, 2px 2px 0 #ffc4d9, 4px 2px 0 #ffc4d9, 6px 2px 0 #ffc4d9, 8px 2px 0 #f59bbd,
+      2px 4px 0 #f59bbd, 4px 4px 0 #ffc4d9, 6px 4px 0 #f59bbd,
+      4px 6px 0 #d4668f;
+  }
+  50% {
+    box-shadow:
+      4px 2px 0 #ffd3e3,
+      2px 4px 0 #f59bbd, 4px 4px 0 #ffc4d9, 6px 4px 0 #f59bbd,
+      4px 6px 0 #d4668f;
+  }
+}
+
+/* --- 6. sub-screens: one backdrop, one card --------------------------------
+   TWO BUGS, fixed here rather than papered over:
+
+   a) #fbwrap #jpwrap #stwrap #svwrap #flwrap are the full-viewport DIMMING
+      BACKDROPS, but the panel rule at the top of this file lists them as
+      cards. Every sub-screen therefore opened as a viewport-sized parchment
+      frame with a copper border, with the real card (#fb #jp #st #sv #fl)
+      floating inside it on the default theme's blurred shadow -- the exact
+      mistake the #spwrap note above warns about. Backdrops now dim; cards are
+      the car bodies.
+   b) The account/leaderboard block uses --e-ink, --e-sky, --e-darkgold,
+      --e-pine, --e-line and --e-paper, none of which were ever defined, so
+      those borders fell back to currentColor and those shadows silently
+      vanished. Defined below as aliases of the real tokens. */
+body.pixel {
+  --e-ink: var(--e-sumi);
+  --e-sky: var(--d-sky);
+  --e-darkgold: var(--e-gold);
+  --e-pine: var(--e-matsu);
+  --e-line: var(--line);
+  --e-paper: #e8eef5;
+}
+body.pixel #fbwrap, body.pixel #jpwrap, body.pixel #stwrap,
+body.pixel #svwrap, body.pixel #flwrap, body.pixel #fuwrap,
+body.pixel #accountwrap, body.pixel #leaderboardwrap, body.pixel #ridewrap,
+body.pixel #hlwrap, body.pixel #spwrap {
+  background: rgba(13,43,85,.42) !important;   /* ao-dark at 42%: dusk, not black */
+  border: 0 !important;
+  box-shadow: none !important;
+}
+body.pixel #fb, body.pixel #jp, body.pixel #st, body.pixel #sv, body.pixel #fl,
+body.pixel #fu, body.pixel #account, body.pixel #leaderboard, body.pixel #ride,
+body.pixel #hl {
+  background: #ffffff !important;
+  color: var(--e-sumi) !important;
+  border: 2px solid var(--e-ao) !important;
+  box-shadow:
+    inset 0 0 0 2px #ffffff,
+    inset 0 0 0 4px var(--d-sky),
+    6px 6px 0 0 var(--d-shadow) !important;
+  border-radius: 0 !important;
+}
+/* Every card title is a nameplate on the car side: pixel face, ao, and the
+   livery band (2px copper over 4px ao) as its rule. One treatment, so Plan,
+   Station, Service, Fleet and Report read as the same train. */
+body.pixel #fb h2, body.pixel #jp h2, body.pixel #st h2, body.pixel #sv h2,
+body.pixel #fl h2, body.pixel #fu h2, body.pixel #account h2,
+body.pixel #leaderboard h2, body.pixel #ride h2, body.pixel #hl h2 {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--e-ao);
+  margin: 0 0 8px;
+  padding-bottom: 12px;
+  background: linear-gradient(to top, var(--e-ao) 0 4px, var(--e-copper) 4px 6px, transparent 6px) no-repeat;
+}
+body.pixel #fb .hint, body.pixel #jp .hint, body.pixel #st .hint,
+body.pixel #sv .hint, body.pixel #fl .hint, body.pixel #fu .hint {
+  color: var(--e-muted) !important;
+  font-size: 12px;
+}
+
+/* --- Fleet: a dex, not a form ----------------------------------------------
+   The screen exists to answer "how many have I ridden, and which ones". So:
+   the count is the hero (big pixel number + bar), the leaderboard is a small
+   boxed aside, the legend is a footnote under the search, and the list is a
+   list -- rows were <button>s and so inherited the full chunky button chrome
+   above, 98 heavy boxes stacked on top of each other. */
+body.pixel #fl { gap: 0; }
+body.pixel #fltitle   { order: 0; }
+body.pixel #flsub     { order: 1; margin-bottom: 12px; }
+body.pixel #flprogress{ order: 2; }
+body.pixel #flaccountlink { order: 3; }
+body.pixel #flleaderboard { order: 4; }
+body.pixel #flq       { order: 5; }
+body.pixel .fllegend  { order: 6; }
+body.pixel #flcount   { order: 7; }
+body.pixel #flscroll  { order: 8; }
+body.pixel #fllist    { order: 9; }
+body.pixel #flfresh   { order: 10; margin: 8px 0 0 !important; }
+body.pixel #fl .acts  { order: 11; }
+
+body.pixel #flprogress {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: end;
+  column-gap: 10px;
+  row-gap: 8px;
+  margin: 0 0 12px;
+  color: var(--e-muted);
+  font-family: 'Pixelify Sans', monospace;
+  font-size: 13px;
+}
+body.pixel #flprogress b {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 22px;
+  font-weight: normal;
+  color: var(--e-matsu);
+}
+body.pixel #flprogress .pixel-progress { grid-column: 1 / -1; height: 14px; border-color: var(--e-ao); background: var(--d-sky-hi); }
+body.pixel #flprogress .pixel-progress span { min-width: 2px; }
+body.pixel #flaccountlink { width: 100%; min-height: 44px; margin: 0 0 12px; }
+
+body.pixel #flleaderboard:not(:empty) {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  background: var(--d-sky-hi);
+  border: 2px solid var(--d-sky);
+  font-size: 13px;
+  line-height: 1.6;
+}
+body.pixel #flleaderboard .hint:first-child {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 8px !important;
+  color: var(--e-ao) !important;
+  margin: 0 0 6px !important;
+  text-transform: uppercase;
+}
+body.pixel #flleaderboard > div:not(.hint) { color: var(--e-sumi); }
+body.pixel #flleaderboard .hint { margin: 0 !important; }
+
+body.pixel #flq { margin: 0; }
+body.pixel .fllegend {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--e-muted);
+  margin: 6px 0 0;
+}
+body.pixel #flcount, body.pixel #flscroll { font-size: 11px; color: var(--e-muted); margin: 2px 0 0 !important; }
+
+body.pixel #fllist {
+  margin-top: 8px;
+  border: 2px solid var(--e-ao);
+  background: #ffffff;
+}
+body.pixel .flrow,
+body.pixel .flrow:active {
+  min-height: 44px;
+  padding: 0 10px;
+  margin: 0;
+  background: #ffffff;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  box-shadow: none;
+  transform: none;
+  color: var(--e-sumi);
+  font-size: 14px;
+}
+body.pixel .flrow:last-child { border-bottom: 0; }
+body.pixel .flrow:hover, body.pixel .flrow:focus-visible { background: var(--d-sky-hi); }
+body.pixel .flrow .flu { color: var(--e-muted); }
+body.pixel .flrow.live .flu { color: var(--e-ao); font-weight: 700; }
+body.pixel .flrow .flline, body.pixel .flrow .flspd { color: var(--e-muted); }
+body.pixel .flrow.live .flline { color: var(--e-sumi); }
+body.pixel .flrow .flst.bad { color: var(--e-gold); }
+
+/* Cards with a floated × close: keep the nameplate clear of it. */
+body.pixel #hl h2, body.pixel #account h2,
+body.pixel #leaderboard h2, body.pixel #ride h2 { padding-right: 52px; background-size: calc(100% - 52px) 100%; }
+/* "PLATFORM " is a ::before at a different size, so its trailing space
+   collapsed and the board read "PLATFORMNewmarket". A margin, not a space. */
+body.pixel #sttitle::before { margin-right: 8px; }
+
+/* --- 7. phone: one right-hand column, aligned to the bars ------------------
+   MEASURED at 390x844 before this block: the ticker and button row end at
+   x=330, but the menu button sat at y=794..838 against the row's 780..832
+   (14px low at the top, 6px at the bottom), the map-credit "i" was a 20px grey
+   tab at x=370..390 poking out beside the ticker, and the alert bell's
+   top:130px -- measured against the OLD 124px HUD -- now overlapped the
+   taller daylight header by 17px.
+   So the right-hand edge becomes one column at x=338..382 (the HUD's own
+   right edge), each tile the height of the row it sits beside:
+       bell    44px   above the ticker row, under the thumb, never on the HUD
+       credit  38px   level with the ticker
+       menu    52px   level with the Home/Away/Plan row
+   and the alert drawer opens UPWARD from above the bell instead of
+   dropping from the top. */
+@media (max-width: 560px) {
+  /* 52px wide so the menu can be a SQUARE the height of the button row
+     (shot_fleet pins it square); the bars stop 8px short of the column. */
+  body.pixel #menubtn { bottom: 12px; right: 8px; width: 52px; height: 52px; }
+  body.pixel #favbar, body.pixel #ticker { right: 68px; }
+  body.pixel #menu { bottom: 72px; }
+  /* z 640: Leaflet's control corners default to 1000, which put the credit
+     tile ON TOP of every dialog (900-970) once it moved up beside the ticker. */
+  body.pixel .leaflet-bottom.leaflet-right { bottom: 72px !important; right: 8px !important; z-index: 640; }
+  body.pixel .leaflet-control-attribution:not(.open) {
+    width: 52px; height: 38px; box-sizing: border-box;
+    background: #ffffff !important;
+    border: 2px solid var(--e-ao) !important;
+    border-radius: 0 !important;
+    box-shadow: 4px 4px 0 0 var(--d-shadow);
+  }
+  body.pixel .leaflet-control-attribution:not(.open)::before {
+    width: 48px; line-height: 34px; font-size: 14px; color: var(--e-ao);
+  }
+  body.pixel .leaflet-control-attribution.open {
+    background: #ffffff !important; color: var(--e-sumi) !important;
+    border: 2px solid var(--e-ao) !important; border-radius: 0 !important;
+  }
+  body.pixel #alertbell { top: auto !important; left: auto; right: 8px; bottom: 118px; width: 52px; height: 52px; }
+  body.pixel #alertdrawer { top: auto; bottom: 170px; }
+}
+/* Buttons that are car bodies too: no cream left in the bottom row. */
+body.pixel #planbtn, body.pixel #menubtn, body.pixel .favbtn:not(.unset) { background: #ffffff; }
+
+/* --- 8. the board at dusk, the fleet as number plates -----------------------
+   BOARD. The emissive split ("a board is a lit object, so it is light on
+   dark") stays: it is the one panel carrying time-critical numbers. What
+   jarred was the GROUND: warm sepia #2b2218 belongs to no colour on the
+   daylight page, so it read as a hole in it. Same idea, re-grounded in the
+   livery: deep ao-night #0f2f5c, the band colour just after dusk. Amber LED
+   times stay (that is what a platform board looks like); every other ink is
+   re-picked for the new ground. Computed against #0f2f5c:
+     amber #ffb000 time ......  7.25 AAA     sky #b9d7ee minutes .....  8.86 AAA
+     gold  #ffd27a scheduled .  9.33 AAA     head #9fc3e3 labels .....  7.20 AAA
+     white #f4f8fc destination 12.44 AAA     muted #9fc0dc ...........  6.99 AA
+     green #5fd673 live dot ...  7.18 AAA     red #ffa89a cancelled ...  7.0  AAA */
+body.pixel #stres {
+  background: #0f2f5c !important;
+  border: 2px solid var(--e-ao) !important;
+  box-shadow: inset 0 0 0 1px #24508a, 4px 4px 0 0 var(--d-shadow) !important;
+  border-radius: 0 !important;
+}
+body.pixel #stres .bhead { color: #9fc3e3; border-bottom-color: #24508a; }
+body.pixel #stres .brow  { border-bottom-color: #1d4374; }
+body.pixel #stres .btime { text-shadow: 0 0 4px rgba(255,176,0,.35); }
+body.pixel #stres .bsched { color: #ffd27a; }
+body.pixel #stres .bdest  { color: #f4f8fc; }
+body.pixel #stres .bmin   { color: #b9d7ee; }
+body.pixel #stres .muted  { color: #9fc0dc !important; }
+body.pixel #stres .brow.cancelled .btime,
+body.pixel #stres .brow.cancelled .dtime { color: #ffa89a; }
+body.pixel #stres .brow.cancelled .cx { background: #ffa89a; color: #0f2f5c; }
+
+/* FLEET LIST. A train's identity on the platform is its NUMBER PLATE, so
+   each unit gets one -- and the list is a COLLECTION, so the plate shows
+   whether you have it. Collected sets: the lit livery plate (ao, white pixel
+   numerals, copper underline) with a gold star, gathered at the top under a
+   COLLECTED header. Not yet ridden: a pale dashed "silhouette" plate, like
+   an empty slot in a dex. Whether a set is running right now is still said
+   in words by the line column (ink when in the feed, muted when not). */
+body.pixel .flrow { grid-template-columns: 96px minmax(0,1fr) 2.6em 26px; gap: 6px; }
+body.pixel .flrow:nth-child(even) { background: #f6fafd; }
+body.pixel .flrow:hover, body.pixel .flrow:focus-visible { background: var(--d-sky); }
+body.pixel .flrow .flu {
+  justify-self: start;
+  position: relative;
+  font-family: 'Press Start 2P', monospace;
+  font-size: 9px;
+  font-weight: normal !important;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: nowrap;
+  padding: 4px 5px 5px;
+  background: #ffffff;
+  color: #4f6782 !important;
+  border: 1px dashed #9db3c9;
+}
+body.pixel .flrow.ridden .flu {
+  padding: 5px 6px 6px;
+  border: 0;
+  background: var(--e-ao);
+  color: #ffffff !important;
+  box-shadow: inset 0 -2px 0 var(--e-copper), 2px 2px 0 0 var(--d-shadow);
+}
+/* The star: a 5-pixel gold sprite pinned to the plate's corner. */
+body.pixel .flrow.ridden .flu::after {
+  content: '';
+  position: absolute;
+  right: -5px; top: -5px;
+  width: 2px; height: 2px;
+  background: #ffd54a;
+  box-shadow: 0 -2px 0 #ffd54a, -2px 0 0 #ffd54a, 2px 0 0 #ffd54a, -2px 2px 0 #ffd54a, 2px 2px 0 #ffd54a,
+              0 -4px 0 #b8860b, -4px 0 0 #b8860b, 4px 0 0 #b8860b;
+}
+body.pixel .flrow.ridden { background: #fffdf3; }
+body.pixel .flrow.ridden:nth-child(even) { background: #fffaea; }
+
+/* Section headers: a strip that sticks to the top of the list while you
+   scroll through that section. */
+body.pixel .flgroup {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 7px 10px;
+  font-family: 'Press Start 2P', monospace;
+  font-size: 8px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  border-bottom: 2px solid var(--e-ao);
+}
+body.pixel .flgroup.got  { background: #fff3c4; color: #5b4300; }
+body.pixel .flgroup.todo { background: var(--d-sky-hi); color: var(--e-ao); }
+body.pixel .flgroup b { font-weight: normal; font-size: 10px; }
+body.pixel .flrow .flst {
+  width: 22px; height: 22px; line-height: 22px;
+  justify-self: center;
+  font-size: 12px;
+}
+body.pixel .flrow .flst.ok  { color: var(--e-matsu); }
+body.pixel .flrow .flst.bad { color: #3a2a00; background: #e8b93f; box-shadow: inset 0 0 0 1px #9a7612; }
+
+/* --- 9. Fleet: the list gets the screen -------------------------------------
+   Feedback on the first cut: everything above the list was "a total waste of
+   space" -- on a 390x844 phone the title, subtitle, count, sign-in button,
+   leaderboard, legend, search and two count lines took ~390px before the
+   first unit, leaving room for about five rows. The list IS the screen.
+   Now the card wraps its children in rows instead of stacking every one:
+     row 1  title (+ the one-line subtitle under it, small)
+     row 2  ridden count + bar  |  Sign in  (the button disappears once signed
+            in, and the count takes the whole row)
+     row 3  leaderboard as ONE inline line, not a boxed block
+     row 4  search
+     row 5  legend + count as small print
+   "Showing 1-7 of 64 · scroll for more" is hidden visually but kept for
+   screen readers (it is aria-live): a scrolling list shows that itself.
+   Measured: ~230px above the list, down from ~390, so the list roughly doubles. */
+body.pixel #fl { position: relative; }
+body.pixel #fltitle { margin-bottom: 4px !important; }
+body.pixel #flsub { margin: 0 0 10px !important; font-size: 11px !important; }
+
+/* Count and Sign in share a row. The card stays a flex COLUMN (that is what
+   lets the list shrink and scroll inside max-height:88vh), so the button is
+   lifted into the row with absolute positioning, and the count makes room
+   for it only while it is shown -- :has() reads the button's [hidden], which
+   JS already sets once you are signed in. */
+body.pixel #flprogress {
+  grid-template-columns: auto 1fr;
+  row-gap: 6px; column-gap: 8px;
+  margin: 0 0 10px;
+  min-height: 44px;
+  align-content: center;
+  font-size: 12px;
+}
+body.pixel #fl:has(#flaccountlink:not([hidden])) #flprogress { padding-right: 168px; }
+body.pixel #fl:has(#flsub:not([hidden])) #flaccountlink { top: 79px; }
+body.pixel #flprogress b { font-size: 16px; }
+body.pixel #flprogress .pixel-progress { height: 10px; padding: 1px; }
+body.pixel #flaccountlink:not([hidden]) {
+  position: absolute;
+  right: 18px;
+  top: 53px;   /* measured: the count row starts 53px into the card (79px when the archive-off subtitle shows), at every width */
+  width: 156px !important;
+  min-height: 44px;
+  margin: 0 !important;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+body.pixel #flleaderboard:not(:empty) {
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  gap: 2px 12px;
+  margin: 0 0 10px;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+body.pixel #flleaderboard .hint:first-child { margin: 0 !important; }
+
+body.pixel .fllegend { order: 6; margin: 6px 0 0; font-size: 10.5px; }
+body.pixel #flcount  { order: 7; font-size: 10.5px; }
+body.pixel #flscroll {
+  position: absolute !important; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; margin: 0 !important;
+}
+body.pixel #fllist { min-height: 160px; }
+/* The freshness note shares the Close row instead of taking its own. */
+body.pixel #flfresh {
+  position: absolute; left: 18px; bottom: 30px;
+  max-width: calc(100% - 140px);
+  margin: 0 !important; font-size: 11px !important; line-height: 1.3;
+}
+body.pixel #fl .acts { margin-top: 10px; }
+
+/* --- 10. the set card: a GBA summary screen for a train ---------------------
+   Inspired by the handheld-era summary screen: a coloured top bar with the
+   entry number, the sprite on its own scene, type chips, page tabs, label
+   cells beside values, stat bars, a bordered text box, and A/B keys. Every
+   value on it is one the unit endpoint already returns -- the "stats" are
+   real counts over stated denominators, never an invented scale.
+   The page tabs JUMP to their section instead of hiding the others, so the
+   whole card stays in the text (screen readers, find-in-page, the shot_*
+   suites that read #fubody all see everything). */
+body.pixel #fu { padding-top: 0 !important; }
+body.pixel #fu h2#futitle {
+  display: flex; justify-content: space-between; align-items: center;
+  margin: 0 -18px; padding: 12px 18px 13px;
+  background: var(--e-ao);
+  color: #ffffff;
+  font-size: 11px;
+  box-shadow: inset 0 -2px 0 var(--e-copper);
+}
+body.pixel #fu h2#futitle::after {
+  content: attr(data-no);
+  color: var(--d-sky);
+  font-size: 9px;
+}
+body.pixel #fuhero {
+  position: relative;
+  margin: 0 -18px 8px;
+  height: 112px;
+  background:
+    linear-gradient(#7cbf63, #7cbf63) no-repeat 0 100% / 100% 22px,
+    linear-gradient(#2a6137, #2a6137) no-repeat 0 calc(100% - 22px) / 100% 2px,
+    linear-gradient(#b4dc98, #b4dc98) no-repeat 0 calc(100% - 24px) / 100% 12px,
+    linear-gradient(to bottom, var(--d-sky-hi) 0 36%, var(--d-sky) 36% 100%);
+  overflow: hidden;
+}
+body.pixel #fuhero .fuscene { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); }
+body.pixel #fuhero .fusprite { display: block; image-rendering: pixelated; }
+body.pixel #fuhero .fucaught {
+  position: absolute; left: 12px; top: 10px;
+  font-family: 'Press Start 2P', monospace; font-size: 8px;
+  padding: 5px 6px; background: #ffffff; color: var(--e-muted);
+  border: 1px dashed #9db3c9;
+}
+body.pixel #fuhero .fucaught.got { color: #5b4300; background: #fff3c4; border: 1px solid #b8860b; }
+body.pixel #fuhero .fuchips { position: absolute; right: 12px; top: 10px; display: flex; gap: 4px; }
+body.pixel #fuhero .fuchip {
+  font-family: 'Press Start 2P', monospace; font-size: 7px; text-transform: uppercase;
+  padding: 5px 6px; background: var(--e-ao); color: #ffffff;
+  box-shadow: inset 0 -2px 0 rgba(0,0,0,.25);
+  max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* AT's line colours run from pale lime to deep red, so no single ink reads
+   on all of them as a fill. The chip stays white with ao text, and the line
+   colour is a pixel swatch beside the name -- colour reinforces, words carry. */
+body.pixel #fuhero .fuchip.line { background: #ffffff; color: var(--e-ao); box-shadow: inset 0 0 0 2px var(--e-ao); }
+body.pixel #fuhero .fuchip.line::before {
+  content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 5px;
+  background: var(--lc, #9aa6b2); vertical-align: -1px; box-shadow: 0 0 0 1px rgba(0,0,0,.25);
+}
+
+body.pixel #futabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-bottom: 2px solid var(--e-ao);
+  margin: 0 0 6px;
+}
+body.pixel #futabs button {
+  min-height: 40px; margin: 0;
+  font-family: 'Press Start 2P', monospace !important; font-size: 8px;
+  text-transform: uppercase;
+  background: var(--d-sky-hi); color: var(--e-ao);
+  border: 0; box-shadow: none;
+}
+body.pixel #futabs button[hidden] { display: block; visibility: hidden; }
+body.pixel #futabs button[aria-current="true"] {
+  background: var(--e-ao); color: #ffffff; box-shadow: inset 0 -3px 0 var(--e-copper);
+}
+
+/* The recording-window line is the summary screen's text box: double frame. */
+body.pixel #fucover:not([hidden]) {
+  border: 2px solid var(--e-ao); border-radius: 0;
+  box-shadow: inset 0 0 0 2px #ffffff, inset 0 0 0 4px var(--d-sky);
+  padding: 8px 10px; color: var(--e-muted); font-size: 11.5px; line-height: 1.4;
+}
+
+body.pixel #fu h3 {
+  font-family: 'Press Start 2P', monospace; font-size: 8px; color: var(--e-ao);
+  letter-spacing: 0; margin: 14px 0 6px;
+}
+body.pixel #fu h3:first-child { margin-top: 4px; }
+/* Label cell + value, the summary screen's table. Single-span rows (a
+   sentence such as "Archive off") stay plain text. */
+body.pixel #fubody .fustat:has(.v) {
+  display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 0;
+  padding: 0; border: 0; border-bottom: 2px solid #ffffff;
+  font-size: 13px;
+}
+body.pixel #fubody .fustat:has(.v) .k {
+  background: var(--e-ao); color: #ffffff;
+  font-family: 'Press Start 2P', monospace; font-size: 7px; line-height: 1.3;
+  text-transform: uppercase; padding: 9px 8px;
+}
+body.pixel #fubody .fustat:has(.v) .v {
+  text-align: left; padding: 6px 10px; color: var(--e-sumi);
+  background: var(--d-sky-hi); border-bottom: 1px solid var(--d-sky);
+}
+body.pixel #fubody .fustat:not(:has(.v)) { border-top: 1px dashed var(--line); font-size: 13px; color: var(--e-muted); }
+
+body.pixel .fubar { margin: 0 0 10px; }
+body.pixel .fubar-k { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+body.pixel .fubar-k span:first-child { font-family: 'Press Start 2P', monospace; font-size: 8px; color: var(--e-ao); text-transform: uppercase; }
+body.pixel .fubar-k span:last-child { font-size: 12px; color: var(--e-muted); }
+body.pixel .fubar-k b { font-family: 'Press Start 2P', monospace; font-size: 10px; font-weight: normal; color: var(--e-matsu); }
+body.pixel .fubar .pixel-progress { height: 12px; border-color: var(--e-ao); background: var(--d-sky-hi); padding: 1px; }
+
+body.pixel .fudays { height: 48px; gap: 4px; }
+body.pixel .fuday { border-radius: 0; opacity: 1; background: #8ab4d8; }
+body.pixel .fuday:hover { background: var(--e-ao); }
+body.pixel .fudaylbl { font-size: 10px; color: var(--e-muted); }
+
+body.pixel .fu-locked {
+  border: 2px dashed #9db3c9; border-radius: 0; background: #f6fafd;
+  color: var(--e-ao); font-size: 13px; padding: 14px 10px;
+}
+
+/* A and B keys. */
+body.pixel #fumap::before, body.pixel #fuclose::before {
+  display: inline-block; margin-right: 8px; padding: 4px 5px;
+  font-family: 'Press Start 2P', monospace; font-size: 8px; line-height: 1;
+  vertical-align: 1px;
+}
+body.pixel #fumap::before { content: 'A'; background: #ffffff; color: var(--e-ao); }
+body.pixel #fumap { background: var(--e-ao) !important; color: #ffffff !important; border-color: var(--e-ao-dk) !important; }
+body.pixel #fuclose::before { content: 'B'; background: var(--e-ao); color: #ffffff; }
+/* The card is a flex column capped at 88vh: only the body may shrink and
+   scroll, never the bar, the scene, the text box or the tabs. */
+body.pixel #fu > #futitle, body.pixel #fuhero, body.pixel #fucover,
+body.pixel #futabs, body.pixel #fu .hint, body.pixel #fu .acts { flex-shrink: 0; }
+/* Press Start 2P has no star glyph, so the star is a pixel sprite. */
+body.pixel #fuhero .fucaught.got::before {
+  content: ''; display: inline-block; width: 2px; height: 2px; margin: 0 9px 0 4px; vertical-align: 2px;
+  background: #ffd54a;
+  box-shadow: 0 -2px 0 #ffd54a, -2px 0 0 #ffd54a, 2px 0 0 #ffd54a, -2px 2px 0 #ffd54a, 2px 2px 0 #ffd54a,
+              0 -4px 0 #b8860b, -4px 0 0 #b8860b, 4px 0 0 #b8860b;
+}
+
+/* --- 11. the trainer card -----------------------------------------------------
+   Inspired by the handheld-era trainer card: a coloured card with a header
+   strip, ID-style rows on the left, the trainer's portrait on the right and a
+   strip of badge slots along the bottom. Here the rows are the four facts the
+   account endpoint returns, the portrait is the hoki generated from your
+   name, and the badges are ride-count milestones. The card's colour climbs
+   with the same counts: sky, bronze at 10 sets, silver at 50, gold for the
+   whole fleet. */
+body.pixel #account .trainer-card {
+  padding: 0; text-align: left;
+  border: 2px solid var(--e-ao);
+  box-shadow: 4px 4px 0 0 var(--d-shadow);
+  background: #f4faff;
+  margin: 4px 0 12px;
+}
+body.pixel #account .trainer-card.tier-bronze { background: #fbefe2; }
+body.pixel #account .trainer-card.tier-silver { background: #f1f3f6; }
+body.pixel #account .trainer-card.tier-gold   { background: #fff6d6; }
+body.pixel .tc-band {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 10px; background: var(--e-ao); color: #ffffff;
+  font-family: 'Press Start 2P', monospace; font-size: 8px;
+  box-shadow: inset 0 -2px 0 var(--e-copper);
+}
+body.pixel .tc-tier { color: #ffd54a; }
+body.pixel .tier-sky .tc-tier { color: var(--d-sky); }
+body.pixel .tc-body { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 10px; padding: 10px; }
+body.pixel .tc-row {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  padding: 5px 0; border-bottom: 1px dashed #b9cfe4;
+}
+body.pixel .tc-row .k { font-family: 'Press Start 2P', monospace; font-size: 7px; color: var(--e-ao); text-transform: uppercase; flex: 0 0 auto; }
+body.pixel .tc-row .v { font-size: 13px; color: var(--e-sumi); text-align: right; min-width: 0; overflow-wrap: anywhere; }
+body.pixel .tc-row .v b { font-family: 'Press Start 2P', monospace; font-size: 11px; font-weight: normal; color: var(--e-matsu); }
+body.pixel .tc-row .v small { font-size: 11px; color: var(--e-muted); }
+body.pixel .tc-row .trainer-name { font: 13px 'Pixelify Sans', monospace; margin: 0; }
+body.pixel #account .portrait {
+  min-height: 0; display: grid; place-items: end center;
+  background: var(--d-sky-hi); border: 2px solid var(--e-ao);
+  box-shadow: inset 0 -10px 0 #7cbf63, inset 0 -12px 0 #2a6137;
+  padding-top: 6px; overflow: hidden;
+}
+body.pixel #account .portrait .hoki-avatar { width: 68px; height: 64px; }
+
+/* The badge strip: six octagonal medal slots on night blue. */
+body.pixel #account .account-badges {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px;
+  margin: 0; padding: 10px 6px; background: #0f2f5c;
+}
+body.pixel #account .badge {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  border: 0; padding: 0; filter: none; opacity: 1; font-size: 10px;
+}
+body.pixel #account .badge .medal {
+  width: 36px; height: 36px; display: grid; place-items: center;
+  font-family: 'Press Start 2P', monospace; font-size: 8px;
+  clip-path: polygon(30% 0, 70% 0, 100% 30%, 100% 70%, 70% 100%, 30% 100%, 0 70%, 0 30%);
+  background: #1d4374; color: #6f93b8; box-shadow: inset 0 0 0 2px #2f5b8e;
+}
+body.pixel #account .badge.earned .medal {
+  background: #ffd54a; color: #3a2a00;
+  box-shadow: inset 0 -3px 0 rgba(0,0,0,.25), inset 0 3px 0 rgba(255,255,255,.45);
+}
+body.pixel #account .badge .blabel { color: #9fc0dc; white-space: nowrap; }
+body.pixel #account .badge.earned .blabel { color: #f4f8fc; }
+/* The first medal's face is a star, drawn in pixels (the face font has none). */
+body.pixel #account .badge:first-child .medal::before {
+  content: ''; width: 2px; height: 2px; background: currentColor;
+  box-shadow: 0 -2px 0 currentColor, -2px 0 0 currentColor, 2px 0 0 currentColor,
+              -2px 2px 0 currentColor, 2px 2px 0 currentColor,
+              0 -4px 0 currentColor, -4px 0 0 currentColor, 4px 0 0 currentColor,
+              -4px 4px 0 currentColor, 4px 4px 0 currentColor;
+}
+
+body.pixel .tc-next { display: flex; justify-content: space-between; align-items: baseline; margin: 0 0 5px; }
+body.pixel .tc-next span:first-child { font-family: 'Press Start 2P', monospace; font-size: 8px; color: var(--e-ao); }
+body.pixel .tc-next span:last-child { font-size: 12px; color: var(--e-muted); }
+body.pixel #account > #accountbody > .pixel-progress { border-color: var(--e-ao); background: var(--d-sky-hi); padding: 1px; height: 12px; margin-bottom: 14px; }
+
+body.pixel #account h3 { font-family: 'Press Start 2P', monospace; font-size: 8px; color: var(--e-ao); margin: 0 0 4px; }
+body.pixel #acrides > div {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 7px 0; border-bottom: 1px solid var(--d-sky); font-size: 13px; color: var(--e-muted);
+}
+body.pixel #acrides .setlink {
+  font-family: 'Press Start 2P', monospace !important; font-size: 9px; line-height: 1;
+  padding: 5px 6px 6px; min-height: 0; margin: 0;
+  background: var(--e-ao); color: #ffffff; border: 0;
+  box-shadow: inset 0 -2px 0 var(--e-copper), 2px 2px 0 0 var(--d-shadow);
+}
+body.pixel #acride {
+  width: 100%; min-height: 48px; margin: 14px 0 8px;
+  background: var(--e-ao) !important; color: #ffffff !important; border-color: var(--e-ao-dk) !important;
+  box-shadow: inset 0 -3px 0 var(--e-copper), 4px 4px 0 0 var(--d-shadow) !important;
+  font-size: 15px;
+}
+body.pixel #acride::before {
+  content: 'A'; display: inline-block; margin-right: 8px; padding: 4px 5px; vertical-align: 1px;
+  font-family: 'Press Start 2P', monospace; font-size: 8px; line-height: 1;
+  background: #ffffff; color: var(--e-ao);
+}
+body.pixel .tc-acts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+body.pixel .tc-acts .btn { width: 100%; min-height: 44px; margin: 0; }

@@ -34,7 +34,7 @@
 <!-- ?v= is a content hash injected by src/stamp_assets.py at build time.
      An etag only helps if the browser bothers to revalidate; mobile
      Safari often will not. A changed URL cannot be served from cache. -->
-<link rel="stylesheet" href="/static/pixel.css?v=afd0255d79">
+<link rel="stylesheet" href="/static/pixel.css?v=7a850c29e8">
 <script src="/static/vendor/leaflet.js"></script>
 <style>
   :root { --bg:#0d1117; --panel:#161c24; --fg:#e8edf2; --muted:#8a97a6;
@@ -955,6 +955,11 @@
   })();
 </script>
 
+<!-- Daylight basemap: a gradient map for the grey tiles, used by
+     body.pixel .leaflet-tile-pane in pixel.css. Must be inline: Chrome won't
+     resolve a CSS filter that points into an external or data: SVG. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><filter id="hikari-map" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values=".2126 .7152 .0722 0 0  .2126 .7152 .0722 0 0  .2126 .7152 .0722 0 0  0 0 0 1 0"/><feComponentTransfer><feFuncR type="table" tableValues="0.247 0.247 0.247 0.247 0.247 0.247 0.247 0.247 0.247 0.247 0.247 0.247 0.247 0.373 0.498 0.588 0.659 0.675 0.863 0.914 1.000"/><feFuncG type="table" tableValues="0.435 0.435 0.435 0.435 0.435 0.435 0.435 0.435 0.435 0.435 0.435 0.435 0.435 0.561 0.690 0.788 0.847 0.855 0.929 0.957 1.000"/><feFuncB type="table" tableValues="0.588 0.588 0.588 0.588 0.588 0.588 0.588 0.588 0.588 0.588 0.588 0.588 0.588 0.710 0.827 0.918 0.953 0.957 0.784 0.863 1.000"/></feComponentTransfer></filter></svg>
+
 <!-- Visually-hidden page description, for crawlers and screen readers.
      The map itself is a canvas of markers with nothing indexable in it, so
      without this the home page has no prose at all.
@@ -1256,7 +1261,7 @@
     <button class="btn ghost" id="flaccountlink" type="button">Sign in to track rides</button>
     <div id="flleaderboard" aria-live="polite"></div>
     <div id="flfresh" class="hint" aria-live="polite"></div>
-    <div class="fllegend">✓ No open reports · ⚠ Open report · — Not in this minute’s feed</div>
+    <div class="fllegend">✓ no open reports · ⚠ open report · — not in this minute’s feed</div>
     <label class="sr-only" for="flq">Search unit numbers</label>
     <input id="flq" type="search" inputmode="numeric" autocomplete="off"
            placeholder="Search unit number, e.g. 701">
@@ -1302,9 +1307,21 @@
 <div id="fuwrap" role="dialog" aria-modal="true" aria-labelledby="futitle">
   <div id="fu" class="panel">
     <h2 id="futitle">Unit</h2>
+    <!-- Set card hero: the set's sprite in the Auckland scene, its collected
+         state and its type chips. Decorative restatement of facts that are
+         also in the text below, so it is hidden from assistive tech. -->
+    <div id="fuhero" aria-hidden="true"></div>
     <div class="hint" id="funote" hidden></div>
     <div class="hint" id="fusub"></div>
     <div id="fucover"></div>
+    <!-- Page tabs, GBA summary-screen style. They JUMP to a section rather than
+         hide the others: everything stays in #fubody's text, so nothing a
+         screen reader or a search for "top speed" relies on is ever hidden. -->
+    <nav id="futabs" aria-label="Set card sections">
+      <button type="button" data-sec="fu-sec-info" aria-current="true">Info</button>
+      <button type="button" data-sec="fu-sec-record">Record</button>
+      <button type="button" data-sec="fu-sec-reports">Reports</button>
+    </nav>
     <div id="fubody"></div>
     <div class="acts">
       <button class="btn ghost" id="furidden" type="button">Mark as ridden</button>
@@ -4220,7 +4237,10 @@ function renderFleetProgress() {
   const units = (FLEET && FLEET.units) || [];
   const total = fleetSize();
   const count = units.filter(u => validSetNo(u.set_no) && RIDDEN_REMOTE.has(String(u.set_no))).length;
-  el.textContent = `${count} / ${total} units ridden`;
+  // Number + bar, not a sentence: this count is what the Fleet screen is for.
+  const pct = total ? Math.min(100, Math.round(count / total * 100)) : 0;
+  el.innerHTML = `<b>${count}</b><span>/ ${total} units ridden</span>`
+    + `<span class="pixel-progress" aria-hidden="true"><span style="width:${pct}%"></span></span>`;
 }
 async function requestLeaderboard() {
   const el = document.getElementById('flleaderboard');
@@ -4283,6 +4303,8 @@ async function loadAccountRides() {
     const d = await (await fetch('/api/auth/rides', {cache:'no-store'})).json();
     const rides = Array.isArray(d.rides) ? d.rides : [];
     if (!rides.length) { el.textContent = "No verified rides yet — tap I'm on a train on your next trip."; return; }
+    const last = document.getElementById('aclast');
+    if (last) last.textContent = 'AM ' + String(rides[0].set_no) + ' \u00b7 ' + accountRideDate(rides[0].created_at);
     el.innerHTML = rides.map(r => {
       const set = String(r.set_no == null ? '' : r.set_no);
       return `<div><button type="button" class="setlink bare" data-set="${esc(set)}" aria-label="Show AM ${esc(set)}">AM ${esc(set)}</button> <span>${esc(accountRideDate(r.created_at))}</span></div>`;
@@ -4295,6 +4317,10 @@ async function loadAccountFleet() {
       const r = await fetch('/api/fleet', {cache:'no-store'});
       if (!r.ok) throw new Error('Could not load fleet.');
       FLEET = await r.json();
+      // The whole-fleet medal and the gold tier need the fleet size, which is
+      // only known now: redraw the card once (FLEET is no longer null, so the
+      // redraw's own loadAccountFleet() call does not fetch again).
+      if (document.querySelector('#accountbody .trainer-card')) { accountView(); return; }
     } catch (e) {
       const el = document.getElementById('acridden');
       if (el) el.textContent = 'sets ridden';
@@ -4304,11 +4330,57 @@ async function loadAccountFleet() {
   const el = document.getElementById('acridden');
   if (el) el.textContent = riddenLabel();
 }
+// ---- trainer card ------------------------------------------------------------
+// Every field is one /api/auth/me or /api/auth/rides already returns: name,
+// owner flag, distinct sets ridden, rank, recent rides. Milestones are ride
+// COUNTS (1, 5, 10, 25, 50 and the whole fleet), and the card's tier follows
+// the same counts, so nothing here needs data the server does not keep.
+function trainerMilestones() {
+  const all = fleetSize();
+  return [[1, 'First'], [5, 'Five'], [10, 'Ten'], [25, '25'], [50, 'Half'], [all > 50 ? all : null, 'Yard']];
+}
+function trainerTier(n) {
+  const all = fleetSize();
+  if (all > 0 && n >= all) return ['gold', 'GOLD'];
+  if (n >= 50) return ['silver', 'SILVER'];
+  if (n >= 10) return ['bronze', 'BRONZE'];
+  return ['sky', 'SKY'];
+}
+function trainerCard() {
+  const n = AUTH.rides | 0;
+  const [tier, tierLabel] = trainerTier(n);
+  const ms = trainerMilestones();
+  const badges = ms.map(([at, label], i) => {
+    const earned = at != null && n >= at;
+    const face = i === 0 ? '\u2605' : (at == null ? '?' : String(at));
+    return `<span class="badge ${earned ? 'earned' : 'locked'}" title="${at == null ? 'Every set in the fleet' : at + (at === 1 ? ' set' : ' sets')}">` +
+      `<span class="medal" aria-hidden="true">${face === '\u2605' ? '' : esc(face)}</span><span class="blabel">${i === 0 ? 'First ride' : esc(label)}</span></span>`;
+  }).join('');
+  const next = ms.find(([at]) => at != null && n < at);
+  const nextHtml = next
+    ? `<div class="tc-next"><span>Next badge: ${next[0]} sets</span><span>${next[0] - n} to go</span></div>` +
+      `<div class="pixel-progress"><span style="width:${Math.min(100, Math.round(100 * n / next[0]))}%"></span></div>`
+    : `<div class="tc-next"><span>Every badge earned</span><span></span></div>`;
+  return `<section class="trainer-card tier-${tier}" aria-label="Trainer card">` +
+    `<div class="tc-band"><span>HOKI TRAINER CARD</span><span class="tc-tier">${tierLabel}</span></div>` +
+    `<div class="tc-body"><div class="tc-rows">` +
+      `<div class="tc-row"><span class="k">Name</span><span class="v trainer-name">${esc(AUTH.username || '')}${AUTH.owner ? ' \u265b' : ''}</span></div>` +
+      `<div class="tc-row"><span class="k">Sets</span><span class="v"><b>${n}</b> <small id="acridden">${riddenLabel()}</small></span></div>` +
+      `<div class="tc-row"><span class="k">Rank</span><span class="v">${AUTH.rank ? '#' + (AUTH.rank | 0) : 'unranked'}</span></div>` +
+      `<div class="tc-row"><span class="k">Last ride</span><span class="v" id="aclast">\u2014</span></div>` +
+    `</div><div class="portrait">${hokiAvatar(AUTH.username, {owner: AUTH.owner, scale: 4})}</div></div>` +
+    `<div class="account-badges">${badges}</div></section>` +
+    nextHtml +
+    `<h3>Recent verified rides</h3><div class="recent-rides" id="acrides">loading\u2026</div>` +
+    `<button class="btn primary" id="acride" type="button">I'm on a train</button>` +
+    `<div class="tc-acts"><button class="btn ghost" id="acleader" type="button">Leaderboard</button>` +
+    `<button class="btn" id="aclogout" type="button">Sign out</button></div>`;
+}
 function accountView(message='') {
   const b=document.getElementById('accountbody'); if(!b) return;
   if (!AUTH.authenticated) b.innerHTML=`<p>${esc(message || 'Sign in to track verified rides.')}</p><label for="acemail">Email address</label><input id="acemail" type="email" autocomplete="email"><button class="btn primary" id="acsend" type="button">Email me a sign-in link</button><div id="acstatus" aria-live="polite"></div>`;
   else if (AUTH.needs_username) b.innerHTML=`<p>Choose your public name</p><p class="hint">It shows on the public leaderboard.</p><label for="acname">Public name</label><div class="username-field"><span aria-hidden="true">@</span><input id="acname" type="text" autocomplete="nickname" placeholder="your-name"></div><div class="account-error" id="acerr" aria-live="polite"></div><button class="btn primary" id="acsave" type="button">Save name</button>`;
-  else b.innerHTML=`<section class="trainer-card"><div class="portrait">${hokiAvatar(AUTH.username,{owner:AUTH.owner,scale:3})}</div><div class="trainer-name">${esc(AUTH.username||'')} ${AUTH.owner?'♛':''}</div><div class="trainer-kicker">HOKI TRAINER CARD · ${AUTH.rank?'rank #'+(AUTH.rank|0):'unranked'}</div></section><div class="account-stats"><div><b>${AUTH.rides|0}</b><small id="acridden">${riddenLabel()}</small></div><div><b>${AUTH.rank?'#'+(AUTH.rank|0):'—'}</b><small>rank</small></div></div><div class="pixel-progress"><span style="width:${Math.min(100,(AUTH.rides||0)*10)}%"></span></div><div class="account-badges"><span class="badge ${AUTH.rides>=1?'earned':'locked'}">★ First ride</span><span class="badge ${AUTH.rides>=5?'earned':'locked'}">◇ 5 sets</span><span class="badge ${AUTH.rides>=10?'earned':'locked'}">◇ 10 sets</span></div><h3>Recent verified rides</h3><div class="recent-rides" id="acrides">loading…</div><button class="btn primary" id="acride" type="button">I'm on a train</button><button class="btn ghost" id="acleader" type="button">View leaderboard</button><button class="btn" id="aclogout" type="button">Sign out</button>`;
+  else b.innerHTML=trainerCard();
   if (AUTH.authenticated && !AUTH.needs_username) { loadAccountRides(); loadAccountFleet(); }
   const send=document.getElementById('acsend'); if(send) send.onclick=async()=>{const r=await fetch('/api/auth/request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('acemail').value})}); const d=await r.json(); document.getElementById('acstatus').textContent=d.message || `Check your email — the link works once and expires in ${MAGIC_LINK_TTL_MINUTES} minutes. Check your spam folder.`;};
   const save=document.getElementById('acsave'); if(save) save.onclick=async()=>{const username=document.getElementById('acname').value.replace(/^\s*@/, ''); const r=await fetch('/api/auth/username',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username})}); const d=await r.json(); if(!r.ok || !d.ok){document.getElementById('acerr').textContent=d.message || d.error || 'Choose another name.'; return;} await refreshFleetAuth(); accountView();};
@@ -4389,8 +4461,11 @@ function flRow(u) {
   const sn = u.set_no ? (u.set_no | 0) : '';
   const accessibleLine = live ? lineTitle : 'not running right now; line and speed unavailable';
   const accessibleSpeed = live ? spdTitle : '';
-  return `<button type="button" class="flrow${live ? ' live' : ''}" data-set="${sn}"
-            aria-label="${esc(name)}, ${esc(accessibleLine)}${accessibleSpeed ? ', ' + esc(accessibleSpeed) : ''}, ${esc(glabel)}">
+  // Collected = a verified ride on this set. The collection is what the
+  // Fleet screen is for, so it is part of the row's name, not just its look.
+  const ridden = validSetNo(u.set_no) && RIDDEN_REMOTE.has(String(u.set_no));
+  return `<button type="button" class="flrow${live ? ' live' : ''}${ridden ? ' ridden' : ''}" data-set="${sn}"
+            aria-label="${esc(name)}${ridden ? ', ridden' : ''}, ${esc(accessibleLine)}${accessibleSpeed ? ', ' + esc(accessibleSpeed) : ''}, ${esc(glabel)}">
             <span class="flu">${esc(name)}${u.name ? ' · ' + esc(u.name) : ''}</span>
             <span class="flline" title="${esc(lineTitle)}">${esc(line)}</span>
             <span class="flspd" title="${esc(spdTitle)}">${esc(spd)}</span>
@@ -4423,7 +4498,16 @@ function flRender() {
   const hits = q ? units.filter(u =>
     String(u.set_no || '').includes(q) || String(u.unit || '').toLowerCase().includes(q) ||
     (u.labels || []).some(l => String(l).toLowerCase().includes(q))) : units;
-  list.innerHTML = hits.length ? hits.map(flRow).join('') :
+  // Collected sets first, each section keeping set-number order. Headers are
+  // plain text, not buttons, so they stay out of the Tab order.
+  const isRidden = u => validSetNo(u.set_no) && RIDDEN_REMOTE.has(String(u.set_no));
+  const got = hits.filter(isRidden), todo = hits.filter(u => !isRidden(u));
+  const head = (cls, label, n) => `<div class="flgroup ${cls}"><span>${label}</span><b>${n}</b></div>`;
+  const grouped = got.length
+    ? head('got', 'Collected', got.length) + got.map(flRow).join('') +
+      (todo.length ? head('todo', 'Still to ride', todo.length) + todo.map(flRow).join('') : '')
+    : (FLEET_AUTHENTICATED ? head('todo', 'Ride a set to start your collection', todo.length) : '') + todo.map(flRow).join('');
+  list.innerHTML = hits.length ? grouped :
     (q ? `<div class="flm" style="padding:10px 0">No unit matches “${esc(raw)}”.</div>` : '<div class="flm" style="padding:10px 0">No units are available.</div>');
   const inServiceNow = FLEET.error ? 0 : units.filter(u => u.live && u.live.in_service === true).length;
   count.textContent = (q ? `${hits.length} of ${fleetSize()}` : `${fleetSize()}`) + ' unit' + (fleetSize() === 1 ? '' : 's') + (inServiceNow ? `, ${inServiceNow} in service now` : '');
@@ -4449,9 +4533,11 @@ async function openFleet() {
     // reassuring and wrong. The order is named too, and it is the order the
     // endpoint actually returns (set number ascending), not a flattering
     // "newest first" that the sort does not implement.
-    document.getElementById('flsub').textContent = d.archive
-      ? 'Every unit seen, by set number'
-      : 'Archive off: only units running right now';
+    // Only the archive-OFF case says something the list does not; the default
+    // subtitle restated the title, so it is hidden rather than shown.
+    const flsub = document.getElementById('flsub');
+    flsub.textContent = d.archive ? '' : 'Archive off: only units running right now';
+    flsub.hidden = !!d.archive;
     await refreshFleetAuth();
     await requestFleetProgress();
     await requestLeaderboard();
@@ -4470,9 +4556,9 @@ function closeFleet() {
 (function () {
   const open = document.getElementById('fleetbtn');
   if (open) open.addEventListener('click', openFleet);
-  const ab = document.getElementById('accountbtn'); if (ab) ab.addEventListener('click', openAccount); const lb=document.getElementById('leaderboardbtn'); if(lb) lb.addEventListener('click',openLeaderboard); document.getElementById('leaderboardclose').addEventListener('click',closeLeaderboard);
+  const ab = document.getElementById('accountbtn'); if (ab) ab.addEventListener('click', () => openAccount());  // not openAccount directly: the click event would arrive as `message` and print [object PointerEvent] const lb=document.getElementById('leaderboardbtn'); if(lb) lb.addEventListener('click',openLeaderboard); document.getElementById('leaderboardclose').addEventListener('click',closeLeaderboard);
   const rb = document.getElementById('ridebtn'); if (rb) rb.addEventListener('click', openRide);
-  const al = document.getElementById('flaccountlink'); if (al) al.addEventListener('click', openAccount);
+  const al = document.getElementById('flaccountlink'); if (al) al.addEventListener('click', () => openAccount());
   document.getElementById('accountclose').addEventListener('click', closeAccount);
   document.getElementById('rideclose').addEventListener('click', closeRide);
   document.getElementById('accountwrap').addEventListener('click', e => { if(e.target.id==='accountwrap')closeAccount(); });
@@ -4537,6 +4623,43 @@ function fuWhenIso(s) {
     { weekday:'short', day:'numeric', month:'short', hour:'numeric', minute:'2-digit' });
 }
 
+// ---- set card (unit page) ---------------------------------------------------
+// The 3-car set as a 74x16 pixel sprite, one rect per run. 'S' is the stripe,
+// painted in the set's live line colour (grey when it is not running).
+const TRAIN_SPRITE = [[0,3,24,10,"#ffffff"],[0,3,24,1,"#c9d3dc"],[0,5,24,3,"#1d2733"],[3,6,2,1,"#5d7fa3"],[7,6,2,1,"#5d7fa3"],[11,6,2,1,"#5d7fa3"],[15,6,2,1,"#5d7fa3"],[19,6,2,1,"#5d7fa3"],[0,10,24,1,"S"],[0,12,24,1,"#9aa6b2"],[3,13,4,2,"#2b2f36"],[17,13,4,2,"#2b2f36"],[10,8,2,4,"#c9d3dc"],[13,8,2,4,"#c9d3dc"],[25,3,24,10,"#ffffff"],[25,3,24,1,"#c9d3dc"],[25,5,24,3,"#1d2733"],[28,6,2,1,"#5d7fa3"],[32,6,2,1,"#5d7fa3"],[36,6,2,1,"#5d7fa3"],[40,6,2,1,"#5d7fa3"],[44,6,2,1,"#5d7fa3"],[25,10,24,1,"S"],[25,12,24,1,"#9aa6b2"],[28,13,4,2,"#2b2f36"],[42,13,4,2,"#2b2f36"],[35,8,2,4,"#c9d3dc"],[38,8,2,4,"#c9d3dc"],[50,3,24,10,"#ffffff"],[50,3,24,1,"#c9d3dc"],[50,5,24,3,"#1d2733"],[53,6,2,1,"#5d7fa3"],[57,6,2,1,"#5d7fa3"],[61,6,2,1,"#5d7fa3"],[65,6,2,1,"#5d7fa3"],[69,6,2,1,"#5d7fa3"],[50,10,24,1,"S"],[50,12,24,1,"#9aa6b2"],[53,13,4,2,"#2b2f36"],[67,13,4,2,"#2b2f36"],[60,8,2,4,"#c9d3dc"],[63,8,2,4,"#c9d3dc"],[0,4,2,3,"#1d2733"],[72,4,2,3,"#1d2733"],[1,11,2,1,"#ffd54a"],[71,11,2,1,"#ff6b5a"],[24,6,1,6,"#6c7782"],[49,6,1,6,"#6c7782"],[0,15,74,1,"#6b7a88"]];
+function trainSprite(stripe) {
+  const body = TRAIN_SPRITE.map(([x, y, w, h, c]) =>
+    `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${c === 'S' ? stripe : c}"/>`).join('');
+  return `<svg class="fusprite" viewBox="0 0 74 16" width="222" height="48" shape-rendering="crispEdges">${body}</svg>`;
+}
+function fuHero(d, ridden) {
+  const live = d.live;
+  const colour = (live && lines.get(live.route) && lines.get(live.route).colour) || '#9aa6b2';
+  const chips = [];
+  if (live && (live.line || live.route)) chips.push(`<span class="fuchip line" style="--lc:${esc(colour)}">${esc(live.line || live.route)}</span>`);
+  if (live) chips.push(`<span class="fuchip">${(live.cars || 3) | 0}-car</span>`);
+  return `<div class="fuscene">${trainSprite(esc(colour))}</div>` +
+    `<div class="fucaught ${ridden ? 'got' : ''}">${ridden ? 'Collected' : 'Not yet collected'}</div>` +
+    (chips.length ? `<div class="fuchips">${chips.join('')}</div>` : '');
+}
+// A record bar: a measured value as a share of a stated denominator.
+function fuBar(label, value, ofText, pct) {
+  return `<div class="fubar"><div class="fubar-k"><span>${esc(label)}</span>` +
+    `<span><b>${esc(value)}</b> ${esc(ofText)}</span></div>` +
+    `<div class="pixel-progress"><span style="width:${Math.max(0, Math.min(100, pct)) | 0}%"></span></div></div>`;
+}
+function fuSyncTabs() {
+  const body = document.getElementById('fubody');
+  const tabs = [...document.querySelectorAll('#futabs button')];
+  if (!body || !tabs.length) return;
+  let current = tabs[0];
+  for (const t of tabs) {
+    const sec = document.getElementById(t.dataset.sec);
+    t.hidden = !sec && t !== tabs[0];
+    if (sec && sec.offsetTop - body.offsetTop <= body.scrollTop + 24) current = t;
+  }
+  tabs.forEach(t => t.setAttribute('aria-current', String(t === current)));
+}
 function fuRender() {
   const sub = document.getElementById('fusub');
   const note = document.getElementById('funote');
@@ -4558,6 +4681,9 @@ function fuRender() {
     riddenButton.textContent = AUTH.authenticated ? "I'm on a train" : 'Sign in';
   }
   document.getElementById('futitle').textContent = (d.unit || ('AM ' + d.set_no)) + (d.name ? ' \u00b7 ' + d.name : '');
+  document.getElementById('futitle').dataset.no = validSetNo(setNo) ? 'No.' + setNo : '';
+  const hero = document.getElementById('fuhero');
+  if (hero) hero.innerHTML = fuHero(d, ridden);
   note.textContent = d.note || '';
   note.hidden = !d.note;
 
@@ -4590,7 +4716,7 @@ function fuRender() {
 
   let h = '';
   if (live) {
-    h += '<h3>Right now</h3>';
+    h += '<h3 id="fu-sec-info">Right now</h3>';
     h += fuStat('Line', live.line || live.route || 'no line named');
     h += fuStat('Speed', live.speed_kmh == null ? 'not in this fix'
                 : live.speed_kmh.toFixed(1) + ' km/h');
@@ -4610,15 +4736,23 @@ function fuRender() {
   if (!ridden) {
     // SAFE innerHTML: setNo is escaped before it enters this literal teaser.
     const target = validSetNo(setNo) ? 'AM ' + esc(setNo) + ' ' : '';
-    h += `<div class="fu-locked">🔒 ${AUTH.authenticated ? 'Ride ' + target : 'Sign in and ride ' + target}to unlock its stats</div>`;
+    h += `<h3 id="fu-sec-record">Record</h3><div class="fu-locked">🔒 ${AUTH.authenticated ? 'Ride ' + target : 'Sign in and ride ' + target}to unlock its stats</div>`;
   } else {
-    h += '<h3>In the archive</h3>';
+    h += '<h3 id="fu-sec-record">In the archive</h3>';
 
   if (!a.enabled) {
     h += `<div class="fustat"><span class="k">Archive off — no history is being recorded.</span></div>`;
   } else if (!a.known) {
     h += `<div class="fustat"><span class="k">This set has never appeared in our recording window. That is not the same as "it does not run".</span></div>`;
   } else {
+    // The two headline bars. Each is a measured value over a STATED
+    // denominator: days seen out of days recorded, and the fastest fix out of
+    // the 110 km/h these EMUs are geared for. No invented scales.
+    if (Number.isFinite(c.calendar_days) && c.calendar_days > 0)
+      h += fuBar('Days active', String(Math.min(a.days_active || 0, c.calendar_days)),
+                 'of ' + c.calendar_days + ' recorded', 100 * Math.min(a.days_active || 0, c.calendar_days) / c.calendar_days);
+    if (a.top_speed && Number.isFinite(a.top_speed.kmh))
+      h += fuBar('Top speed', a.top_speed.kmh.toFixed(1), 'of 110 km/h geared', 100 * a.top_speed.kmh / 110);
     h += fuStat('Observations', (a.obs || 0).toLocaleString());
     h += fuStat('First seen', fuWhen(a.first_ts));
     h += fuStat('Last seen', fuWhen(a.last_ts));
@@ -4673,7 +4807,7 @@ function fuRender() {
   }
   }
 
-  h += '<h3>Reports</h3>';
+  h += '<h3 id="fu-sec-reports">Reports</h3>';
   const reps = d.reports || [];
   if (!reps.length) {
     h += `<div class="fustat"><span class="k">No reports filed against this set.</span></div>`;
@@ -4692,6 +4826,7 @@ function fuRender() {
   // service card and the fleet list follow. No field from the feed or the
   // reports table reaches the DOM unescaped.
   body.innerHTML = h;
+  fuSyncTabs();
 
   // "Show on map" is only offered when there IS a marker to fly to. A button
   // that silently does nothing is worse than an absent one.
@@ -4731,6 +4866,14 @@ function closeUnit() {
   if (!wrap) return;
   document.getElementById('fuclose').addEventListener('click', closeUnit);
   document.getElementById('furidden').addEventListener('click', () => AUTH.authenticated ? openRide() : openAccount());
+  // Set card tabs jump to their section and follow the scroll.
+  document.querySelectorAll('#futabs button').forEach(t => t.addEventListener('click', () => {
+    const body = document.getElementById('fubody');
+    const sec = document.getElementById(t.dataset.sec);
+    body.scrollTo({ top: sec ? sec.offsetTop - body.offsetTop : 0, behavior: 'auto' });
+    fuSyncTabs();
+  }));
+  document.getElementById('fubody').addEventListener('scroll', fuSyncTabs, { passive: true });
   document.getElementById('fumap').addEventListener('click', () => {
     const sn = FUNIT && FUNIT.set_no;
     closeUnit();
