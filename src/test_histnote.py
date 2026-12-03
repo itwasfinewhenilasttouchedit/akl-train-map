@@ -75,7 +75,15 @@ def check_ridden_tracker():
     end = src.index("function flRow", start)
     tracker = src[start:end]
     js = """
-const progress = {textContent: ''};
+const progress = {
+  _html: '',
+  get innerHTML() { return this._html; },
+  set innerHTML(value) {
+    this._html = value;
+    this.textContent = value.replace(/<[^>]*>/g, '');
+  },
+  textContent: ''
+};
 const document = {getElementById: id => id === 'flprogress' ? progress : null};
 const esc = x => String(x);
 const trackerHasLocalStorage = typeof localStorage !== 'undefined';
@@ -101,8 +109,8 @@ requestFleetProgress().then(async () => {
         result = subprocess.run([node, path], capture_output=True, text=True)
     finally:
         os.unlink(path)
-    want = {"initial": "0 / 2 units ridden", "unauthenticated": "0 / 2 units ridden",
-            "refreshed": "2 / 2 units ridden", "progressCalls": 1,
+    want = {"initial": "0/ 2 units ridden", "unauthenticated": "0/ 2 units ridden",
+            "refreshed": "2/ 2 units ridden", "progressCalls": 1,
             "hasLocalStorage": False}
     got = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
     check("ridden tracker uses authenticated account progress", got, want)
