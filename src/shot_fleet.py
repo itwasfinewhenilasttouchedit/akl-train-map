@@ -454,8 +454,10 @@ def check_unit_page(pg, tag, all_rows):
     ck(f"{tag}: Observations is a non-zero count for a unit with history",
        int((stats.get("Observations") or "0").replace(",", "")) > 0,
        repr(stats.get("Observations")))
-    ck(f"{tag}: Days active is reported out of the days recorded",
-       "recorded" in (stats.get("Days active") or ""),
+    text = stats.get("Days active") or ""
+    match = re.match(r"^(\d+) of (\d+) days in the recording window$", text)
+    ck(f"{tag}: Days active is out of the recording window, never above it",
+       match is not None and int(match.group(1)) <= int(match.group(2)) and int(match.group(2)) >= 1,
        repr(stats.get("Days active")))
 
     # THE TOP SPEED AND ITS COUPLED-PARTNER CROSS-CHECK. A record claim
