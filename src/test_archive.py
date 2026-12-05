@@ -176,6 +176,24 @@ def test_idempotent_same_ts():
     print("idempotent ok")
 
 
+def test_ferry_rows_are_separate_and_idempotent():
+    """Ferries never alter rail obs/views, and a replay remains one row."""
+    a = _fresh()
+    payload = _payload([_train()], ts=1795000000)
+    payload["ferries"] = [{"vessel": "Te Maki", "trip_id": "F-1", "route": "DEV",
+                           "dest": "Downtown", "lat": -36.84, "lon": 174.77,
+                           "bearing": 91.4, "fix_age_s": 9}]
+    assert a.record(payload) == 1
+    assert a.record(payload) == 1
+    db = sqlite3.connect(str(a.path))
+    ferry = db.execute("SELECT vessel, trip_id, route, dest, bearing, fix_age_s FROM ferry_obs").fetchall()
+    assert ferry == [("Te Maki", "F-1", "DEV", "Downtown", 91, 9)], ferry
+    assert db.execute("SELECT count(*) FROM obs").fetchone()[0] == 1
+    assert db.execute("SELECT count(*) FROM v_obs_unit").fetchone()[0] == 1
+    a.close()
+    print("ferry archive separate and idempotent ok")
+
+
 def test_disabled_by_env():
     old = os.environ.get("ARCHIVE_DB")
     os.environ["ARCHIVE_DB"] = "off"

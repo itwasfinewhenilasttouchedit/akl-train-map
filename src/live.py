@@ -44,6 +44,11 @@ SHAPES: dict[str, list] = GEO["shapes"]
 SHAPE_CUM: dict[str, list] = GEO["shape_cum"]
 ROUTES: dict[str, dict] = GEO["routes"]
 TRIPS: dict[str, dict] = GEO.get("trips", {})
+# Ferry metadata is baked alongside rail geometry, but ferries remain a wholly
+# separate payload/layer so no train-only view or count changes meaning.
+FERRY_ROUTES: dict[str, dict] = GEO.get("ferry_routes", {})
+FERRY_TRIPS: dict[str, dict] = GEO.get("ferry_trips", {})
+FERRY_ROUTE_IDS = set(FERRY_ROUTES)
 
 BASE = "https://api.at.govt.nz"
 VEHICLES = f"{BASE}/realtime/legacy/vehiclelocations"
@@ -462,6 +467,46 @@ def index_cancellations(entities: list[dict]) -> dict[str, dict]:
     return out
 
 
+def ferry_positions(entities: list[dict], now: float | None = None) -> list[dict]:
+    """Return only live, in-service ferries in a compact, independent shape.
+
+    Vehicle labels are vessel names rather than stable fleet ids, so `id` uses
+    the realtime vehicle id plus trip id. Destination is the GTFS trip's final
+    scheduled stop; no ETA, crowding or train-specific fields are invented.
+    """
+    now = time.time() if now is None else now
+    out = []
+    for e in entities:
+        v = e.get("vehicle") or {}
+        trip = v.get("trip") or {}
+        route_id = str(trip.get("route_id") or "")
+        if route_id not in FERRY_ROUTE_IDS:
+            continue
+        pos = v.get("position") or {}
+        lat, lon = num(pos.get("latitude")), num(pos.get("longitude"))
+        if lat is None or lon is None:
+            continue
+        fix = num(v.get("timestamp")) or 0
+        age = int(now - fix) if fix else None
+        if age is not None and age > MAX_FIX_AGE_S:
+            continue
+        tid = str(trip.get("trip_id") or "")
+        meta = FERRY_TRIPS.get(tid, {})
+        route = FERRY_ROUTES.get(route_id, {})
+        vessel = unit_label((v.get("vehicle") or {}).get("label", ""))
+        vehicle_id = str((v.get("vehicle") or {}).get("id") or tid or vessel or "?")
+        brg = num(pos.get("bearing"))
+        out.append({
+            "id": f"ferry:{vehicle_id}:{tid}", "vessel": vessel or "Ferry",
+            "route": meta.get("route") or route.get("name") or route_id,
+            "dest": meta.get("dest"), "colour": route.get("colour", "#2a8cc8"),
+            "lat": round(lat, 6), "lon": round(lon, 6),
+            "bearing": round(brg, 1) if brg is not None else None,
+            "fix_age_s": age, "trip_id": tid or None,
+        })
+    return sorted(out, key=lambda f: (f["route"], f["vessel"]))
+
+
 async def collect() -> dict:
     """One poll of the realtime feed -> live train list."""
     t0 = time.time()
@@ -485,6 +530,7 @@ async def collect() -> dict:
         pred = index_updates(updates)
         cancels = index_cancellations(updates)
     now = time.time()
+    ferries = ferry_positions(entities, now)
     trains, stale, no_trip, with_pred, oos = [], 0, 0, 0, 0
 
     for e in entities:
@@ -650,6 +696,11 @@ async def collect() -> dict:
         "count": len(trains),
         "in_service": len(trains) - oos,
         "out_of_service": oos,
+        # Separate from trains so the existing service model, HUD and train-only
+        # consumers retain their exact meaning. Only in-service GPS positions
+        # are sent; each record is intentionally minimal.
+        "ferries": ferries,
+        "ferry_count": len(ferries),
         "trains": trains,
     }
 

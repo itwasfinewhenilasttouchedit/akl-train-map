@@ -98,15 +98,25 @@ def _snapshot_payload(source):
 
 
 def rail_vehicle_entities(entities):
+    """Keep rail stock plus ferries on active ferry trips for downstream apps.
+
+    The name remains for compatibility with the feed's rail scheduling logic;
+    ferries are explicitly route-based (never inferred from a vessel label).
+    """
     from live import RAIL_ROUTE_IDS, RAIL_UNIT_PREFIXES, vehicle_label
-    rail = []
+    ferry_route_ids = {"BAYS-240", "BIRK-240", "DEV-209", "GULF-209", "HCRU-209",
+                       "HMB-209", "HOBS-209", "KPHM-495", "KPHS-495", "MTAR-209",
+                       "MTIA-209", "MTID-241", "PINE-210", "RAK-211", "RANG-209",
+                       "TIRI-240", "WSTH-211"}
+    kept = []
     for e in entities:
         v = e.get("vehicle") or {}; trip = v.get("trip") or {}
         route = str(trip.get("route_id") or "")
         label = vehicle_label(e) or ""
-        if route in RAIL_ROUTE_IDS or label.upper().startswith(RAIL_UNIT_PREFIXES):
-            rail.append(e)
-    return rail
+        if (route in RAIL_ROUTE_IDS or route in ferry_route_ids
+                or label.upper().startswith(RAIL_UNIT_PREFIXES)):
+            kept.append(e)
+    return kept
 
 
 def process_vehicles(entities):
