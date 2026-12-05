@@ -50,6 +50,18 @@ FERRY_ROUTES: dict[str, dict] = GEO.get("ferry_routes", {})
 FERRY_TRIPS: dict[str, dict] = GEO.get("ferry_trips", {})
 FERRY_ROUTE_IDS = set(FERRY_ROUTES)
 
+# Ferry terminals/piers/schedules for the terminal departure board — a
+# DIFFERENT payload from FERRY_ROUTES/FERRY_TRIPS above (those are keyed by
+# route_id/trip_id for the live vessel layer; this is keyed by terminal
+# stop_code, same relationship GEO's "trips" has to journey.departures_at()).
+# Loaded tolerantly: the ferry terminal layer is off-by-default and optional,
+# so a checkout or test run that has not built output/ferry_geo.json yet must
+# still be able to import this module.
+try:
+    FERRY_GEO: dict = json.loads((ROOT / "output" / "ferry_geo.json").read_text())
+except (OSError, json.JSONDecodeError):
+    FERRY_GEO = {}
+
 BASE = "https://api.at.govt.nz"
 VEHICLES = f"{BASE}/realtime/legacy/vehiclelocations"
 TRIPUPDATES = f"{BASE}/realtime/legacy/tripupdates"

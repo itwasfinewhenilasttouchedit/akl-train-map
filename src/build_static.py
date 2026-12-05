@@ -54,6 +54,155 @@ COLOUR_OVERRIDE = {"HUIA": "#c678dd"}
 LINE_NAME = {"S-C": "Southern / Onehunga loop", "E-W": "Eastern / Western",
              "O-W": "Onehunga", "HUIA": "Huia"}
 
+FERRY_COLOUR = "#2a8cc8"
+
+# Measured against AT's 2026-12 GTFS: 18 ferry terminals, 17 ferry routes.
+# Thresholds sit at roughly half that, the same margin rail's REQUIRED_LINES/
+# MIN_STOPS keep against its own measured network -- enough to catch a feed
+# that lost a third of the network without tripping on an ordinary schedule
+# change (a wharf closed for maintenance, a seasonal route dropped).
+MIN_FERRY_TERMINALS = 10
+MIN_FERRY_ROUTES = 8
+
+EMPTY_FERRY_GEO = {"terminals": {}, "stops": {}, "parent_code": {},
+                   "routes": {}, "trips": {}, "shapes": {}, "rep_shape": {}}
+
+
+def ferry_sanity_check(terminals: dict, ferry_routes: dict) -> list[str]:
+    """Return problems that indicate a collapsed ferry feed."""
+    problems = []
+    if len(ferry_routes) < MIN_FERRY_ROUTES:
+        problems.append(f"only {len(ferry_routes)} ferry routes (minimum {MIN_FERRY_ROUTES})")
+    if len(terminals) < MIN_FERRY_TERMINALS:
+        problems.append(f"only {len(terminals)} ferry terminals (minimum {MIN_FERRY_TERMINALS})")
+    return problems
+
+
+def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
+                    stops_all: dict, shapes_rows) -> dict:
+    """Ferry terminals, piers, per-trip schedules and route shapes.
+
+    `ferry_trips` is trips.txt rows already filtered to ferry route_ids.
+    `stop_times_rows` and `shapes_rows` are the FULL stop_times.txt/shapes.txt
+    rows (any iterable of dict rows, consumed once) -- filtered to ferry trips
+    in here, same pattern as the rail block above.
+
+    PARENT/CHILD MODELLING
+    -----------------------
+    Unlike rail (grouped by stripping a trailing platform number off the stop
+    name -- GTFS carries no location_type hierarchy for it), AT's ferry stops
+    use the real thing: every ferry stop measured (29 of them) is a
+    location_type-0 child with `parent_station` set, resolving to one of 18
+    location_type-1 terminal stops, each with its own stop_code and
+    coordinates. So terminals are grouped by `parent_station`, not by name.
+    A pier whose parent cannot be resolved (missing from stops.txt, or itself
+    lacking a stop_code) becomes its own single-pier terminal rather than
+    being dropped -- a schema change upstream degrades this, it does not
+    crash it.
+    """
+    ferry_trip_ids = {t["trip_id"] for t in ferry_trips}
+    trip_route = {t["trip_id"]: t["route_id"] for t in ferry_trips}
+    trip_dir = {t["trip_id"]: t.get("direction_id", "0") for t in ferry_trips}
+    trip_shape = {t["trip_id"]: t.get("shape_id") or "" for t in ferry_trips}
+
+    def hms(s: str) -> int | None:
+        try:
+            h, m, sec = s.split(":")
+            return int(h) * 3600 + int(m) * 60 + int(sec)
+        except Exception:
+            return None
+
+    trip_times: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
+    pier_ids: set[str] = set()
+    for st in stop_times_rows:
+        tid = st["trip_id"]
+        if tid not in ferry_trip_ids:
+            continue
+        pier_ids.add(st["stop_id"])
+        t = hms(st.get("departure_time") or st.get("arrival_time") or "")
+        if t is not None:
+            trip_times[tid].append((int(st["stop_sequence"]), st["stop_id"], t))
+
+    pier_code: dict[str, str] = {}      # stop_id -> stop_code
+    terminals: dict[str, dict] = {}
+    stops: dict[str, dict] = {}
+    for sid in pier_ids:
+        s = stops_all.get(sid)
+        if not s or not s.get("stop_code"):
+            continue
+        code = s["stop_code"]
+        pier_code[sid] = code
+        stops[code] = {"name": s["stop_name"], "lat": float(s["stop_lat"]),
+                       "lon": float(s["stop_lon"])}
+        pid = (s.get("parent_station") or "").strip()
+        parent = stops_all.get(pid)
+        if parent and parent.get("stop_code"):
+            tcode = parent["stop_code"]
+            tname, tlat, tlon = (parent["stop_name"], float(parent["stop_lat"]),
+                                 float(parent["stop_lon"]))
+        else:
+            tcode, tname = code, s["stop_name"]
+            tlat, tlon = float(s["stop_lat"]), float(s["stop_lon"])
+        term = terminals.setdefault(tcode, {"name": tname, "lat": tlat,
+                                            "lon": tlon, "piers": []})
+        if code not in term["piers"]:
+            term["piers"].append(code)
+
+    # Terminal display name -> terminal stop_code, for the departures board --
+    # same role as rail's `parent_code`, keyed by name since terminal names
+    # are already unique (measured: 18 distinct names, no collisions).
+    parent_code = {t["name"]: tcode for tcode, t in terminals.items()}
+
+    trips_rt: dict[str, dict] = {}
+    for tid in ferry_trip_ids:
+        seq = sorted(trip_times.get(tid, []))
+        calls = [[pier_code[sid], secs] for _, sid, secs in seq if sid in pier_code]
+        if not calls:
+            continue
+        rid = trip_route.get(tid, "")
+        r = routes.get(rid, {})
+        short = r.get("route_short_name") or r.get("route_long_name") or rid
+        trips_rt[tid] = {
+            "route": short,
+            "dir": trip_dir.get(tid, "0"),
+            "shape": trip_shape.get(tid) or "",
+            "dest": stops.get(calls[-1][0], {}).get("name") or "",
+            "calls": calls,
+        }
+
+    ferry_shape_ids = {sh for sh in trip_shape.values() if sh}
+    pts: dict[str, list[tuple[int, float, float]]] = defaultdict(list)
+    for sh in shapes_rows:
+        sid = sh["shape_id"]
+        if sid in ferry_shape_ids:
+            pts[sid].append((int(sh["shape_pt_sequence"]),
+                             float(sh["shape_pt_lat"]), float(sh["shape_pt_lon"])))
+    shapes = {sid: [[la, lo] for _, la, lo in sorted(v)] for sid, v in pts.items()}
+
+    route_meta = {}
+    for rid in {t["route_id"] for t in ferry_trips}:
+        r = routes.get(rid, {})
+        short = r.get("route_short_name") or r.get("route_long_name") or rid
+        route_meta[short] = {"name": short, "colour": FERRY_COLOUR}
+
+    # Representative shape per (route, direction): longest wins, same rule
+    # the rail block uses for `rep_shape`.
+    rep: dict[str, str] = {}
+    for tid in ferry_trip_ids:
+        rid = trip_route.get(tid, "")
+        r = routes.get(rid, {})
+        short = r.get("route_short_name") or r.get("route_long_name") or rid
+        key = f"{short}|{trip_dir.get(tid, '0')}"
+        sh = trip_shape.get(tid)
+        if not sh or sh not in shapes:
+            continue
+        if key not in rep or len(shapes[sh]) > len(shapes[rep[key]]):
+            rep[key] = sh
+
+    return {"terminals": terminals, "stops": stops, "parent_code": parent_code,
+            "routes": route_meta, "trips": trips_rt, "shapes": shapes,
+            "rep_shape": rep}
+
 
 def sanity_check(route_meta: dict, web_stops: dict) -> list[str]:
     """Return problems that indicate a collapsed rail map."""
@@ -101,12 +250,74 @@ def keep_last_good(problems: list[str], version: str) -> bool:
     return True
 
 
+# Ferry's server payload is naturally much smaller than rail's (29 piers, 42
+# shapes vs rail's ~190 stops and full-network shapes), so the "not
+# truncated" floor is scaled down from rail's 1 MB rather than reused as-is --
+# reusing it would fail every valid ferry build.
+FERRY_SERVER_MIN_BYTES = 2_000
+
+
+def keep_last_good_ferry(problems: list[str], version: str) -> bool:
+    """Restore validated ferry geometry from the previous image, if available.
+
+    Same shape as keep_last_good() above, but failure here must never stop
+    the build: ferries are the off-by-default, server-and-client-optional
+    layer, and losing them for one build is a degraded feature, not a
+    degraded site. The caller falls back to an empty ferry layer rather than
+    SystemExit when this returns False.
+    """
+    fallback_dir = Path(os.environ.get("GEO_LASTGOOD_DIR") or ROOT / "lastgood")
+    server = fallback_dir / "ferry_geo.json"
+    web = fallback_dir / "ferry_geo.web.json"
+    try:
+        server_data = json.loads(server.read_text())
+        web_data = json.loads(web.read_text())
+        if not isinstance(server_data, dict) or not isinstance(web_data, dict):
+            raise ValueError("fallback files must contain JSON objects")
+        if not isinstance(web_data.get("routes"), dict) or not isinstance(web_data.get("terminals"), dict):
+            raise ValueError("web fallback lacks routes/terminals dictionaries")
+        web_problems = ferry_sanity_check(web_data["terminals"], web_data["routes"])
+        if web_problems:
+            raise ValueError("web fallback failed sanity check: " + "; ".join(web_problems))
+        if server.stat().st_size <= FERRY_SERVER_MIN_BYTES:
+            raise ValueError("server fallback is not larger than "
+                             f"{FERRY_SERVER_MIN_BYTES} bytes")
+        if isinstance(server_data.get("routes"), dict) and isinstance(server_data.get("terminals"), dict):
+            server_problems = ferry_sanity_check(server_data["terminals"], server_data["routes"])
+            if server_problems:
+                raise ValueError("server fallback failed sanity check: " + "; ".join(server_problems))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        print(f"FERRY GTFS SANITY FAIL: invalid last-good geometry ({exc})", file=sys.stderr)
+        return False
+
+    OUT.mkdir(exist_ok=True)
+    shutil.copyfile(server, OUT / "ferry_geo.json")
+    shutil.copyfile(web, ROOT / "web" / "ferry_geo.json")
+    payload = {"fallback": True, "problems": problems,
+               "rejected_feed_version": version,
+               "at": datetime.now(timezone.utc).isoformat()}
+    (OUT / "ferry_geo_fallback.json").write_text(json.dumps(payload))
+    print(f"WARNING: keeping last good ferry geometry from {fallback_dir}; ferry layer will not reflect this GTFS release",
+          file=sys.stderr)
+    return True
+
+
 def download() -> None:
     if ZIP.exists() and ZIP.stat().st_size > 1_000_000:
         return
     print("downloading", GTFS_URL)
     with urllib.request.urlopen(GTFS_URL, timeout=600) as r:
         ZIP.write_bytes(r.read())
+
+
+def simplify(poly: list, tol_m: float = 25.0) -> list:
+    """Representative polyline, thinned for the browser copy."""
+    out = [poly[0]]
+    for pt in poly[1:-1]:
+        if haversine(out[-1], pt) >= tol_m:
+            out.append(pt)
+    out.append(poly[-1])
+    return [[round(a, 5), round(b, 5)] for a, b in out]
 
 
 def haversine(a, b) -> float:
@@ -241,6 +452,44 @@ def main() -> None:
                                "route": ferry_routes[rid]["name"],
                                "dest": dest}
     print(f"ferries: {len(ferry_routes)} routes, {len(ferry_trips_rt)} trips")
+
+    # Ferry terminals + piers + per-trip schedules + route shapes, for the
+    # terminal departure boards and pages. A SEPARATE payload from the
+    # ferry_routes/ferry_trips_rt pair above, which stay exactly as they were:
+    # those are keyed by route_id/trip_id for the live vessel layer, and
+    # live.py's FERRY_ROUTES/FERRY_TRIPS/FERRY_ROUTE_IDS (and test_ferries.py)
+    # depend on that exact shape. This block feeds journey.py's ferry
+    # departures board instead, same relationship rail's trips_rt has to
+    # journey.departures_at().
+    ferry_geo = build_ferry_geo(routes, ferry_trips, rows("stop_times.txt"),
+                               stops_all, rows("shapes.txt"))
+    ferry_problems = ferry_sanity_check(ferry_geo["terminals"], ferry_geo["routes"])
+    if ferry_problems:
+        ferry_version = feed_version(z) or "unknown"
+        for problem in ferry_problems:
+            print(f"FERRY GTFS SANITY FAIL: {problem}", file=sys.stderr)
+        print(f"  feed_version: {ferry_version}", file=sys.stderr)
+        if not keep_last_good_ferry(ferry_problems, ferry_version):
+            print("no valid last-good ferry geometry; shipping an empty "
+                  "ferry terminal layer", file=sys.stderr)
+            (OUT / "ferry_geo.json").write_text(json.dumps(EMPTY_FERRY_GEO))
+            (ROOT / "web" / "ferry_geo.json").write_text(
+                json.dumps({"terminals": {}, "routes": {}, "shapes": {}}))
+    else:
+        fp = OUT / "ferry_geo.json"
+        fp.write_text(json.dumps(ferry_geo))
+        print("wrote", fp, fp.stat().st_size, "bytes")
+
+        ferry_web_shapes = {}
+        for key, sh in ferry_geo["rep_shape"].items():
+            ferry_web_shapes[key] = {"route": key.split("|")[0],
+                                     "path": simplify(ferry_geo["shapes"][sh])}
+        ferry_web = {"terminals": ferry_geo["terminals"],
+                    "routes": ferry_geo["routes"], "shapes": ferry_web_shapes}
+        fwp = ROOT / "web" / "ferry_geo.json"
+        fwp.write_text(json.dumps(ferry_web))
+        print("wrote", fwp, fwp.stat().st_size, "bytes")
+        (OUT / "ferry_geo_fallback.json").unlink(missing_ok=True)
 
     # Station -> PARENT stop_code, for AT's departures board.
     #
@@ -407,14 +656,6 @@ def main() -> None:
     print("wrote", p, p.stat().st_size, "bytes")
 
     # slim copy for the browser: representative polylines only, simplified
-    def simplify(poly: list, tol_m: float = 25.0) -> list:
-        out = [poly[0]]
-        for pt in poly[1:-1]:
-            if haversine(out[-1], pt) >= tol_m:
-                out.append(pt)
-        out.append(poly[-1])
-        return [[round(a, 5), round(b, 5)] for a, b in out]
-
     web_shapes = {}
     for key, sh in rep.items():
         web_shapes[key] = {"route": key.split("|")[0], "path": simplify(shapes[sh])}

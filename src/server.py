@@ -1738,6 +1738,58 @@ async def api_departures(station: str, limit: int = 8) -> JSONResponse:
                          "warming": not STATE.get("fetched")})
 
 
+@app.get("/api/ferry/terminals")
+async def api_ferry_terminals() -> dict:
+    """Ferry terminal list, for the map's lazy-loaded layer. See /api/stations."""
+    return {"terminals": journey.ferry_terminals()}
+
+
+def _mark_ferry_live(deps: list[dict]) -> None:
+    """Mark a scheduled sailing only when its exact GTFS trip has a live vessel."""
+    ferries = (STATE.get("data") or {}).get("ferries") or []
+    live_trip_ids = {str(f.get("trip_id")) for f in ferries if f.get("trip_id")}
+    for dep in deps:
+        if str(dep.get("trip_id") or "") in live_trip_ids:
+            dep["live"] = True
+
+
+def _ferry_terminal_code(terminal: str) -> str | None:
+    """Terminal display name OR stop_code -> stop_code.
+
+    Same two-sided lookup _station_codes() does for rail: the map and the
+    /terminal/{slug} page both hand this a rider-facing name, but
+    journey.ferry_departures_at() is keyed on the GTFS stop_code, resolved via
+    live.FERRY_GEO['parent_code'] (name -> code), same relationship
+    live.GEO['parent_code'] has to rail station names.
+    """
+    terminals = live.FERRY_GEO.get("terminals") or {}
+    if terminal in terminals:
+        return terminal
+    return (live.FERRY_GEO.get("parent_code") or {}).get(terminal)
+
+
+@app.get("/api/ferry/departures")
+async def api_ferry_departures(terminal: str, limit: int = 8) -> JSONResponse:
+    """Ferry terminal departure board — the ferry equivalent of /api/departures.
+
+    Timetable-only, unconditionally: AT's live serviceinfo board has no
+    measured ferry coverage (see pages._ferry_departure_html), so this never
+    claims a live source it has not verified exists.
+    """
+    code = _ferry_terminal_code(terminal)
+    if not code:
+        return JSONResponse({"error": f"unknown ferry terminal: {terminal}"},
+                            status_code=404)
+    try:
+        deps = journey.ferry_departures_at(code, datetime.now(feedback.NZ), limit)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+    _mark_ferry_live(deps)
+    return JSONResponse({"terminal": terminal, "departures": deps,
+                         "source": "timetable",
+                         "live_error": "no live board for ferry terminals"})
+
+
 @app.get("/api/nearest")
 async def api_nearest(lat: float, lon: float) -> dict:
     """Nearest station to a GPS fix.
@@ -1908,6 +1960,23 @@ async def station_page(slug: str) -> Response:
     deps, dep_source = await _station_departures(st["name"])
     body = pages.station_page(st, feedback.summary(_live_trips()), _consist_map(),
                               departures=deps, departure_source=dep_source)
+    headers = {"Cache-Control": "max-age=60, must-revalidate"}
+    return Response(body, media_type="text/html; charset=utf-8",
+                    headers=headers)
+
+
+@app.get("/terminal/{slug}")
+async def terminal_page(slug: str) -> Response:
+    t = pages.ferry_terminal_by_slug(slug)
+    if not t:
+        return Response("Unknown ferry terminal.", status_code=404,
+                        media_type="text/plain")
+    try:
+        deps = journey.ferry_departures_at(t["code"], datetime.now(feedback.NZ), 6)
+    except ValueError:
+        deps = []
+    _mark_ferry_live(deps)
+    body = pages.terminal_page(t, departures=deps)
     headers = {"Cache-Control": "max-age=60, must-revalidate"}
     return Response(body, media_type="text/html; charset=utf-8",
                     headers=headers)
