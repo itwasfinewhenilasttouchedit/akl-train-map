@@ -1950,6 +1950,12 @@ const trackLayer = L.layerGroup().addTo(map);
 const stopLayer  = L.layerGroup().addTo(map);
 const trainLayer = L.layerGroup().addTo(map);
 const ferryLayer = L.layerGroup().addTo(map);
+// Static ferry route lines + terminal dots, drawn from a LAZY fetch of
+// web/ferry_geo.json (see loadFerryGeo() below) — not fetched at page load
+// like rail_geo.json above, because the ferry layer is off by default and a
+// rider who never opens it should not pay for the download.
+const ferryGeoLayer  = L.layerGroup().addTo(map);
+const ferryTermLayer = L.layerGroup().addTo(map);
 const markers = new Map();
 const ferryMarkers = new Map();
 const lines   = new Map();   // route code -> {name, colour, on, count}
@@ -2106,6 +2112,41 @@ function ferryPopup(f) {
     <small>${f.fix_age_s != null ? 'fix '+f.fix_age_s+'s ago' : 'live position'}</small></div>`;
 }
 
+// Terminal dot click opens the SAME departures board a rail station click
+// does (openBoard(), see "station board" below) — just told to hit the ferry
+// timetable endpoint instead of AT's rail board via the 'ferry' kind flag.
+function ferryTerminalMarker(code, t) {
+  const m = L.circleMarker([t.lat, t.lon], {
+    radius: 5, color: '#fff', weight: 1.6,
+    fillColor: '#2a8cc8', fillOpacity: 1 });
+  m.bindTooltip(esc(t.name), { direction: 'top', offset: [0, -6] });
+  m.on('click', () => openBoard(t.name, 'ferry'));
+  return m;
+}
+
+function drawFerryGeo(geo) {
+  for (const l of Object.values(geo.shapes || {})) {
+    const colour = (geo.routes && geo.routes[l.route] && geo.routes[l.route].colour)
+                 || '#2a8cc8';
+    L.polyline(l.path, { color: colour, weight: 3, opacity: .7,
+                         dashArray: '2 6', interactive: false })
+     .addTo(ferryGeoLayer);
+  }
+  for (const [code, t] of Object.entries(geo.terminals || {})) {
+    if (t.lat == null || t.lon == null) continue;
+    ferryTerminalMarker(code, t).addTo(ferryTermLayer);
+  }
+}
+
+// Fetched once, on first demand, not at page load — see ferryGeoLayer above.
+let ferryGeoLoaded = false;
+function loadFerryGeo() {
+  if (ferryGeoLoaded) return;
+  ferryGeoLoaded = true;
+  fetch('/static/ferry_geo.json').then(r => r.json()).then(drawFerryGeo)
+    .catch(e => { ferryGeoLoaded = false; console.warn('ferry geometry load failed', e); });
+}
+
 function renderFerries(ferries) {
   const seen = new Set();
   for (const f of (ferries || [])) {
@@ -2120,8 +2161,18 @@ function renderFerries(ferries) {
   }
   for (const [id,m] of ferryMarkers)
     if (!seen.has(id)) { ferryLayer.removeLayer(m); ferryMarkers.delete(id); }
-  if (SHOW_FERRIES) { if (!map.hasLayer(ferryLayer)) map.addLayer(ferryLayer); }
-  else if (map.hasLayer(ferryLayer)) map.removeLayer(ferryLayer);
+  // Route lines + terminal dots share the vessel layer's on/off state and
+  // lazy-load trigger: there is one "ferries" toggle, not three.
+  if (SHOW_FERRIES) {
+    if (!map.hasLayer(ferryLayer)) map.addLayer(ferryLayer);
+    loadFerryGeo();
+    if (!map.hasLayer(ferryGeoLayer)) map.addLayer(ferryGeoLayer);
+    if (!map.hasLayer(ferryTermLayer)) map.addLayer(ferryTermLayer);
+  } else {
+    if (map.hasLayer(ferryLayer)) map.removeLayer(ferryLayer);
+    if (map.hasLayer(ferryGeoLayer)) map.removeLayer(ferryGeoLayer);
+    if (map.hasLayer(ferryTermLayer)) map.removeLayer(ferryTermLayer);
+  }
 }
 
 function icon(colour, bearing, oos, moving, flag, cars = 3) {
@@ -3457,7 +3508,8 @@ function toast(text) {
 // Tapping a station answers "what's next from here?" — the question a map of
 // moving dots cannot. It reuses /api/departures, which runs the planner's own
 // risk annotation, so a board and a planned journey never contradict.
-let BOARD = null;          // station currently shown, for the refresh tick
+let BOARD = null;          // station/terminal currently shown, for the refresh tick
+let BOARD_KIND = 'rail';   // 'rail' | 'ferry' — picks the endpoint in loadBoard()
 
 function boardWalkTimes() {
   const f = favs();
@@ -3493,8 +3545,9 @@ function syncWalkTimeControls(statuses) {
   }
 }
 
-async function openBoard(name) {
+async function openBoard(name, kind = 'rail') {
   BOARD = name;
+  BOARD_KIND = kind;
   document.getElementById('sttitle').textContent = name;
   syncWalkTimeControls();
   document.getElementById('stres').innerHTML = '';
@@ -3522,8 +3575,10 @@ async function loadBoard() {
   const msg = document.getElementById('stmsg');
   const res = document.getElementById('stres');
   try {
-    const d = await (await fetch('/api/departures?station='
-                     + encodeURIComponent(BOARD) + '&limit=8')).json();
+    const url = BOARD_KIND === 'ferry'
+      ? '/api/ferry/departures?terminal=' + encodeURIComponent(BOARD) + '&limit=8'
+      : '/api/departures?station=' + encodeURIComponent(BOARD) + '&limit=8';
+    const d = await (await fetch(url)).json();
     if (d.error) { msg.className = 'msg bad'; msg.textContent = d.error; return; }
     // Say which board this is. AT's own feed carries real expected times and
     // real platforms; our timetable reconstruction does not, and conflating
@@ -3531,6 +3586,12 @@ async function loadBoard() {
     if (d.source === 'at-live') {
       msg.className = 'msg';
       msg.innerHTML = '<span class="livedot"></span> Live from AT';
+    } else if (BOARD_KIND === 'ferry') {
+      // No guessing at a live source for ferries that has never been
+      // measured \u2014 see /api/ferry/departures and pages._ferry_departure_html.
+      msg.className = 'msg';
+      msg.innerHTML = '<span class="muted">Published timetable \u2014 AT has '
+                    + 'no live board for ferry terminals.</span>';
     } else if (d.live_error) {
       msg.className = 'msg';
       msg.innerHTML = '<span class="muted">Timetable only \u2014 AT\u2019s live board '

@@ -262,6 +262,91 @@ def departures_at(name: str, now: datetime, limit: int = 8) -> list[dict]:
     return uniq[:max(1, min(limit, 12))]
 
 
+# ----------------------------------------------------------------- ferries
+#
+# Deliberately NOT part of plan()/departures_at() above. Those two carry
+# pee-risk annotation that only makes sense for an AM-class rail set with a
+# feedback history; a ferry has no set number and no such history. Keeping
+# the ferry board a separate, simpler pair of functions means it can never
+# accidentally inherit a risk claim this app has no basis for making about a
+# vessel.
+_FG: dict = {}
+
+
+def _ferry_geo() -> dict:
+    global _FG
+    if not _FG:
+        import live
+        _FG = {"terminals": live.FERRY_GEO.get("terminals", {}),
+               "stops": live.FERRY_GEO.get("stops", {}),
+               "trips": live.FERRY_GEO.get("trips", {})}
+    return _FG
+
+
+def ferry_terminals() -> list[dict]:
+    """Every ferry terminal, alphabetical. [{code, name, lat, lon, piers}]."""
+    g = _ferry_geo()
+    return sorted(
+        ({"code": code, "name": t["name"], "lat": t["lat"], "lon": t["lon"],
+          "piers": t.get("piers") or [code]}
+         for code, t in g["terminals"].items()),
+        key=lambda e: e["name"])
+
+
+def ferry_terminal_by_code(code: str) -> dict | None:
+    g = _ferry_geo()
+    t = g["terminals"].get(code)
+    if not t:
+        return None
+    return {"code": code, "name": t["name"], "lat": t["lat"], "lon": t["lon"],
+            "piers": t.get("piers") or [code]}
+
+
+def ferry_departures_at(code: str, now: datetime, limit: int = 8) -> list[dict]:
+    """Next scheduled sailings from one ferry terminal, both directions.
+
+    Built from the baked ferry timetable, same shape as departures_at() above
+    but without a trip_ids/dests dedupe pass: unlike rail, a ferry trip is not
+    split across weekday/weekend GTFS calendar variants that collide on one
+    board row, so there is nothing here to collapse.
+    """
+    g = _ferry_geo()
+    term = g["terminals"].get(code)
+    if not term:
+        raise ValueError(f"unknown ferry terminal: {code}")
+    piers = set(term.get("piers") or [code])
+    secs = _secs_now(now)
+    out: list[dict] = []
+    for tid, tr in g["trips"].items():
+        calls = tr.get("calls") or []
+        for i, (pier_code, t) in enumerate(calls):
+            if pier_code not in piers:
+                continue
+            # The last call of a trip is an arrival, not a departure.
+            if i >= len(calls) - 1:
+                break
+            # Too early: a looping trip can call at this terminal again
+            # later, so skip this call without abandoning the trip. Too far
+            # in the future: calls only get later from here, so stop looking.
+            if t < secs - 60:
+                continue
+            if t > secs + 7200:
+                break
+            out.append({
+                "trip_id": tid,
+                "dep": _fmt(t),
+                "dep_s": t,
+                "mins_away": max(0, round((t - secs) / 60)),
+                "route": tr.get("route"),
+                "dest": tr.get("dest") or g["stops"].get(calls[-1][0], {}).get("name", ""),
+                "pier": g["stops"].get(pier_code, {}).get("name", ""),
+                "stop_code": pier_code,
+            })
+            break
+    out.sort(key=lambda d: d["dep_s"])
+    return out[:max(1, min(limit, 12))]
+
+
 def attach_risk(dep_list: list[dict], trains: list[dict], units: dict,
                 assignments: dict | None = None) -> None:
     """Annotate each departure with pee risk, in place.

@@ -117,6 +117,24 @@ def station_by_slug(slug: str) -> dict | None:
     return None
 
 
+# Same slug function as stations, reused rather than duplicated: both are
+# "AT display name -> URL-safe slug", lossy the same way, resolved by lookup
+# the same way.
+terminal_slug = station_slug
+
+
+def ferry_terminals() -> list[dict]:
+    return journey.ferry_terminals()
+
+
+def ferry_terminal_by_slug(slug: str) -> dict | None:
+    want = (slug or "").strip().lower()
+    for t in ferry_terminals():
+        if terminal_slug(t["name"]) == want:
+            return t
+    return None
+
+
 def _routes_at(station: str) -> list[str]:
     """Which AT route ids call at this station, from the baked timetable.
 
@@ -456,6 +474,77 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
     )
 
 
+def _ferry_departure_html(departures: list[dict] | None) -> list[str]:
+    """Same shape as _departure_html(), minus the live/timetable distinction.
+
+    Ferries have no AT-live serviceinfo coverage measured yet (board.py's
+    API is generic by stop_code, but every ferry terminal probed so far
+    answers with the timetable fallback), so the board is labelled
+    unconditionally as the published timetable rather than carrying a claim
+    this code has not verified.
+    """
+    rows = ['  <h2>Next departures</h2>']
+    rows.append('  <p class="sub">Showing the next sailings from the published timetable.</p>')
+    if not departures:
+        rows.append('  <p>No upcoming sailings are available right now.</p>')
+        return rows
+    rows.append('  <ul class="cols">')
+    for d in departures[:6]:
+        bits = [_esc(str(d.get("dep") or "")), _esc(str(d.get("dest") or "the listed destination"))]
+        if d.get("route"):
+            bits.append(_esc(str(d["route"])))
+        if d.get("pier"):
+            bits.append(_esc(str(d["pier"])))
+        if d.get("live"):
+            bits.append("live vessel")
+        rows.append('    <li><strong>' + ' · '.join(bits) + '</strong></li>')
+    rows.append('  </ul>')
+    return rows
+
+
+def terminal_page(terminal: dict, departures: list[dict] | None = None) -> str:
+    name = terminal["name"]
+    slug = terminal_slug(name)
+    n_piers = len(terminal.get("piers") or [])
+
+    body = ['  <div class="card">']
+    sub = "Auckland ferry terminal" + (f" &middot; {n_piers} pier{'s' if n_piers != 1 else ''}" if n_piers else "")
+    body.append(f'    <p class="sub">{sub}</p>')
+    body.append(f'    <p>{_esc(name)} is an Auckland ferry terminal. Next sailings are listed '
+               'below from the published Auckland Transport timetable.</p>')
+    body.append('    <a class="mapcta" href="/?ferry=' + _esc(slug) + '">Open the live map</a>')
+    body.append('  </div>')
+    body.extend(_ferry_departure_html(departures))
+
+    body.append('  <h2>Ferry terminal index</h2>')
+    body.append('  <p><a href="/">Browse all Auckland ferry terminals on the live map.</a></p>')
+
+    crumbs = [("Home", f"{SITE}/"), (name, f"{SITE}/terminal/{slug}")]
+    jsonld = (
+        '<script type="application/ld+json">'
+        + _json_obj({
+            "@context": "https://schema.org", "@type": "Place",
+            "name": name,
+            "url": f"{SITE}/terminal/{slug}",
+            "address": {"@type": "PostalAddress", "addressLocality": "Auckland",
+                        "addressCountry": "NZ"},
+            "geo": {"@type": "GeoCoordinates", "latitude": float(terminal["lat"]),
+                    "longitude": float(terminal["lon"])}
+        })
+        + '</script>' + _breadcrumb(crumbs)
+    )
+    title = f"{name} | Hoki"
+    desc = f"{name} ferry times: next sailings from the Auckland Transport timetable and live map."
+    return _shell(
+        title=title,
+        desc=desc,
+        canonical=f"{SITE}/terminal/{slug}",
+        h1=name,
+        body="\n".join(body),
+        jsonld=jsonld,
+    )
+
+
 def line_page(slug: str, summary: dict, couples: dict) -> str:
     meta = LINES[slug]
     name = meta["name"]
@@ -528,6 +617,7 @@ def sitemap() -> str:
     urls = [f"{SITE}/"]
     urls += [f"{SITE}/line/{s}" for s in LINES]
     urls += [f"{SITE}/station/{station_slug(s['name'])}" for s in stations()]
+    urls += [f"{SITE}/terminal/{terminal_slug(t['name'])}" for t in ferry_terminals()]
     rows = "\n".join(
         f"<url><loc>{u}</loc><lastmod>{SITEMAP_LASTMOD}</lastmod><changefreq>"
         f"{'daily' if u.endswith('/') else 'weekly'}</changefreq></url>"

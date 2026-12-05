@@ -124,6 +124,7 @@ jobs:
           python src/test_events.py
           python src/test_archive.py
           python src/test_ferries.py
+          python src/test_ferry_terminals.py
           # The feed is a separate deployed service but shares this repository;
           # its route filter must preserve active ferry entities for the app.
           python feed/test_archive.py
