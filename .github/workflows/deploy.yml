@@ -123,6 +123,10 @@ jobs:
           # Exercise the Eventfinda adapter and archive regressions in CI.
           python src/test_events.py
           python src/test_archive.py
+          python src/test_ferries.py
+          # The feed is a separate deployed service but shares this repository;
+          # its route filter must preserve active ferry entities for the app.
+          python feed/test_archive.py
           # Guards the popup's two report numbers against drifting apart again:
           # the badge counts open faults, the History button counts every kept
           # row, and any gap must be explained on screen. Extracts the real

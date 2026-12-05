@@ -170,8 +170,10 @@ def main() -> None:
 
     routes = {r["route_id"]: r for r in rows("routes.txt")}
     rail_route_ids = {rid for rid, r in routes.items() if r["route_type"] == "2"}
+    ferry_route_ids = {rid for rid, r in routes.items() if r["route_type"] == "4"}
 
     trips = [t for t in rows("trips.txt") if t["route_id"] in rail_route_ids]
+    ferry_trips = [t for t in rows("trips.txt") if t["route_id"] in ferry_route_ids]
     rail_trip_ids = {t["trip_id"] for t in trips}
     rail_shape_ids = {t["shape_id"] for t in trips if t.get("shape_id")}
     print(f"rail: {len(rail_route_ids)} routes, {len(trips)} trips, {len(rail_shape_ids)} shapes")
@@ -214,6 +216,31 @@ def main() -> None:
         stops[code] = {"name": s["stop_name"].replace(" Train Station", ""),
                        "lat": float(s["stop_lat"]), "lon": float(s["stop_lon"])}
     print("rail stops with codes:", len(stops))
+
+    # Ferry data is deliberately small and server-only: live vehicle positions
+    # already carry coordinates, so the browser needs no ferry geometry. The
+    # route and final scheduled stop are enough to label a vessel honestly.
+    ferry_routes = {}
+    for rid in ferry_route_ids:
+        r = routes[rid]
+        ferry_routes[rid] = {
+            "name": r.get("route_short_name") or r.get("route_long_name") or rid,
+            "colour": "#2a8cc8",
+        }
+    ferry_stop_names = {sid: s.get("stop_name") for sid, s in stops_all.items()}
+    ferry_calls: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    ferry_trip_route = {t["trip_id"]: t["route_id"] for t in ferry_trips}
+    for st in rows("stop_times.txt"):
+        if st["trip_id"] in ferry_trip_route:
+            ferry_calls[st["trip_id"]].append((int(st["stop_sequence"]), st["stop_id"]))
+    ferry_trips_rt = {}
+    for tid, rid in ferry_trip_route.items():
+        calls = sorted(ferry_calls.get(tid, []))
+        dest = ferry_stop_names.get(calls[-1][1]) if calls else None
+        ferry_trips_rt[tid] = {"route_id": rid,
+                               "route": ferry_routes[rid]["name"],
+                               "dest": dest}
+    print(f"ferries: {len(ferry_routes)} routes, {len(ferry_trips_rt)} trips")
 
     # Station -> PARENT stop_code, for AT's departures board.
     #
@@ -369,6 +396,9 @@ def main() -> None:
             "stops": stops, "shapes": shapes, "shape_cum": shape_cum,
             "stop_on_shape": stop_on_shape, "rep_shape": rep, "routes": route_meta,
             "shapes_by_route": dict(shapes_by_route), "hops": hops, "trips": trips_rt,
+            # Ferry route/trip metadata supports the separate live vessel layer;
+            # it has no effect on rail geometry or train-only consumers.
+            "ferry_routes": ferry_routes, "ferry_trips": ferry_trips_rt,
             # GTFS stop_id -> stop_code. The realtime trip-updates feed reports
             # stop_id, while everything else here is keyed by code.
             "stop_ids": id_to_code}

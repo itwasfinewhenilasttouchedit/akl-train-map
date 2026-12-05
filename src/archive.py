@@ -116,6 +116,20 @@ CREATE TABLE IF NOT EXISTS obs(
   PRIMARY KEY (unit_pk, ts)
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS ferry_obs(
+  ts INTEGER NOT NULL,
+  vessel TEXT NOT NULL,
+  trip_id TEXT,
+  route TEXT,
+  dest TEXT,
+  lat REAL NOT NULL,
+  lon REAL NOT NULL,
+  bearing INTEGER,
+  fix_age_s INTEGER,
+  PRIMARY KEY(vessel, ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ferry_obs_ts ON ferry_obs(ts);
+
 -- A failed poll is RECORDED, not left as a hole. Otherwise "no trains running"
 -- and "the phone fell off the Wi-Fi" are indistinguishable in analysis, and on
 -- this host the second will happen.
@@ -480,6 +494,21 @@ class Archive:
                 self._db.executemany(
                     "INSERT OR REPLACE INTO obs VALUES(" + ",".join("?" * 24) + ")",
                     rows)
+            ferry_rows = []
+            for f in payload.get("ferries") or []:
+                vessel = str(f.get("vessel") or "").strip()
+                lat, lon = f.get("lat"), f.get("lon")
+                if not vessel or self._i(lat, 1_000_000) is None or self._i(lon, 1_000_000) is None:
+                    continue
+                ferry_rows.append((ts, vessel, f.get("trip_id"), f.get("route"),
+                                   f.get("dest"), lat, lon,
+                                   self._i(f.get("bearing")), self._i(f.get("fix_age_s"))))
+            if ferry_rows:
+                # Separate table deliberately avoids changing the 3M-row train
+                # fact table or its rail-only views; one batch per poll remains.
+                self._db.executemany(
+                    "INSERT OR REPLACE INTO ferry_obs VALUES(" + ",".join("?" * 9) + ")",
+                    ferry_rows)
             self._db.execute(
                 "INSERT OR REPLACE INTO poll(ts, ok, trains, poll_ms, clock_ok,"
                 " error, veh_feed, trip_upd, with_pred, stale_drop,"

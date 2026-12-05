@@ -75,10 +75,12 @@ def test_next_interval_environment_overrides(monkeypatch=None):
    else: os.environ[key] = value
 
 
-def test_rail_filter_keeps_parked_amp_and_drops_bus():
+def test_rail_filter_keeps_parked_amp_ferry_and_drops_bus():
  parked = {'vehicle': {'vehicle': {'label': 'AMP        552'}, 'trip': {}}}
+ ferry = {'vehicle': {'vehicle': {'id': 'boat-1', 'label': 'Te Maki'},
+                      'trip': {'route_id': 'DEV-209', 'trip_id': 'F1'}}}
  bus = {'vehicle': {'vehicle': {'label': 'NB 1234'}, 'trip': {'route_id': ''}}}
- assert rail_vehicle_entities([parked, bus]) == [parked]
+ assert rail_vehicle_entities([parked, ferry, bus]) == [parked, ferry]
 
 
 def test_combined_entities_split_by_type():
@@ -99,7 +101,7 @@ def test_combined_entities_split_by_type():
 
 def test_tripupdate_indexing_skips_unmapped_stops_and_carries_dates():
  if not STOP_IDS:
-  STOP_IDS.update(json.loads((Path(__file__).parent / 'output' / 'rail_geo.json').read_text())['stop_ids'])
+  STOP_IDS.update(json.loads((Path(__file__).parent.parent / 'output' / 'rail_geo.json').read_text())['stop_ids'])
  mapped_id = next(iter(STOP_IDS))
  entities = [
   {'trip_update': {'trip': {'trip_id': 'T1', 'route_id': 'S-C-201'},
@@ -167,3 +169,14 @@ def test_archive_rows():
   assert a.c.execute('select count(*) from alert_poll').fetchone()[0]==1
   assert a.c.execute("select ok from poll where source='alerts'").fetchone()[0]==0
   a.close()
+
+
+if __name__ == '__main__':
+ import inspect
+ class MonkeyPatch:
+  def setattr(self, obj, name, value): setattr(obj, name, value)
+  def setenv(self, name, value): os.environ[name] = value
+ for name, fn in sorted(globals().items()):
+  if name.startswith('test_'):
+   fn(MonkeyPatch()) if 'monkeypatch' in inspect.signature(fn).parameters else fn()
+ print('all feed archive tests passed')

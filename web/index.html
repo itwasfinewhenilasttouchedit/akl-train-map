@@ -1949,7 +1949,9 @@ const STATION_PTS = [];
 const trackLayer = L.layerGroup().addTo(map);
 const stopLayer  = L.layerGroup().addTo(map);
 const trainLayer = L.layerGroup().addTo(map);
+const ferryLayer = L.layerGroup().addTo(map);
 const markers = new Map();
+const ferryMarkers = new Map();
 const lines   = new Map();   // route code -> {name, colour, on, count}
 
 // ---- static geometry: rail lines + stations ----
@@ -2087,6 +2089,41 @@ function skullBadge(flag, shifted) {
     </g>`;
 }
 
+function ferryIcon(colour, bearing) {
+  const b = bearing == null ? 0 : bearing;
+  return L.divIcon({className:'ferry', iconSize:[32,32], iconAnchor:[16,16],
+    html:`<svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+      <g transform="rotate(${b.toFixed(0)} 16 16)">
+        <path d="M6 18h20l-3 6H9zM11 12h10v6H11zM14 8h4v4h-4z"
+              fill="${colour}" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>
+        <path d="M8 27c3 2 5-2 8 0s5-2 8 0" fill="none" stroke="${colour}" stroke-width="1.8"/>
+      </g></svg>`});
+}
+
+function ferryPopup(f) {
+  return `<div class="pop"><b>${esc(f.vessel || 'Ferry')}</b><br>
+    <small>${esc(f.route || 'Ferry route')}${f.dest ? ` · to ${esc(f.dest)}` : ''}</small><br>
+    <small>${f.fix_age_s != null ? 'fix '+f.fix_age_s+'s ago' : 'live position'}</small></div>`;
+}
+
+function renderFerries(ferries) {
+  const seen = new Set();
+  for (const f of (ferries || [])) {
+    if (f.lat == null || f.lon == null || !f.id) continue;
+    seen.add(f.id);
+    const popup = ferryPopup(f);
+    let m = ferryMarkers.get(f.id);
+    if (m) { m.setLatLng([f.lat, f.lon]); m.setIcon(ferryIcon(f.colour || '#2a8cc8', f.bearing)); m.getPopup().setContent(popup); }
+    else { m = L.marker([f.lat, f.lon], {icon:ferryIcon(f.colour || '#2a8cc8', f.bearing), zIndexOffset:350}).bindPopup(popup);
+           ferryMarkers.set(f.id, m); ferryLayer.addLayer(m); }
+    m._t = f;
+  }
+  for (const [id,m] of ferryMarkers)
+    if (!seen.has(id)) { ferryLayer.removeLayer(m); ferryMarkers.delete(id); }
+  if (SHOW_FERRIES) { if (!map.hasLayer(ferryLayer)) map.addLayer(ferryLayer); }
+  else if (map.hasLayer(ferryLayer)) map.removeLayer(ferryLayer);
+}
+
 function icon(colour, bearing, oos, moving, flag, cars = 3) {
   const b = (bearing == null ? 0 : bearing);
   const badge = warnBadge(flag) + skullBadge(flag, hasFault(flag));
@@ -2127,8 +2164,11 @@ function renderLegend() {
   el.innerHTML = rows.map(([code,v]) =>
     `<label><input type="checkbox" data-code="${esc(code)}" ${v.on?'checked':''}>
       <span class="swatch" style="background:${esc(v.colour)}"></span>
-      <span>${esc(v.name)}</span><span class="n">${v.count}</span></label>`).join('');
-  el.querySelectorAll('input').forEach(i => i.onchange = () => {
+      <span>${esc(v.name)}</span><span class="n">${v.count}</span></label>`).join('') +
+    `<label><input type="checkbox" data-ferries="1" ${SHOW_FERRIES?'checked':''}>
+      <span class="swatch" style="background:#2a8cc8"></span>
+      <span>Ferries</span><span class="n">${FERRY_COUNT}</span></label>`;
+  el.querySelectorAll('input[data-code]').forEach(i => i.onchange = () => {
     const code = i.dataset.code;
     lines.get(code).on = i.checked;
     // Remember the stabled-stock choice across visits; line filters stay
@@ -2139,6 +2179,12 @@ function renderLegend() {
     }
     applyFilter();
   });
+  const ferryToggle = el.querySelector('input[data-ferries]');
+  if (ferryToggle) ferryToggle.onchange = () => {
+    SHOW_FERRIES = ferryToggle.checked;
+    localStorage.setItem('showFerries', SHOW_FERRIES ? '1' : '0');
+    renderFerries(LAST_FERRIES);
+  };
 }
 
 function applyFilter() {
@@ -2167,6 +2213,11 @@ let FB = {};            // set number -> {n, worst, last, top_category_label}
 // question for enthusiasts and for our own feedback triage.
 // Opt-in is remembered; the default for a first-time visitor is hidden.
 let SHOW_OOS = localStorage.getItem('showOos') === '1';
+// Off by default: rail remains the map's primary task and the compact ferry
+// layer is opt-in, remembered for people who want harbour traffic.
+let SHOW_FERRIES = localStorage.getItem('showFerries') === '1';
+let FERRY_COUNT = 0;
+let LAST_FERRIES = [];
 let LAST_TRAINS = [];   // most recent /api/trains payload, so the arrivals list
                         // can be re-rendered when the feedback summary lands
 let META = null;        // categories/severities, fetched once from the server
@@ -3235,6 +3286,9 @@ async function tick() {
   for (const [id,m] of markers)
     if (!seen.has(id)) { trainLayer.removeLayer(m); markers.delete(id); }
 
+  LAST_FERRIES = d.ferries || [];
+  FERRY_COUNT = LAST_FERRIES.length;
+  renderFerries(LAST_FERRIES);
   renderLegend(); applyFilter();
 
   LAST_TRAINS = d.trains || [];
