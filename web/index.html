@@ -2095,8 +2095,48 @@ function skullBadge(flag, shifted) {
     </g>`;
 }
 
+// Build the one-pixel light rim from the actual occupied pixels, not SVG
+// strokes: all edges remain on the integer grid even at sharp corners.
+function pixelGlyph(rows, colour, x, y) {
+  const cells = new Set();
+  rows.forEach((row, dy) => [...row].forEach((v, dx) => {
+    if (v === '#') cells.add(`${x + dx},${y + dy}`);
+  }));
+  const rim = new Set();
+  for (const cell of cells) {
+    const [cx, cy] = cell.split(',').map(Number);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const neighbour = `${cx + dx},${cy + dy}`;
+      if (!cells.has(neighbour)) rim.add(neighbour);
+    }
+  }
+  const rects = (set, fill) => `<g fill="${fill}">${[...set].map(cell => {
+    const [cx, cy] = cell.split(',');
+    return `<rect x="${cx}" y="${cy}" width="1" height="1"/>`;
+  }).join('')}</g>`;
+  return rects(rim, '#fff') + rects(cells, colour);
+}
+
+// Snap to quarter turns so every rectangle stays crisp. A nose pixel offset
+// toward the next quadrant preserves the intermediate 45-degree heading cue.
+function pixelHeading(bearing) {
+  const eighth = ((Math.round((bearing || 0) / 45) % 8) + 8) % 8;
+  return { turn: Math.floor((eighth + 1) / 2) % 4 * 90,
+           nose: eighth % 2 ? -1 : 0 };
+}
+
 function ferryIcon(colour, bearing) {
   const b = bearing == null ? 0 : bearing;
+  if (document.body.classList.contains('pixel')) {
+    const h = pixelHeading(b);
+    const boat = pixelGlyph(['....##....','...####...','..######..','..######..',
+      '.########.','.########.','##########','##########',
+      '.########.','..######..'], colour, 11, 11)
+      + `<rect x="14" y="14" width="4" height="2" fill="#fff"/>`
+      + (h.nose ? pixelGlyph(['#'], colour, 14, 10) : '');
+    return L.divIcon({className:'ferry', iconSize:[32,32], iconAnchor:[16,16],
+      html:`<svg width="32" height="32" viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true"><g transform="rotate(${h.turn} 16 16)">${boat}</g></svg>`});
+  }
   return L.divIcon({className:'ferry', iconSize:[32,32], iconAnchor:[16,16],
     html:`<svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
       <g transform="rotate(${b.toFixed(0)} 16 16)">
@@ -2180,6 +2220,24 @@ function icon(colour, bearing, oos, moving, flag, cars = 3) {
   const badge = warnBadge(flag) + skullBadge(flag, hasFault(flag));
   const cls = 'train' + (hasFault(flag) ? ' flagged' : '')
             + (flag && flag.n_people > 0 ? ' rowdy' : '');
+  if (document.body.classList.contains('pixel')) {
+    const h = pixelHeading(b);
+    if (oos) {
+      const tick = moving && bearing != null
+        ? `<g transform="rotate(${h.turn} 12 12)">${pixelGlyph(['#','#','#'], colour, 12 + h.nose, 4)}</g>` : '';
+      const unit = pixelGlyph(['#########','#.......#','#.......#','#.......#',
+        '#.......#','#.......#','#.......#','#.......#','#########'], colour, 8, 8);
+      return L.divIcon({className:cls, iconSize:[32,32], iconAnchor:[12,12],
+        html:`<svg width="32" height="32" viewBox="0 0 32 32" shape-rendering="crispEdges">${tick}${unit}${badge}</svg>`});
+    }
+    const rows = ['....##....','...####...','..######..','.########.',
+      '##########','##########','##########','##########','###....###'];
+    const lead = pixelGlyph(rows, colour, 7, 5)
+      + (h.nose ? pixelGlyph(['#'], colour, 10, 4) : '');
+    const rear = cars >= 6 ? `<g class="car2" transform="translate(0 7)">${pixelGlyph(rows, colour, 7, 5)}</g>` : '';
+    return L.divIcon({className:cls, iconSize:[40,40], iconAnchor:[20,20],
+      html:`<svg width="40" height="40" viewBox="-8 -8 40 40" shape-rendering="crispEdges"><g transform="rotate(${h.turn} 12 12)">${lead}${rear}</g>${badge}</svg>`});
+  }
   if (oos) {
     const tick = (moving && bearing != null)
       ? `<g transform="rotate(${b.toFixed(0)} 12 12)">
@@ -4227,6 +4285,13 @@ document.addEventListener('click', (e) => {
     // refreshFlags() re-runs popupFor() -> trainDiagram() on every open popup,
     // which re-reads body.pixel and redraws the carriages in the new variant.
     try { refreshFlags(); } catch (e) {}
+    // Ferry icons, like train icons, are inline theme-specific SVGs.
+    try {
+      for (const m of ferryMarkers.values()) {
+        const f = m._t;
+        if (f) m.setIcon(ferryIcon(f.colour || '#2a8cc8', f.bearing));
+      }
+    } catch (e) {}
     if (persist) {
       // Private-mode browsers throw on setItem; the skin must not take the
       // page down with it.
