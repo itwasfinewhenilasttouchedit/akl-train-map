@@ -63,6 +63,9 @@ than admitting the end is unknown.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
+
+LOG = logging.getLogger(__name__)
 
 CARS_PER_UNIT = 3
 MAX_MEMBERS = 2
@@ -295,8 +298,9 @@ def annotate(d: dict, couples: dict, set_number) -> dict:
         # failed). Every vehicle is its own train, so the count must not be
         # skipped -- returning early without counting was how a stale vehicle
         # figure survived.
+        _clear_orphan_trailing(trains, set_number)
+        publish(d, set_number, strict=False)
         recount(d)
-        publish(d, set_number)
         return counters
 
     by_set: dict[str, dict] = {}
@@ -323,7 +327,11 @@ def annotate(d: dict, couples: dict, set_number) -> dict:
             t["order_source"] = pair["order_source"]
 
         partner = by_set.get(str(pair.get("partner") or ""))
-        if not partner or t.get("in_service") or not partner.get("in_service"):
+        partner_pair = couples.get(str(pair.get("partner") or "")) or {}
+        if (not partner or partner is t or pair.get("consist") == 3
+                or partner_pair.get("consist") == 3
+                or str(partner_pair.get("partner")) != str(sn)
+                or t.get("in_service") or not partner.get("in_service")):
             continue
         # This half has no trip but its partner is working a service: it is the
         # other end of that train, not stabled stock.
@@ -341,6 +349,12 @@ def annotate(d: dict, couples: dict, set_number) -> dict:
     # 2026-11-23), so "has no trip" is not "is behind".
     regeom = 0
     for half, partner in pairs:
+        # A later AT annotation may have declared either set a solo 3-car or
+        # changed its partner after the rescue pass assembled this pair.
+        if (half.get("consist") == 3 or partner.get("consist") == 3
+                or str(half.get("partner_set")) != str(set_number(partner.get("unit")))
+                or str(partner.get("partner_set")) != str(set_number(half.get("unit")))):
+            continue
         hp, pp = half.get("consist_position"), partner.get("consist_position")
         front = None
         if hp == "front" or pp == "rear":
@@ -372,10 +386,26 @@ def annotate(d: dict, couples: dict, set_number) -> dict:
 
     # Must run after the annotation above, because they key off `trailing_half`
     # and `consist_position`, both of which the geometry pass may have changed.
+    _clear_orphan_trailing(trains, set_number)
+    publish(d, set_number, strict=False)
     recount(d)
-    publish(d, set_number)
     counters["rescued"], counters["regeom"] = rescued, regeom
     return counters
+
+
+def _clear_orphan_trailing(trains: list[dict], set_number) -> None:
+    """Never hide a set without a live, drawn coupled partner."""
+    by_set = {str(set_number(t.get("unit"))): t for t in trains
+              if set_number(t.get("unit")) is not None}
+    for t in trains:
+        if not t.get("trailing_half"):
+            continue
+        partner = by_set.get(str(t.get("partner_set")))
+        if (t.get("consist") == 3 or not partner or partner is t
+                or partner.get("consist") == 3 or partner.get("trailing_half")
+                or str(partner.get("partner_set")) != str(set_number(t.get("unit")))):
+            t["trailing_half"] = False
+            t.pop("trailing_source", None)
 
 
 def is_drawn(t: dict) -> bool:
@@ -405,7 +435,7 @@ def is_in_service(t: dict) -> bool:
     return is_drawn(t) and t.get("in_service") is not False
 
 
-def publish(d: dict, set_number) -> list[dict]:
+def publish(d: dict, set_number, *, strict: bool = True) -> list[dict]:
     """Build `d["services"]` from the annotated payload.
 
     Runs AFTER `annotate()`, deliberately: annotate has already applied the
@@ -455,7 +485,8 @@ def publish(d: dict, set_number) -> list[dict]:
         partner_set = t.get("partner_set")
         if partner_set not in (None, ""):
             partner = by_set.get(int(partner_set))
-            if partner is not None and int(partner_set) != sn:
+            if (partner is not None and int(partner_set) != sn
+                    and t.get("consist") != 3 and partner.get("consist") != 3):
                 group.append(partner)
         for g in group:
             gs = set_number(g.get("unit"))
@@ -474,9 +505,14 @@ def publish(d: dict, set_number) -> list[dict]:
         if not leads:
             # Both halves trailing is impossible by construction; if it ever
             # happens the train would silently vanish from the map, so say so.
-            raise ModelError(
-                "no member of a service is drawn: "
-                f"{[set_number(g.get('unit')) for g in group]}")
+            message = ("no member of a service is drawn: "
+                       f"{[set_number(g.get('unit')) for g in group]}")
+            if strict:
+                raise ModelError(message)
+            LOG.error("%s; drawing first member as fallback", message)
+            group[0]["trailing_half"] = False
+            group[0].pop("trailing_source", None)
+            leads = [group[0]]
 
         if len(leads) > 1:
             # BOTH halves drawn: a physically coupled pair with no trip on
