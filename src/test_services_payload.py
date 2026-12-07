@@ -196,6 +196,68 @@ def main():
     ck(service.is_drawn({"trailing_half": True}) is False,
        "a trailing half is NOT drawn")
 
+    # A stale one-way coupling can rescue set 900 before AT's later solo
+    # annotation for 1127; geometry must not hide that solo trip-bearing set.
+    stale = {"trains": [{"id": "900", "unit": "AMP 900", "in_service": False},
+                        {"id": "1127", "unit": "AMP 1127", "in_service": True}]}
+    service.annotate(stale, {
+        "900": {"partner": "1127", "consist": 6, "position": "front"},
+        "1127": {"partner": None, "consist": 3, "position": None},
+    }, feedback.set_number)
+    ck(service.is_drawn(stale["trains"][1]),
+       "stale one-way coupling cannot make a solo 3-car a geometry tail")
+    ck({s["lead_id"] for s in stale["services"]} == {"900", "1127"},
+       "stale coupling does not hide either solo marker")
+
+    # Publish remains strict for invariant checks, but isolates bad groups in
+    # production mode and continues with unrelated services.
+    bad = {"trains": [{"id": "bad", "unit": "AMP 800", "trailing_half": True},
+                      {"id": "ok", "unit": "AMP 801"}]}
+    try:
+        service.publish(bad, feedback.set_number)
+    except service.ModelError:
+        ck(True, "strict publish rejects undrawn service")
+    else:
+        ck(False, "strict publish rejects undrawn service")
+    service.publish(bad, feedback.set_number, strict=False)
+    ck({s["lead_id"] for s in bad["services"]} == {"bad", "ok"}
+       and service.is_drawn(bad["trains"][0]),
+       "tolerant publish repairs only bad service")
+
+    # Exercise the actual poll sequence, including history recording.
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    import server
+
+    async def incident_poll():
+        fresh = {"ts": 1700000000, "count": 2, "poll_ms": 1, "trains": [
+            {"id": "1127", "unit": "AMP 1127", "in_service": True,
+             "consist": 3, "consist_source": "at", "partner_set": None,
+             "consist_position": None, "trailing_half": True,
+             "trailing_source": "geometry", "lat": -36.85, "lon": 174.76},
+            {"id": "701", "unit": "AMP 701", "in_service": True,
+             "lat": -36.86, "lon": 174.77}]}
+        server._POSITION_HISTORY.clear()
+        server.STATE["data"] = None
+        with patch.object(server, "LIVE_FEED", True), \
+             patch.object(server.live, "collect", AsyncMock(return_value=fresh)), \
+             patch.object(server, "_consist_map", return_value={}), \
+             patch.object(server, "_save_cache"), \
+             patch.object(server.archive, "get", return_value=None), \
+             patch.object(server.asyncio, "sleep", side_effect=asyncio.CancelledError):
+            try:
+                await server.poller()
+            except asyncio.CancelledError:
+                pass
+        ck(server.STATE["error"] is None, "incident poll succeeds", str(server.STATE["error"]))
+        ck(service.is_drawn(fresh["trains"][0]), "solo geometry tail draws")
+        ck({s["lead_id"] for s in fresh.get("services", [])} == {"1127", "701"},
+           "incident poll publishes both services", str(fresh.get("services")))
+        ck({1127, 701} <= set(server._POSITION_HISTORY),
+           "incident poll records both sets in history", str(server._POSITION_HISTORY))
+
+    asyncio.run(incident_poll())
+
     print(f"\n==== {PASS} passed, {FAIL} failed ====")
     return 1 if FAIL else 0
 
