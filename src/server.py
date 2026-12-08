@@ -786,6 +786,22 @@ _FLEET_MAX_ACCURACY_M = float(os.environ.get("FLEET_MAX_ACCURACY_M", "50"))
 _FLEET_MAX_DISTANCE_M = float(os.environ.get("FLEET_MAX_DISTANCE_M", "75"))
 _FLEET_MIN_RIDE_S = 45
 _FLEET_MAX_SAMPLE_GAP_S = 15
+# Ride matcher tolerances (2026-12-08, Matt: "focus more on making it work than
+# preventing cheating"). The rider picks the train from the candidate list, so
+# a generous matcher that sometimes offers two trains beats one that silently
+# rejects a real ride. See docs/ride_verification.md.
+_MATCH_BASE_M = 150.0          # covered sample hit: base + phone accuracy + slack
+_MATCH_RATIO = 0.6             # share of COVERED samples that must hit
+_MATCH_EXTRA_CAP_M = 500.0     # cap on the dead-reckoning slack
+_MATCH_SPEED_FLOOR_MPS = 15.0  # slack speed once >10 s from the fix (a stationary
+                               # fix says nothing about how fast it pulled away)
+_MATCH_COVER_MARGIN_S = 10.0   # a sample is "covered" up to newest fix + this
+_MATCH_MIN_COVERED = 5         # covered samples needed to judge on coverage alone
+_MATCH_MIN_COVERED_SPAN_S = 8.0
+_MATCH_UNCOVERED_BASE_M = 300.0  # uncovered sample only has to not contradict
+_MATCH_UNCOVERED_RATIO = 0.6
+_MATCH_ANCHOR_M = 500.0        # few covered: newest fix near the phone's start
+_MATCH_ANCHOR_HEADING = 60.0
 _POSITION_HISTORY: dict[int, list[dict]] = {}
 _RIDE_TOKENS: dict[str, dict] = {}
 
@@ -1023,55 +1039,157 @@ def _interpolate(hist: list[dict], ts: float) -> dict | None:
     return None
 
 
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    dy = (lat2 - lat1) * 111_320.0
+    dx = (lon2 - lon1) * 111_320.0 * math.cos(math.radians(lat1))
+    return math.degrees(math.atan2(dx, dy)) % 360.0
+
+
+def _train_heading(hist: list[dict]) -> float | None:
+    """Direction of travel from this set's OWN recent fixes, newest first.
+
+    A stationary AT fix reports bearing 0 (north) and speed 0, so its bearing is
+    meaningless; use the last moving fix, else the last real displacement.
+    """
+    for p in reversed(hist):
+        try:
+            speed = float(p.get("speed_kmh")); bearing = float(p.get("bearing"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if _finite_gps_values(speed, bearing) and speed >= 7.2:
+            return bearing % 360.0
+    for a, b in zip(reversed(hist[:-1]), reversed(hist[1:])):
+        if _distance_m(a["lat"], a["lon"], b["lat"], b["lon"]) >= 20:
+            return _bearing_deg(a["lat"], a["lon"], b["lat"], b["lon"])
+    return None
+
+
+def _phone_heading(samples: list[dict]) -> float:
+    """Direction from the first sample to the first one 100 m away (else the last)."""
+    a = samples[0]
+    b = next((s for s in samples if _distance_m(a["lat"], a["lon"], s["lat"], s["lon"]) >= 100), samples[-1])
+    return _bearing_deg(a["lat"], a["lon"], b["lat"], b["lon"])
+
+
+def _slack_m(p: dict) -> float:
+    """Extra tolerance for a dead-reckoned feed position.
+
+    Past 10 s of extrapolation the speed is floored: a train sitting at a
+    platform reports speed 0, then pulls away while the feed is still catching
+    up, so a zero-speed projection must not mean zero tolerance.
+    """
+    extrap = p.get("_extrapolated_s", 0.0) or 0.0
+    speed = p.get("_speed_mps", 0.0) or 0.0
+    if extrap > 10:
+        speed = max(speed, _MATCH_SPEED_FLOOR_MPS)
+    return min(_MATCH_EXTRA_CAP_M, 0.15 * extrap * speed)
+
+
+def _match_set(samples: list[dict], hist: list[dict]) -> dict:
+    """Judge one set's OWN history against the phone track, by covered time.
+
+    A sample is *covered* when its timestamp lies inside this set's feed
+    history (oldest fix - margin .. newest fix + margin). Only covered samples
+    are scored for the hit ratio. AT fixes trail the phone by 15-35 s, so the
+    newest samples are usually *uncovered*: they are dead-reckoned and only have
+    to not contradict the projection (a generous radius); they are never hits
+    the ride needs. Returns a dict with ``basis`` in
+    {"covered", "anchor", "lagging", "miss"}.
+    """
+    hist = sorted(hist, key=lambda x: x["feed_ts"])
+    lo = hist[0]["feed_ts"] - _MATCH_COVER_MARGIN_S
+    hi = hist[-1]["feed_ts"] + _MATCH_COVER_MARGIN_S
+    hits = 0; covered = []; distances = []; unc_n = 0; unc_ok = 0
+    for s in samples:
+        p = _interpolate(hist, s["timestamp"])
+        if lo <= s["timestamp"] <= hi:
+            covered.append(s["timestamp"])
+            if p is None:
+                continue
+            d = _distance_m(s["lat"], s["lon"], p["lat"], p["lon"])
+            distances.append(d)
+            hits += d <= _MATCH_BASE_M + s["accuracy"] + _slack_m(p)
+        elif p is not None:
+            # Beyond 90 s of dead reckoning there is no projection: no evidence
+            # either way, so the sample is neither a hit nor a contradiction.
+            unc_n += 1
+            d = _distance_m(s["lat"], s["lon"], p["lat"], p["lon"])
+            extrap = p.get("_extrapolated_s", 0.0) or 0.0
+            reach = min(_MATCH_EXTRA_CAP_M, 0.5 * extrap * max(p.get("_speed_mps", 0.0) or 0.0, _MATCH_SPEED_FLOOR_MPS))
+            unc_ok += d <= _MATCH_UNCOVERED_BASE_M + s["accuracy"] + reach
+    n_cov = len(covered)
+    ratio = hits / n_cov if n_cov else 0.0
+    mean = sum(distances) / len(distances) if distances else float("inf")
+    consistent = unc_n == 0 or unc_ok / unc_n >= _MATCH_UNCOVERED_RATIO
+    out = {"ratio": ratio, "mean": mean, "covered": n_cov, "hits": hits}
+    if not consistent:
+        return {**out, "basis": "miss"}
+    if n_cov >= _MATCH_MIN_COVERED and covered[-1] - covered[0] >= _MATCH_MIN_COVERED_SPAN_S:
+        return {**out, "basis": "covered" if ratio >= _MATCH_RATIO else "miss"}
+    # Too little feed evidence overlaps the ride yet. Whatever IS covered must
+    # still agree; then the newest fix must sit near where the phone started and
+    # the train must be heading the same way.
+    if n_cov and ratio < _MATCH_RATIO:
+        return {**out, "basis": "miss"}
+    last = hist[-1]
+    anchor = min(_distance_m(s["lat"], s["lon"], last["lat"], last["lon"]) for s in samples[:5])
+    heading = _train_heading(hist)
+    out["anchor_m"] = anchor
+    if anchor <= _MATCH_ANCHOR_M and heading is not None \
+            and _bearing_diff(heading, _phone_heading(samples)) <= _MATCH_ANCHOR_HEADING:
+        return {**out, "basis": "anchor", "mean": anchor if not distances else mean}
+    # Near the phone but not provable yet: more feed polls will settle it.
+    return {**out, "basis": "lagging" if anchor <= 2 * _MATCH_ANCHOR_M else "miss"}
+
+
 def _match(samples: list[dict], restricted: int | None = None) -> tuple[str, list[dict]]:
     span = samples[-1]["timestamp"] - samples[0]["timestamp"]
     if span < 15: return "too_short", []
     if any(b["timestamp"]-a["timestamp"] > 15 for a,b in zip(samples, samples[1:])): return "gaps", []
     if sorted(s["accuracy"] for s in samples)[len(samples)//2] > 50: return "poor_accuracy", []
     net = _distance_m(samples[0]["lat"], samples[0]["lon"], samples[-1]["lat"], samples[-1]["lon"])
-    if net < 100: return "not_moving", []
+    # 50 m (was 100 m): a train pulling out of a platform covers only ~60 m in
+    # its first 20 s, and that is exactly when riders start matching. Never
+    # below twice the median GPS accuracy, so jitter alone is not movement.
+    if net < max(50.0, 2 * sorted(s["accuracy"] for s in samples)[len(samples)//2]): return "not_moving", []
     if not _POSITION_HISTORY: return "no_live_data", []
-    candidates = []
+    candidates = []; lagging = False
     for sn, hist in _POSITION_HISTORY.items():
         if restricted is not None and sn != restricted: continue
-        if not any(samples[0]["timestamp"] - 60 <= p["feed_ts"] <= samples[-1]["timestamp"] + 60 for p in hist):
+        if not any(samples[0]["timestamp"] - 90 <= p["feed_ts"] <= samples[-1]["timestamp"] + 60 for p in hist):
             continue
-        hits = 0; distances = []
-        for s in samples:
-            p = _interpolate(hist, s["timestamp"])
-            if p is not None:
-                d = _distance_m(s["lat"], s["lon"], p["lat"], p["lon"])
-                distances.append(d)
-                extra = min(250.0, 0.15 * p.get("_extrapolated_s", 0.0) * p.get("_speed_mps", 0.0))
-                hits += d <= 75 + s["accuracy"] + extra
-        ratio = hits / len(samples)
-        if ratio >= .8:
-            mean_distance = sum(distances) / len(distances) if distances else float("inf")
-            if span < 30 and not (mean_distance < 60 and hits >= 6):
-                continue
-            p = hist[-1]
+        m = _match_set(samples, hist)
+        lagging = lagging or m["basis"] == "lagging"
+        if m["basis"] in {"covered", "anchor"}:
+            ratio = m["ratio"]; mean_distance = m["mean"]
+            p = max(hist, key=lambda x: x["feed_ts"])
             consist = p.get("consist", [sn])
             units = p.get("units", [])
             label = next((units[i] for i, x in enumerate(consist) if x == sn and i < len(units)), None)
             candidates.append({"set_no": sn, "unit_label": label or f"AMP {sn}", "line": p.get("line"),
                                "destination": p.get("destination"), "coupled_with": [x for x in consist if x != sn],
-                               "match": {"ratio": round(ratio, 2)}, "_mean": mean_distance,
+                               "match": {"ratio": round(ratio, 2), "basis": m["basis"], "covered": m["covered"]},
+                               "_mean": mean_distance, "_strong": m["basis"] == "covered",
                                "_order": consist.index(sn) if sn in consist else 0, "_group": tuple(consist)})
-    if not candidates: return "no_train_nearby", []
+    if not candidates: return ("awaiting_feed" if lagging else "no_train_nearby"), []
     groups = {}
     for candidate in candidates:
         groups.setdefault(candidate["_group"], []).append(candidate)
     ordered = []
-    for group in sorted(groups.values(), key=lambda g: (-g[0]["match"]["ratio"], g[0]["_mean"])):
+    # Judged-on-coverage first, then best ratio, then mean distance (tie-break).
+    for group in sorted(groups.values(), key=lambda g: (not g[0]["_strong"], -g[0]["match"]["ratio"], g[0]["_mean"])):
         ordered.extend(sorted(group, key=lambda x: x["_order"]))
     for candidate in ordered:
-        candidate.pop("_mean", None); candidate.pop("_order", None); candidate.pop("_group", None)
+        for k in ("_mean", "_order", "_group", "_strong"):
+            candidate.pop(k, None)
     return "ok", ordered
 
 
 _REASONS = {"too_short":"ride must cover at least 45 seconds", "gaps":"location samples have gaps over 15 seconds",
  "poor_accuracy":"GPS accuracy is too poor", "not_moving":"the track does not show enough movement",
- "no_train_nearby":"no live train matches this track", "no_live_data":"live train data is unavailable"}
+ "no_train_nearby":"no live train matches this track", "no_live_data":"live train data is unavailable",
+ "awaiting_feed":"live train data has not caught up with this ride yet — try again in a minute"}
+_PROBE_MESSAGE = "Matching to live train data — can take up to a minute. Keep this screen open."
 
 
 async def _verify(request: Request, restricted: int | None = None) -> JSONResponse:
@@ -1089,8 +1207,8 @@ async def _verify(request: Request, restricted: int | None = None) -> JSONRespon
         return JSONResponse({"ok":False,"reason":reason,"message":_REASONS.get(reason, "invalid location samples")}, status_code=400)
     reason, candidates = _match(samples, restricted)
     if reason != "ok":
-        if not final and reason in {"too_short", "not_moving", "no_train_nearby"}:
-            return JSONResponse({"ok":False,"reason":"need_more","underlying":reason,"message":"keep moving — usually 15–30 seconds"})
+        if not final and reason in {"too_short", "not_moving", "no_train_nearby", "awaiting_feed", "no_live_data"}:
+            return JSONResponse({"ok":False,"reason":"need_more","underlying":reason,"message":_PROBE_MESSAGE})
         return JSONResponse({"ok":False,"reason":reason,"message":_REASONS[reason]}, status_code=400)
     raw = secrets.token_urlsafe(32)
     _RIDE_TOKENS[auth._hash(raw)] = {"user_id": user["id"], "sets": {x["set_no"] for x in candidates}, "start": samples[0]["timestamp"], "end": samples[-1]["timestamp"], "expires": time.time()+600, "samples": len(samples), "max_accuracy": max(s["accuracy"] for s in samples)}

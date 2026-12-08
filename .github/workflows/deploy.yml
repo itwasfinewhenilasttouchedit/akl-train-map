@@ -136,6 +136,9 @@ jobs:
           python src/test_auth_fleet.py
           python src/test_auth_smtp.py
           python src/test_ride_match.py
+          # Replays the real AMP 593 ride (archive rows 2026-12-08 07:10-07:20Z)
+          # with AT fixes 30+ s behind the phone, starting from a speed-0 fix.
+          python src/test_ride_replay.py
           # Every GET route must also answer HEAD. FastAPI's @app.get does not
           # add HEAD (Starlette's own Route does), and a crawler HEADing
           # /sitemap.xml got a 405 in production while GET returned 200.
