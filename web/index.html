@@ -1682,6 +1682,13 @@ const STATION_GLYPH =
   '<path fill="currentColor" d="M2 11h12v2H2zM7 3h2v8H7z"/>' +
   '<path fill="currentColor" d="M4 5h8v1H4zM4 7h8v1H4z"/>' +
   '</svg>';
+// Side-on boat: cabin, hull, waterline.
+const FERRY_GLYPH =
+  '<svg viewBox="0 0 16 16" width="16" height="16" shape-rendering="crispEdges">' +
+  '<path fill="currentColor" d="M7 3h2v2H7zM5 5h6v3H5zM1 8h14v1h-1v2h-1v1H3v-1H2V9H1z"/>' +
+  '<path fill="#0d1117" d="M6 6h1v1H6zM9 6h1v1H9z"/>' +
+  '<path fill="currentColor" d="M1 14h3v1H1zM6 14h4v1H6zM12 14h3v1h-3z"/>' +
+  '</svg>';
 
 function stationNear(clientX, clientY, maxPx) {
   const mr = document.getElementById('map').getBoundingClientRect();
@@ -1726,6 +1733,32 @@ function hitsAt(clientX, clientY, pad) {
     if (d <= pad) out.push({ kind: 'train', train: m._t, marker: m, d });
   }
 
+  // Ferries and ferry terminals follow exactly the same rules as trains and
+  // stations (vessel = icon box, terminal = distance to the dot), but only
+  // while the ferry layer is actually on the map: with ferries off nothing
+  // here can add a hit, so rail behaviour is unchanged. No precedence
+  // between kinds -- two or more hits always go to the chooser.
+  if (map.hasLayer(ferryLayer)) {
+    for (const [, m] of ferryMarkers) {
+      if (!m || !m._t) continue;
+      const el = m.getElement();
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width) continue;
+      const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+      const inside = clientX >= r.left && clientX <= r.right &&
+                     clientY >= r.top && clientY <= r.bottom;
+      const d = inside ? 0 : Math.hypot(cx - clientX, cy - clientY);
+      if (d <= pad) out.push({ kind: 'ferry', ferry: m._t, marker: m, d });
+    }
+  }
+  if (map.hasLayer(ferryTermLayer)) {
+    for (const t of TERMINAL_PTS) {
+      const d = p.distanceTo(map.latLngToContainerPoint(t.ll));
+      if (d <= pad) out.push({ kind: 'terminal', name: t.name, d });
+    }
+  }
+
   out.sort((a, b) => a.d - b.d);
   return out;
 }
@@ -1733,6 +1766,8 @@ function hitsAt(clientX, clientY, pad) {
 function selectHit(h) {
   closeChooser();
   if (h.kind === 'station') { openBoard(h.name); return; }
+  if (h.kind === 'terminal') { openBoard(h.name, 'ferry'); return; }
+  // Trains and ferries: centre on the vessel and open its popup.
   const m = h.marker;
   if (m) { map.setView(m.getLatLng(), Math.max(map.getZoom(), 14)); m.openPopup(); }
 }
@@ -1760,6 +1795,25 @@ function openChooser(hits, x, y) {
         <span class="pickico" aria-hidden="true">${STATION_GLYPH}</span>
         <span class="picktxt"><b>${esc(h.name)}</b>
         <span class="picksub">Station &middot; next departures</span></span>
+      </button>`;
+    }
+    if (h.kind === 'terminal') {
+      return `<button class="pickrow" data-i="${i}">
+        <span class="pickico" aria-hidden="true" style="color:#2a8cc8">${STATION_GLYPH}</span>
+        <span class="picktxt"><b>${esc(h.name)}</b>
+        <span class="picksub">Ferry terminal &middot; next departures</span></span>
+      </button>`;
+    }
+    if (h.kind === 'ferry') {
+      const f = h.ferry;
+      const sub = [f.route ? esc(f.route) : 'Ferry',
+                   f.dest ? `to ${esc(f.dest)}` : ''].filter(Boolean)
+                  .join(' &middot; ');
+      return `<button class="pickrow" data-i="${i}">
+        <span class="pickico" aria-hidden="true"
+              style="color:${esc(f.colour || '#2a8cc8')}">${FERRY_GLYPH}</span>
+        <span class="picktxt"><b>${esc(f.vessel || 'Ferry')}</b>
+        <span class="picksub">${sub}</span></span>
       </button>`;
     }
     const t = h.train;
@@ -1946,6 +2000,8 @@ window.setBasemap = setBasemap;
 
 // Station positions for the click fallback below.
 const STATION_PTS = [];
+// Ferry terminal positions, filled by drawFerryGeo(); read by hitsAt().
+const TERMINAL_PTS = [];
 const trackLayer = L.layerGroup().addTo(map);
 const stopLayer  = L.layerGroup().addTo(map);
 const trainLayer = L.layerGroup().addTo(map);
@@ -2152,15 +2208,17 @@ function ferryPopup(f) {
     <small>${f.fix_age_s != null ? 'fix '+f.fix_age_s+'s ago' : 'live position'}</small></div>`;
 }
 
-// Terminal dot click opens the SAME departures board a rail station click
-// does (openBoard(), see "station board" below) — just told to hit the ferry
-// timetable endpoint instead of AT's rail board via the 'ferry' kind flag.
+// Terminal taps open the SAME departures board a rail station tap does
+// (openBoard(), see "station board" below) — told to hit the ferry
+// timetable endpoint via the 'ferry' kind flag. The tap itself is resolved
+// by the map's capture-phase hitsAt() handler (20 px pad, chooser on
+// overlap), NOT by a click on this 10 px dot: any tap on the dot is inside
+// that pad, so a native click handler here would only double-open.
 function ferryTerminalMarker(code, t) {
   const m = L.circleMarker([t.lat, t.lon], {
     radius: 5, color: '#fff', weight: 1.6,
     fillColor: '#2a8cc8', fillOpacity: 1 });
   m.bindTooltip(esc(t.name), { direction: 'top', offset: [0, -6] });
-  m.on('click', () => openBoard(t.name, 'ferry'));
   return m;
 }
 
@@ -2172,9 +2230,11 @@ function drawFerryGeo(geo) {
                          dashArray: '2 6', interactive: false })
      .addTo(ferryGeoLayer);
   }
+  TERMINAL_PTS.length = 0;
   for (const [code, t] of Object.entries(geo.terminals || {})) {
     if (t.lat == null || t.lon == null) continue;
     ferryTerminalMarker(code, t).addTo(ferryTermLayer);
+    TERMINAL_PTS.push({ name: t.name, ll: L.latLng(t.lat, t.lon) });
   }
 }
 
