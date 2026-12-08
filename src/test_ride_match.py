@@ -181,6 +181,39 @@ async def endpoint_checks():
     assert other.status_code == 400 and payload(other)["reason"] == "invalid_token"
     malformed = await server.api_ride_confirm(FakeRequest(json.JSONDecodeError("bad", "", 0), session))
     assert malformed.status_code == 400 and payload(malformed)["reason"] == "invalid_token"
+    # 2026-12-08: an unmatched probe asks for more with the probe copy; the
+    # same track submitted final is a real rejection.
+    far = [dict(x, lon=174.80) for x in samples]
+    probe = await server.api_ride_verify(FakeRequest({"samples": far, "final": False}, session))
+    assert probe.status_code == 200 and payload(probe)["reason"] == "need_more"
+    assert payload(probe)["message"] == "Matching to live train data — can take up to a minute. Keep this screen open."
+    final = await server.api_ride_verify(FakeRequest({"samples": far, "final": True}, session))
+    assert final.status_code == 400 and payload(final)["reason"] == "no_train_nearby"
 
 asyncio.run(endpoint_checks())
-print("ride matcher checks passed: 29")
+
+# 2026-12-08: a speed-0 platform fix followed by a departing phone. The newest
+# fix is stationary (AT reports bearing 0 then) and 30 s behind the phone; the
+# set must still match from its own earlier moving fixes' heading.
+server._POSITION_HISTORY.clear()
+def platform_feed(poll_ts, fix_ts, lat, speed):
+    server._record_position_history({"ts": poll_ts, "trains": [
+        {"id": "p", "unit": "AMP 777", "lat": lat, "lon": 174.76, "speed_kmh": speed,
+         "bearing": 0 if speed == 0 else 180, "fix_age_s": poll_ts - fix_ts}],
+        "services": [{"lead_id": "p", "set_nos": [777], "units": ["AMP 777"]}]})
+platform_feed(BASE, BASE - 40, -36.8480, 40)          # arriving southbound
+platform_feed(BASE + 20, BASE - 20, -36.8500, 0)      # stopped at the platform
+dep = [{"timestamp": BASE - 10 + i, "lat": -36.8500 - 0.5 * 0.9 * i * i / 111320.0, "lon": 174.76,
+        "accuracy": 10, "speed": None, "heading": None} for i in range(0, 41)]
+# Newest fix is at BASE-20 and the phone runs BASE-10..BASE+30: lead 50 s.
+reason, cands = server._match(dep)
+assert reason == "ok" and [c["set_no"] for c in cands] == [777], (reason, cands)
+assert cands[0]["match"]["basis"] == "anchor"
+# The same departure heading NORTH (wrong way) is not anchored.
+wrong = [dict(s, lat=-36.8500 + (-36.8500 - s["lat"])) for s in dep]
+assert server._match(wrong)[0] != "ok"
+# Speed floor: 20 s from a speed-0 fix gives slack, never zero.
+assert server._slack_m({"_extrapolated_s": 20.0, "_speed_mps": 0.0}) == 0.15 * 20 * 15
+assert server._slack_m({"_extrapolated_s": 5.0, "_speed_mps": 0.0}) == 0.0
+assert server._slack_m({"_extrapolated_s": 90.0, "_speed_mps": 60.0}) == 500.0
+print("ride matcher checks passed: 37")
