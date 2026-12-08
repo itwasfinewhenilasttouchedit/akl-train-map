@@ -267,20 +267,25 @@ def next_after(trip: dict, last_code: str, lat: float, lon: float, now: float, d
     return prev_code, nxt_code, due, prog
 
 
-def next_call(trip: dict, lat: float, lon: float, now: float):
+def next_call(trip: dict, lat: float, lon: float, now: float,
+              stops: dict | None = None):
     """Which station this train is heading for, and when it is due.
 
     Uses the schedule for its trip: find where the train is along the trip's
     stop list (by proximity), then the first stop at or after that point whose
     scheduled time hasn't passed. Returns (prev, next, due_ts, progress).
+
+    `stops` is the code -> {lat, lon} table the trip's calls refer to: rail
+    STOPS by default; ferries pass their pier table (FERRY_GEO["stops"]).
     """
+    STOPS_ = STOPS if stops is None else stops
     calls = trip.get("calls") or []
     if not calls:
         return None, None, None, None
 
     # Index of the nearest scheduled stop to the current position.
     def dist_to(i: int) -> float:
-        c = STOPS.get(calls[i][0])
+        c = STOPS_.get(calls[i][0])
         return haversine((lat, lon), (c["lat"], c["lon"])) if c else 1e12
 
     near = min(range(len(calls)), key=dist_to)
@@ -305,7 +310,7 @@ def next_call(trip: dict, lat: float, lon: float, now: float):
     midnight = datetime.fromtimestamp(now, NZ).replace(hour=0, minute=0, second=0, microsecond=0)
     due = midnight.timestamp() + calls[nxt_i][1]
 
-    a, b = STOPS.get(prev_code), STOPS.get(nxt_code)
+    a, b = STOPS_.get(prev_code), STOPS_.get(nxt_code)
     prog = None
     if a and b and prev_code != nxt_code:
         total = haversine((a["lat"], a["lon"]), (b["lat"], b["lon"]))
@@ -479,14 +484,167 @@ def index_cancellations(entities: list[dict]) -> dict[str, dict]:
     return out
 
 
-def ferry_positions(entities: list[dict], now: float | None = None) -> list[dict]:
+def index_ferry_updates(entities: list[dict], now: float | None = None) -> dict[str, dict]:
+    """trip_id -> {"code", "t", "delay", "observed"} for FERRY trip updates.
+
+    Separate from index_updates() because that one only knows rail stop ids
+    (STOP_IDS) and silently drops every ferry stop event. Measured on AT's
+    live feed (2026-12-08 22:05 NZDT): 16 ferry trip updates, and they are
+    NOT the rail shape —
+      - completed trips carry the ARRIVAL at their last stop, in the past,
+        with a real delay (-236 s, +124 s, +331 s);
+      - future trips carry their FIRST stop's departure, in the future, with
+        delay 0 — that is the timetable echoed back, not a measurement;
+      - CANCELED trips (schedule_relationship 3) carry delay 0, no stop event;
+      - none of the 6 vessels then on the water had an update at all.
+    So the rule: an event in the past (`observed`) is evidence of where the
+    vessel has been and how late it was; a future event is used only when its
+    delay is non-zero (an actual forecast). A future zero-delay echo and a
+    cancelled trip say nothing and are dropped — reading them as "on time"
+    would put a claim on the card that AT never made.
+    """
+    now = time.time() if now is None else now
+    stop_ids = FERRY_GEO.get("stop_ids") or {}
+    out: dict[str, dict] = {}
+    for e in entities:
+        tu = e.get("trip_update") or {}
+        trip = tu.get("trip") or {}
+        tid = trip.get("trip_id")
+        if not tid or str(trip.get("route_id") or "") not in FERRY_ROUTE_IDS:
+            continue
+        if str(trip.get("schedule_relationship") or "") == "3":     # CANCELED
+            continue
+        stu = tu.get("stop_time_update")
+        items = stu if isinstance(stu, list) else [stu] if stu else []
+        observed, forecast = None, None
+        for s in items:
+            if not isinstance(s, dict):
+                continue
+            ev = s.get("departure") or s.get("arrival") or {}
+            t = num(ev.get("time"))
+            if t is None:
+                continue
+            d = num(ev.get("delay"))
+            if d is None:
+                d = num(tu.get("delay"))
+            cand = {"code": stop_ids.get(str(s.get("stop_id") or "")), "t": t,
+                    "delay": int(d) if d is not None else None}
+            if t <= now:
+                if observed is None or t > observed["t"]:
+                    observed = {**cand, "observed": True}
+            elif d:                                   # non-zero forecast only
+                if forecast is None or t < forecast["t"]:
+                    forecast = {**cand, "observed": False}
+        best = observed or forecast
+        if best:
+            out[str(tid)] = best
+    return out
+
+
+def ferry_terminal_of(pier: str | None) -> str | None:
+    """Terminal (parent station) name for a pier stop_code, else the pier's
+    own GTFS name. Names are passed through exactly as AT publishes them; the
+    client owns shortening ("Ferry Terminal - Downtown" -> "Downtown")."""
+    if not pier:
+        return None
+    for t in (FERRY_GEO.get("terminals") or {}).values():
+        if pier in (t.get("piers") or []):
+            return t.get("name") or None
+    return ((FERRY_GEO.get("stops") or {}).get(pier) or {}).get("name") or None
+
+
+def ferry_pier_no(pier: str | None) -> str | None:
+    """Pier number from the pier's GTFS name, like rail's platform_of():
+    "Downtown Ferry Terminal Pier 11" -> "11", "Waiheke Ferry Terminal 3" ->
+    "3". A single-pier terminal's name has no number and gets None."""
+    n = ((FERRY_GEO.get("stops") or {}).get(pier or "") or {}).get("name") or ""
+    parts = n.rsplit(" ", 1)
+    return parts[1] if len(parts) == 2 and parts[1].isdigit() else None
+
+
+def ferry_trip_progress(tid: str, upd: dict | None, lat: float, lon: float,
+                        now: float) -> dict:
+    """Origin, terminus, next stop and ETA for one ferry, from the baked
+    timetable (FERRY_GEO["trips"]) plus a trip update when AT published one.
+
+    Returns ONLY the keys it can stand behind; anything unknown is absent:
+      origin/terminus  terminal names of the trip's first/last call
+      next_stop/pier   the next call, and its pier number when it has one
+      from             the stop AT reported this vessel at (observed only —
+                       the timetable alone cannot say a vessel has LEFT)
+      eta_s            seconds to the next call
+      eta_live         True when a live delay/forecast went into eta_s,
+                       False when it is the bare timetable
+      delay_s          AT's delay in seconds (absent unless AT gave one)
+    """
+    out: dict = {}
+    trip = (FERRY_GEO.get("trips") or {}).get(tid) or {}
+    calls = trip.get("calls") or []
+    if upd and upd.get("delay") is not None:
+        out["delay_s"] = upd["delay"]
+    if not calls:
+        return out
+    origin, terminus = ferry_terminal_of(calls[0][0]), ferry_terminal_of(calls[-1][0])
+    if origin:
+        out["origin"] = origin
+    if terminus:
+        out["terminus"] = terminus
+
+    midnight = datetime.fromtimestamp(now, NZ).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp()
+    codes = [c[0] for c in calls]
+    nxt_i, due, live_eta = None, None, False
+    if upd and upd.get("code") in codes:
+        i = codes.index(upd["code"])
+        if upd.get("observed"):
+            out["from"] = ferry_terminal_of(upd["code"])
+            if i + 1 >= len(calls):
+                return out                    # reached its terminus: no next stop
+            nxt_i = i + 1
+            due = midnight + calls[nxt_i][1] + (upd.get("delay") or 0)
+            live_eta = upd.get("delay") is not None
+        else:                                 # non-zero forecast for this call
+            nxt_i, due, live_eta = i, upd["t"], True
+    else:
+        _, nxt_code, due, _ = next_call(trip, lat, lon, now,
+                                        stops=FERRY_GEO.get("stops") or {})
+        if nxt_code is None:
+            return out
+        nxt_i = codes.index(nxt_code)
+        if upd and upd.get("observed") and upd.get("delay") is not None and due:
+            # AT reported a delay at a stop we cannot place on this trip
+            # (no stop_id map in an older ferry_geo build): the delay itself
+            # is still real, so it still corrects the timetable.
+            due += upd["delay"]
+            live_eta = True
+    nxt = calls[nxt_i][0]
+    if ferry_terminal_of(nxt):
+        out["next_stop"] = ferry_terminal_of(nxt)
+    if ferry_pier_no(nxt):
+        out["pier"] = ferry_pier_no(nxt)
+    if due:
+        out["eta_s"] = int(due - now)
+        out["eta_live"] = live_eta
+    return out
+
+
+def ferry_positions(entities: list[dict], now: float | None = None,
+                    updates: dict[str, dict] | None = None) -> list[dict]:
     """Return only live, in-service ferries in a compact, independent shape.
 
     Vehicle labels are vessel names rather than stable fleet ids, so `id` uses
     the realtime vehicle id plus trip id. Destination is the GTFS trip's final
-    scheduled stop; no ETA, crowding or train-specific fields are invented.
+    scheduled stop.
+
+    The card fields (speed, occupancy, origin/terminus, next stop, ETA,
+    delay) are added ONLY when AT or the timetable actually supplies them; a
+    missing source means a missing key, never a placeholder. Measured on the
+    live feed 2026-12-08: every ferry vehicle carried position.speed, none
+    carried occupancy_status, so occupancy is normally absent.
+    `updates` is index_ferry_updates() output (trip_id -> event).
     """
     now = time.time() if now is None else now
+    updates = updates or {}
     out = []
     for e in entities:
         v = e.get("vehicle") or {}
@@ -508,14 +666,23 @@ def ferry_positions(entities: list[dict], now: float | None = None) -> list[dict
         vessel = unit_label((v.get("vehicle") or {}).get("label", ""))
         vehicle_id = str((v.get("vehicle") or {}).get("id") or tid or vessel or "?")
         brg = num(pos.get("bearing"))
-        out.append({
+        row = {
             "id": f"ferry:{vehicle_id}:{tid}", "vessel": vessel or "Ferry",
             "route": meta.get("route") or route.get("name") or route_id,
             "dest": meta.get("dest"), "colour": route.get("colour", "#2a8cc8"),
             "lat": round(lat, 6), "lon": round(lon, 6),
             "bearing": round(brg, 1) if brg is not None else None,
             "fix_age_s": age, "trip_id": tid or None,
-        })
+        }
+        spd = num(pos.get("speed"))
+        if spd is not None:
+            row["speed_kmh"] = round(spd * 3.6, 1)
+        occ = v.get("occupancy_status")
+        if isinstance(occ, (int, float)) and not isinstance(occ, bool):
+            row["occupancy"] = int(occ)
+        if tid:
+            row.update(ferry_trip_progress(tid, updates.get(tid), lat, lon, now))
+        out.append(row)
     return sorted(out, key=lambda f: (f["route"], f["vessel"]))
 
 
@@ -529,6 +696,12 @@ async def collect() -> dict:
         entities = (vehicles or {}).get("vehicles") or []
         pred = (tripdata or {}).get("trips") or {}
         cancels = (tripdata or {}).get("cancelled") or {}
+        # The akl-feed service publishes RAIL trip updates only (its
+        # process_tripupdates() keeps AMP-labelled trips), so in feed mode
+        # there is no ferry delay to read and ferries get the bare timetable
+        # ETA (eta_live False, no delay_s). Publishing ferry updates from the
+        # feed is a separate feed-service change + redeploy.
+        ferry_upd: dict[str, dict] = {}
         feed_age = max(v_age, t_age)
         feed_stale = v_stale or t_stale
     else:
@@ -541,8 +714,9 @@ async def collect() -> dict:
         entities, updates = await fetch_both(key)
         pred = index_updates(updates)
         cancels = index_cancellations(updates)
+        ferry_upd = index_ferry_updates(updates)
     now = time.time()
-    ferries = ferry_positions(entities, now)
+    ferries = ferry_positions(entities, now, ferry_upd)
     trains, stale, no_trip, with_pred, oos = [], 0, 0, 0, 0
 
     for e in entities:

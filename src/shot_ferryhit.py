@@ -197,9 +197,11 @@ def run(br, device, skin, ferries_on):
           f"{tag}: overlap tap opens the chooser, selects nothing yet")
     check(len(rows) == 3, f"{tag}: chooser lists exactly 3 rows ({len(rows)})")
     kea_row = [r for r in rows if KEA in r]
-    check(bool(kea_row) and "Devonport" in kea_row[0]
-          and "to Devonport" in kea_row[0],
-          f"{tag}: ferry row shows vessel, route and destination")
+    # Row = the ferry card's title (destination) + subtitle (vessel . route
+    # line), see ferryTitle()/ferryRouteLine() in web/index.html.
+    check(bool(kea_row) and kea_row[0].startswith("Devonport")
+          and "Ferry route Devonport" in kea_row[0],
+          f"{tag}: ferry row shows destination, vessel and route (card title/subtitle)")
     check("<i>" not in s["rowsHtml"] and "&lt;i&gt;" in s["rowsHtml"],
           f"{tag}: vessel name is escaped in the chooser")
     check(any("Ferry Terminal - Downtown" in r
