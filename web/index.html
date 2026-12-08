@@ -483,6 +483,13 @@
      even at zoom 13 where every label is on. */
   .stname.t1 { font-size:12.5px; }
   .stname.t3 { font-size:11px; opacity:.92; }
+  /* Ferry terminal labels: same family and rules as the station labels
+     (pointer-events:none, lowzoom hiding, declutter), harbour-blue so a
+     terminal never reads as a rail station. No tier class, so the z-major /
+     z-mid rules above never hide them: they show from zoom 10 up. */
+  .stname.ferryname { color:#8fd0ff; font-size:11px; }
+  body.pixel .stname.ferryname { color:#1f6f9f !important;
+                                 border-color:#2a8cc8 !important; }
   /* A coupled 6-car service is two train-length arrows. Keep the second
      hidden until the map is close enough to read it, so the default map is
      unchanged and zooming is pure CSS rather than a marker rebuild. */
@@ -1805,15 +1812,14 @@ function openChooser(hits, x, y) {
       </button>`;
     }
     if (h.kind === 'ferry') {
+      // Same title + subtitle as the ferry card (ferryTitle/ferryRouteLine),
+      // so the row a rider picks reads exactly like the card it opens.
       const f = h.ferry;
-      const sub = [f.route ? esc(f.route) : 'Ferry',
-                   f.dest ? `to ${esc(f.dest)}` : ''].filter(Boolean)
-                  .join(' &middot; ');
       return `<button class="pickrow" data-i="${i}">
         <span class="pickico" aria-hidden="true"
               style="color:${esc(f.colour || '#2a8cc8')}">${FERRY_GLYPH}</span>
-        <span class="picktxt"><b>${esc(f.vessel || 'Ferry')}</b>
-        <span class="picksub">${sub}</span></span>
+        <span class="picktxt"><b>${esc(ferryTitle(f))}</b>
+        <span class="picksub">${esc(f.vessel || 'Ferry')} &middot; ${esc(ferryRouteLine(f))}</span></span>
       </button>`;
     }
     const t = h.train;
@@ -2202,10 +2208,88 @@ function ferryIcon(colour, bearing) {
       </g></svg>`});
 }
 
+// ------------------------------------------------- ferry names + ferry card
+// Display rule for AT's ferry terminal / pier names, which are long and
+// inconsistent in GTFS: "Ferry Terminal - Downtown", "Kennedy Point Ferry
+// Terminal", "Ferry Terminal - Rangitoto Wharf", "Downtown Ferry Terminal
+// Pier 3", "Waiheke Ferry Terminal 3".
+//   1. "<X> Ferry Terminal <n>" -> "<X> Pier <n>" (AT's own headsigns call
+//      it "Waiheke Pier 3");
+//   2. drop the words "Ferry Terminal", then a trailing "Wharf";
+//   3. trim the leftover " - " separators. A real qualifier survives:
+//      "Half Moon Bay Ferry Terminal - SeaLink" -> "Half Moon Bay - SeaLink",
+//      which keeps it distinct from "Half Moon Bay".
+// Only when unambiguous: drawFerryGeo() checks every terminal, and if two
+// would shorten to the same text both keep their full GTFS name
+// (FERRY_SHORT_CLASH). An empty result also keeps the full name. Display
+// only -- board lookups (openBoard, TERMINAL_PTS) always use the FULL name.
+const FERRY_SHORT_CLASH = new Set();
+function ferryShortRaw(name) {
+  return String(name ?? '').trim()
+    .replace(/\s*\bFerry Terminal\s+(\d+)$/i, ' Pier $1')
+    .replace(/\bFerry Terminal\b/gi, ' ')
+    .replace(/\s+Wharf$/i, '')
+    .replace(/\s+/g, ' ').trim()
+    .replace(/^[-\u2013\s]+|[-\u2013\s]+$/g, '').trim();
+}
+function ferryShort(name) {
+  const full = String(name ?? '').trim();
+  if (!full || FERRY_SHORT_CLASH.has(full)) return full;
+  return ferryShortRaw(full) || full;
+}
+
+// The card's title and route line, shared with the chooser row so both read
+// the same. Title = where it is going (like a train card's destination):
+// the trip's terminus terminal, else AT's destination stop name.
+function ferryTitle(f) {
+  return ferryShort(f.terminus || f.dest) || 'Ferry';
+}
+// AT's GTFS gives ferry routes only a code: route_short_name and
+// route_long_name are BOTH "DEV"/"BIRK"/"MTIA" (checked, all 17 routes), so
+// there is no human route name to expand to. Say what it is; the origin ->
+// terminus line below carries the human description.
+function ferryRouteLine(f) {
+  return f.route ? `Ferry route ${f.route}` : 'Ferry';
+}
+
+const OCC_LABELS = ['Empty','Many seats','Few seats','Standing only','Crush load','Full','Not accepting'];
+
+// Mirrors popupFor() (train card): title + tag, route line, origin ->
+// terminus, next stop, arrives + late/early/on time, speed . occupancy . fix.
+// Every line except the title is built ONLY from keys the server sent, and
+// the server sends a key only when AT or the timetable backs it (see
+// live.ferry_positions) -- so a sparse vessel gets a short card, never a "?".
+//   - "(timetable)" marks an ETA with no live delay in it (eta_live false);
+//   - late/early/on time only when AT gave a delay (delay_s);
+//   - "left X" / "arrived X" only when AT reported the vessel at X.
+// No "I'm on this ferry" button and no report block: ride matching and
+// reports are keyed by train set number and do not exist for ferries.
 function ferryPopup(f) {
-  return `<div class="pop"><b>${esc(f.vessel || 'Ferry')}</b><br>
-    <small>${esc(f.route || 'Ferry route')}${f.dest ? ` · to ${esc(f.dest)}` : ''}</small><br>
-    <small>${f.fix_age_s != null ? 'fix '+f.fix_age_s+'s ago' : 'live position'}</small></div>`;
+  const dmin = f.delay_s == null ? null : Math.round(f.delay_s / 60);
+  const dtxt = dmin == null ? '' : ' &middot; ' + (dmin > 0 ? dmin + ' min late'
+             : dmin < 0 ? (-dmin) + ' min early' : 'on time');
+  const occ = (f.occupancy != null && OCC_LABELS[f.occupancy]) ? OCC_LABELS[f.occupancy] : null;
+  const parts = [`<div class="pop ferrypop"><b>${esc(ferryTitle(f))}</b>
+    <span class="unit">${esc(f.vessel || 'Ferry')}</span><br>
+    <small>${esc(ferryRouteLine(f))}</small><br>`];
+  if (f.origin || f.terminus)
+    parts.push(`<small class="dim">${esc(ferryShort(f.origin) || '?')} &rarr; ${esc(ferryShort(f.terminus) || '?')}</small><br>`);
+  if (f.next_stop) {
+    parts.push(`<small class="dim">next stop</small> <b>${esc(ferryShort(f.next_stop))}</b>${
+      f.from ? ` <small class="dim">(left ${esc(ferryShort(f.from))})</small>` : ''}<br>`);
+    if (f.eta_s != null)
+      parts.push(`<small class="ferryeta">arrives ${esc(mmss(f.eta_s))}${
+        f.pier ? ' &middot; pier ' + esc(f.pier) : ''}${
+        f.eta_live ? '' : ' (timetable)'}${dtxt}</small><br>`);
+  } else if (f.from) {
+    parts.push(`<small class="ferryeta">arrived ${esc(ferryShort(f.from))}${dtxt}</small><br>`);
+  }
+  const tail = [f.speed_kmh != null ? `${esc(f.speed_kmh)} km/h` : '',
+                occ ? esc(occ) : '',
+                f.fix_age_s != null ? `fix ${esc(f.fix_age_s)}s ago` : 'live position']
+               .filter(Boolean).join(' &middot; ');
+  parts.push(`<small class="ferrytail">${tail}</small></div>`);
+  return parts.join('\n    ');
 }
 
 // Terminal taps open the SAME departures board a rail station tap does
@@ -2214,11 +2298,20 @@ function ferryPopup(f) {
 // by the map's capture-phase hitsAt() handler (20 px pad, chooser on
 // overlap), NOT by a click on this 10 px dot: any tap on the dot is inside
 // that pad, so a native click handler here would only double-open.
+//
+// Permanent label, same reason and same family as the rail station labels
+// (a hover tooltip does not exist on a phone): `stname ferryname`, above the
+// dot, pointer-events:none so it can never take a tap from hitsAt(). It has
+// no t1/t2/t3 tier class, so it shows from zoom 10 up (the default view
+// included) and hides with every other label below that (`lowzoom`).
+// declutter() places it AFTER all rail labels, so turning ferries on can
+// only hide a ferry name, never a station name.
 function ferryTerminalMarker(code, t) {
   const m = L.circleMarker([t.lat, t.lon], {
     radius: 5, color: '#fff', weight: 1.6,
     fillColor: '#2a8cc8', fillOpacity: 1 });
-  m.bindTooltip(esc(t.name), { direction: 'top', offset: [0, -6] });
+  m.bindTooltip(esc(ferryShort(t.name)), { permanent: true, direction: 'top',
+    className: 'stname ferryname', offset: [0, -6] });
   return m;
 }
 
@@ -2230,12 +2323,24 @@ function drawFerryGeo(geo) {
                          dashArray: '2 6', interactive: false })
      .addTo(ferryGeoLayer);
   }
+  // Ambiguity check for ferryShort(): any two terminals that would shorten
+  // to the same text keep their full names.
+  const byShort = new Map();
+  for (const t of Object.values(geo.terminals || {})) {
+    const s = ferryShortRaw(t.name);
+    byShort.set(s, [...(byShort.get(s) || []), t.name]);
+  }
+  for (const names of byShort.values())
+    if (names.length > 1) names.forEach(n => FERRY_SHORT_CLASH.add(String(n).trim()));
   TERMINAL_PTS.length = 0;
   for (const [code, t] of Object.entries(geo.terminals || {})) {
     if (t.lat == null || t.lon == null) continue;
     ferryTerminalMarker(code, t).addTo(ferryTermLayer);
     TERMINAL_PTS.push({ name: t.name, ll: L.latLng(t.lat, t.lon) });
   }
+  // New labels: same first-load problem as the rail labels (no zoomend or
+  // moveend fires), so declutter once they are positioned.
+  requestAnimationFrame(() => requestAnimationFrame(declutter));
 }
 
 // Fetched once, on first demand, not at page load — see ferryGeoLayer above.
@@ -2264,14 +2369,21 @@ function renderFerries(ferries) {
   // Route lines + terminal dots share the vessel layer's on/off state and
   // lazy-load trigger: there is one "ferries" toggle, not three.
   if (SHOW_FERRIES) {
+    const wasOn = map.hasLayer(ferryTermLayer);
     if (!map.hasLayer(ferryLayer)) map.addLayer(ferryLayer);
     loadFerryGeo();
     if (!map.hasLayer(ferryGeoLayer)) map.addLayer(ferryGeoLayer);
     if (!map.hasLayer(ferryTermLayer)) map.addLayer(ferryTermLayer);
+    // Terminal labels just (re)entered the DOM: re-run the collision pass.
+    if (!wasOn) requestAnimationFrame(() => requestAnimationFrame(declutter));
   } else {
+    const wasOn = map.hasLayer(ferryTermLayer);
     if (map.hasLayer(ferryLayer)) map.removeLayer(ferryLayer);
     if (map.hasLayer(ferryGeoLayer)) map.removeLayer(ferryGeoLayer);
     if (map.hasLayer(ferryTermLayer)) map.removeLayer(ferryTermLayer);
+    // Labels gone: rail labels a ferry name could never hide are unaffected,
+    // but re-run so the pass reflects exactly what is on screen.
+    if (wasOn) requestAnimationFrame(() => requestAnimationFrame(declutter));
   }
 }
 
@@ -2413,7 +2525,7 @@ async function loadFeedback() {
 function popupFor(t) {
   const oos = t.in_service === false;
   const late = t.delay_s != null && t.delay_s > 120;
-  const OCC = ['Empty','Many seats','Few seats','Standing only','Crush load','Full','Not accepting'];
+  const OCC = OCC_LABELS;
   const occ = (t.occupancy != null && OCC[t.occupancy]) ? OCC[t.occupancy] : null;
   const dmin = t.delay_s == null ? null : Math.round(t.delay_s / 60);
   // An out-of-service unit has no trip, so no destination, ETA or platform to
@@ -4059,10 +4171,14 @@ function declutter() {
     labels.push(e);
   });
   // Importance first (t1 before t2 before t3), then north-to-south so the
-  // result is deterministic rather than DOM-order dependent.
+  // result is deterministic rather than DOM-order dependent. Ferry terminal
+  // labels (`ferryname`, only present while the ferry layer is on) rank
+  // after every rail label: a collision can hide a ferry name but never
+  // a station name, so the rail map reads the same with ferries on.
+  const rank = e => e.classList.contains('ferryname') ? 4
+    : e.classList.contains('t1') ? 1 : e.classList.contains('t2') ? 2 : 3;
   labels.sort((a, b) => {
-    const ta = a.classList.contains('t1') ? 1 : a.classList.contains('t2') ? 2 : 3;
-    const tb = b.classList.contains('t1') ? 1 : b.classList.contains('t2') ? 2 : 3;
+    const ta = rank(a), tb = rank(b);
     if (ta !== tb) return ta - tb;
     return a.getBoundingClientRect().top - b.getBoundingClientRect().top;
   });

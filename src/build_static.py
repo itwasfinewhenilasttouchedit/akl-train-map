@@ -65,7 +65,8 @@ MIN_FERRY_TERMINALS = 10
 MIN_FERRY_ROUTES = 8
 
 EMPTY_FERRY_GEO = {"terminals": {}, "stops": {}, "parent_code": {},
-                   "routes": {}, "trips": {}, "shapes": {}, "rep_shape": {}}
+                   "routes": {}, "trips": {}, "shapes": {}, "rep_shape": {},
+                   "stop_ids": {}}
 
 
 def ferry_sanity_check(terminals: dict, ferry_routes: dict) -> list[str]:
@@ -199,9 +200,13 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
         if key not in rep or len(shapes[sh]) > len(shapes[rep[key]]):
             rep[key] = sh
 
+    # `stop_ids` maps the realtime feed's GTFS stop_id ("9702-e5f42777") to
+    # the pier stop_code ("9702") that `stops`/`trips` are keyed by, so a
+    # ferry trip update can be placed on its trip (live.index_ferry_updates).
+    # Same role as rail's top-level `stop_ids`. Server copy only.
     return {"terminals": terminals, "stops": stops, "parent_code": parent_code,
             "routes": route_meta, "trips": trips_rt, "shapes": shapes,
-            "rep_shape": rep}
+            "rep_shape": rep, "stop_ids": pier_code}
 
 
 def sanity_check(route_meta: dict, web_stops: dict) -> list[str]:

@@ -70,6 +70,9 @@ def test_parent_terminal_and_pier_grouping():
         "Ferry Terminal - Downtown": "9701",
         "Somewhere Wharf": "9702",
     }
+    # Realtime stop_id -> pier stop_code, for placing ferry trip updates.
+    assert geo["stop_ids"] == {"P1": "9670", "P2": "9672", "P4": "9701",
+                               "P5": "9702"}, geo["stop_ids"]
     print("parent terminal + pier grouping ok")
 
 
