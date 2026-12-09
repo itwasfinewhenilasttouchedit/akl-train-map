@@ -10,10 +10,11 @@ WHY THIS EXISTS RATHER THAN uvicorn's access_log
 
 TRUSTING THE CLIENT-IP HEADER
     CF-Connecting-IP is only trustworthy because the single inbound path to
-    this origin is the tunnel: the container's port is published on an
-    isolated DMZ VLAN whose gateway denies inbound from the WAN and from
-    every internal VLAN bar one admin host. Nothing else can reach the app
-    to forge it. If this app is ever exposed directly, this header becomes
+    this origin is the tunnel: compose.selfhosted.yaml publishes the
+    container's port on 127.0.0.1 only, where the host's cloudflared
+    connects. Off-host clients and other containers cannot reach the app
+    through the published port to forge it (only host-local processes can).
+    If this app is ever exposed directly, this header becomes
     attacker-controlled and the value must be dropped -- hence
     ACCESS_LOG_TRUST_PROXY, which defaults to on but can be turned off.
 
