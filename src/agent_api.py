@@ -571,12 +571,12 @@ def _media_types(value: str) -> list[str]:
 
 _QVALUE = re.compile(r"(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)")
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-# The representation every MCP response here carries: Content-Type
-# "application/json" with no parameters. JSON is UTF-8 by definition
-# (RFC 8259 §8.1), so a range asking for charset=utf-8 describes this same
-# representation; any other parameter (profile=..., charset=latin-1, ...) asks
-# for something this server does not emit and does not match it.
-_JSON_PARAMS = {"charset": "utf-8"}
+# The representation every MCP response here carries is Content-Type
+# "application/json" with NO media-type parameters. RFC 8259 §11 defines no
+# charset parameter for application/json, and encoding the bytes as UTF-8
+# does not add one to the emitted media type, so a range naming ANY parameter
+# (charset=utf-8, profile=..., ...) describes a representation this server
+# does not emit and does not match it (review t_b94dc96b).
 
 
 def _split_unquoted(value: str, sep: str) -> list[str]:
@@ -615,24 +615,30 @@ def _json_quality(accept: str) -> float:
     exactly as the same list on one line.
 
     Only media ranges that MATCH the representation count. A range matches
-    when its type/subtype covers application/json and every media-type
-    parameter it names is one the representation has (see _JSON_PARAMS), so
-    'application/json;profile="x"' does not match and cannot make plain JSON
-    acceptable. Among matching ranges the MOST SPECIFIC decides, whatever the
-    order or q values: application/json with parameters beats
-    application/json beats application/* beats */*, so
-    "*/*, application/json;q=0" refuses JSON. Equally specific ranges take
-    the highest q. A range that is malformed, or whose weight is not a valid
-    qvalue, is ignored. Anything after the weight (the obsolete
-    accept-extensions) does not affect matching.
+    when its type/subtype covers application/json and it names no media-type
+    parameter: the emitted Content-Type has none, so
+    'application/json;profile="x"' and 'application/json;charset=utf-8' do
+    not match, cannot make plain JSON acceptable, and cannot outrank (or
+    exclude, at q=0) a matching range. Among matching ranges the MOST
+    SPECIFIC decides, whatever the order or q values: application/json
+    beats application/* beats */*, so "*/*, application/json;q=0" refuses
+    JSON. Equally specific ranges take the highest q. A range that is
+    malformed, whose weight is not a valid qvalue, or that carries more than
+    one weight, is ignored.
+
+    The weight is recognized wherever it appears among the parameters, and
+    every other parameter, before or after it, is a media-type parameter:
+    RFC 9110 §12.5.1 removed the old accept-extension grammar, so
+    'application/json;q=0.5;profile="x"' names a profile exactly as
+    'application/json;profile="x";q=0.5' does.
     """
-    best: tuple[tuple[int, int], float] | None = None  # ((level, n_params), q)
+    best: tuple[int, float] | None = None  # (specificity level, q)
     for part in _split_unquoted(accept, ","):
         bits = _split_unquoted(part, ";")
         mtype, _, subtype = bits[0].strip().lower().partition("/")
         if not (_TOKEN.fullmatch(mtype) and _TOKEN.fullmatch(subtype)):
             continue
-        q = 1.0
+        q: float | None = None
         params: dict[str, str] = {}
         valid = True
         for param in bits[1:]:
@@ -645,11 +651,11 @@ def _json_quality(accept: str) -> float:
                 break
             if key == "q":
                 val = val.strip()
-                if not _QVALUE.fullmatch(val):
-                    valid = False
-                else:
-                    q = float(val)
-                break  # whatever follows the weight is an accept-extension
+                if q is not None or not _QVALUE.fullmatch(val):
+                    valid = False  # invalid or repeated weight
+                    break
+                q = float(val)
+                continue  # parameters after the weight are still parameters
             pval = _param_value(val)
             if pval is None:
                 valid = False
@@ -665,13 +671,13 @@ def _json_quality(accept: str) -> float:
             level = 1
         else:
             continue  # text/event-stream, */json (invalid), ...: no match
-        if any(_JSON_PARAMS.get(k) != v.lower() for k, v in params.items()):
+        if params:
             continue  # asks for a parameter this representation lacks
-        spec = (level, len(params))
-        if best is None or spec > best[0]:
-            best = (spec, q)
-        elif spec == best[0]:
-            best = (spec, max(best[1], q))
+        weight = 1.0 if q is None else q
+        if best is None or level > best[0]:
+            best = (level, weight)
+        elif level == best[0]:
+            best = (level, max(best[1], weight))
     return best[1] if best else 0.0
 
 

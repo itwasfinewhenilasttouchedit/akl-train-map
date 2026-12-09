@@ -246,6 +246,12 @@ def main() -> int:
         # lines is one field, and a parameter the JSON lacks does not match.
         for lines, want in ((["*/*", "application/json;q=0"], 406),
                             (['application/json;profile="sample"'], 406),
+                            # review t_b94dc96b: no charset is emitted, and a
+                            # parameter after q is still a media parameter.
+                            (["application/json; charset=utf-8"], 406),
+                            (["application/json; charset=utf-8;q=0", "application/json"], 200),
+                            (['application/json;q=0.5;profile="sample"'], 406),
+                            (['application/json;profile="sample";q=0.5'], 406),
                             (["text/event-stream", "application/json"], 200)):
             conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=20)
             raw = b'{"jsonrpc":"2.0","id":7,"method":"ping"}'

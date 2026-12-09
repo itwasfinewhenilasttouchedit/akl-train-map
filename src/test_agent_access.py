@@ -520,26 +520,43 @@ for acc, want in (("application/json;q=0, text/event-stream", 406),
                   ("application/json;q=0, application/json;q=0.5", 200),
                   ("application/json, text/event-stream", 200),
                   ("text/event-stream, application/json", 200),
-                  ("application/json;charset=utf-8;q=0.9", 200),
                   ("APPLICATION/JSON;Q=1", 200),
                   ("*/*", 200), ("*/*;q=0.1", 200), ("application/*", 200),
                   ("text/html, */*;q=0.8", 200),
                   ("application/*;q=0, application/json", 200),
                   ("*/*;q=0, application/json;q=0.5", 200),
                   # Media parameters must match the emitted representation
-                  # (plain application/json, UTF-8 per RFC 8259; review t_e96cc28e).
+                  # (review t_e96cc28e). It is bare application/json: RFC 8259
+                  # defines no charset parameter, so ANY parameter, charset=utf-8
+                  # included, fails to match and takes no part in specificity
+                  # (review t_b94dc96b).
                   ('application/json;profile="sample"', 406),
                   ('application/json;profile="sample", text/event-stream', 406),
                   ("application/json;charset=iso-8859-1", 406),
+                  ("application/json; charset=utf-8", 406),
+                  ("application/json;charset=utf-8;q=0.9", 406),
+                  ('application/json;charset="UTF-8"', 406),
                   ("*/*;profile=x", 406),
                   ('application/json;profile="a,b", text/event-stream', 406),
                   ("*/*, application/json;profile=x;q=0", 200),
-                  ("application/json;q=0, application/json;charset=utf-8", 200),
-                  ("application/json;charset=utf-8;q=0, application/json", 406),
-                  ("application/json;charset=utf-8;q=0, */*", 406),
-                  ('application/json;charset="UTF-8"', 200),
+                  ("application/json;q=0, application/json;charset=utf-8", 406),
+                  ("application/json; charset=utf-8;q=0, application/json", 200),
+                  ("application/json;charset=utf-8;q=0, application/json", 200),
+                  ("application/json;charset=utf-8;q=0, */*", 200),
+                  ("application/json;charset=utf-8, application/*;q=0", 406),
                   ("application/json;;q=0.5", 200),
-                  ("application/json;q=0.5;ext=1", 200),
+                  # q is recognized wherever it sits, and parameters after it are
+                  # still media parameters: RFC 9110 §12.5.1 has no
+                  # accept-extensions (review t_b94dc96b). Both orderings refuse.
+                  ('application/json;q=0.5;profile="sample"', 406),
+                  ('application/json;profile="sample";q=0.5', 406),
+                  ('application/json;q=0.5;profile="sample", text/event-stream', 406),
+                  ('application/json;profile="sample";q=0.5, text/event-stream', 406),
+                  ("application/json;q=0.5;ext=1", 406),
+                  ("application/json;q=0;charset=utf-8, application/json", 200),
+                  ('*/*, application/json;q=0;profile="x"', 200),
+                  ("application/json;q=0.5;", 200),
+                  ("application/json;q=0.5;q=0.5", 406),
                   ("application/json;q=1.0001", 406), ("application/json;q=.5", 406),
                   ("*/json", 406), ("application/json;bad", 406),
                   ("", 200)):
@@ -551,6 +568,10 @@ check(agent_api._json_quality("application/json;q=0.5, */*") == 0.5, "specific r
 check(agent_api._json_quality("text/plain") == 0.0, "no matching range")
 check(agent_api._json_quality('application/json;profile="x";q=0.9, application/*;q=0.3') == 0.3,
       "a non-matching parameterized range is skipped, the next most specific decides")
+check(agent_api._json_quality('application/json;q=0.9;profile="x", application/*;q=0.3') == 0.3,
+      "a parameter after q still makes the range non-matching")
+check(agent_api._json_quality("application/json;charset=utf-8;q=0, application/json;q=0.4") == 0.4,
+      "an unadvertised charset neither matches nor outranks plain application/json")
 # Accept split across field lines is ONE field (RFC 9110 §5.2; review t_e96cc28e):
 # every split must be judged exactly as the combined single line.
 SPLITS = ((["*/*", "application/json;q=0"], 406),
@@ -558,6 +579,9 @@ SPLITS = ((["*/*", "application/json;q=0"], 406),
           (["text/event-stream", "application/json;q=0, */*"], 406),
           (["application/json;q=0", "application/json;q=0.5"], 200),
           (['application/json;profile="sample"', "text/event-stream"], 406),
+          (['application/json;q=0.5;profile="sample"', "text/event-stream"], 406),
+          (["application/json; charset=utf-8;q=0", "application/json"], 200),
+          (["application/json; charset=utf-8"], 406),
           (["text/event-stream", "application/json"], 200),
           (["application/*;q=0", "", "application/json"], 200),
           (["text/event-stream", ""], 406),
