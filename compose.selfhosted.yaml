@@ -57,15 +57,24 @@ services:
       ACCESS_LOG: /data/access.log
       # The client address is taken from CF-Connecting-IP. That header is only
       # trustworthy because the tunnel is the single inbound path to this
-      # origin -- nothing else can reach the port to forge it. Set to 0 if
+      # origin -- the port is published on loopback only (see ports below),
+      # so nothing off-host can reach it to forge the header. Set to 0 if
       # this app is ever exposed directly.
       ACCESS_LOG_TRUST_PROXY: "1"
     volumes:
       - ./data:/data
     ports:
-      # Bound to all interfaces so the tunnel (host network) can reach it.
-      # Safe here: the VLAN is isolated and the gateway denies inbound from WAN.
-      - "8731:8080"
+      # Loopback only. cloudflared runs on the host and is the single public
+      # ingress (its ingress rules point at http://127.0.0.1:8731), and the
+      # deployer's health check uses 127.0.0.1:8731 too. Binding to all
+      # interfaces (the old "8731:8080") also let the server VLAN, IPv6
+      # link-local neighbours via docker-proxy on [::], and other containers
+      # via the bridge gateway reach the app -- several of them arriving from
+      # the same peer address as the tunnel (172.18.0.1), which would make
+      # FLEET_TRUSTED_PROXY_CIDRS / CF-Connecting-IP forgeable. On loopback
+      # only host-local processes can reach the trusted peer. For LAN
+      # debugging use the public URL or ssh -L 8731:127.0.0.1:8731.
+      - "127.0.0.1:8731:8080"
     deploy:
       resources:
         limits:
