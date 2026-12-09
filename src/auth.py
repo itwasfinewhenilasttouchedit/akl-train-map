@@ -12,6 +12,7 @@ import re
 import secrets
 import smtplib
 import sqlite3
+import ssl
 import time
 from email.message import EmailMessage
 from pathlib import Path
@@ -313,11 +314,15 @@ def send_email(to: str, subject: str, body: str) -> None:
     msg.set_content(body)
     port = int(os.environ.get("FLEET_SMTP_PORT", "587"))
     tls_mode = os.environ.get("FLEET_SMTP_TLS_MODE", "").strip().casefold()
+    # Explicit verifying context: smtplib's default for SMTP_SSL/starttls does
+    # not check the server certificate, and these messages carry one-time
+    # sign-in links and codes.
+    ctx = ssl.create_default_context()
     if tls_mode == "implicit_tls":
-        smtp = smtplib.SMTP_SSL(host, port, timeout=10)
+        smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=ctx)
     elif tls_mode == "starttls":
         smtp = smtplib.SMTP(host, port, timeout=10)
-        smtp.starttls()
+        smtp.starttls(context=ctx)
     else:
         raise RuntimeError(
             "FLEET_SMTP_TLS_MODE must be explicitly set to implicit_tls or starttls"

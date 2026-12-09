@@ -44,10 +44,11 @@ DOCS_URL = SITE + "/llms.txt"
 AT_LICENCE_URL = "https://creativecommons.org/licenses/by/4.0/"
 AT_DATA_URL = "https://at.govt.nz/about-us/at-data-sources"
 AT_API_TERMS_URL = "https://dev-portal.at.govt.nz/api-terms-of-use"
-ATTRIBUTION = ("Contains data from Auckland Transport. AT open data, including the GTFS "
-               "timetable, is licensed CC BY 4.0; AT real-time data is provided under the "
-               "AT developer portal API terms of use. Processed by Hoki (hoki.co.nz), which "
-               "is not affiliated with or endorsed by Auckland Transport.")
+ATTRIBUTION = ("Contains data from Auckland Transport (AT). AT states its open data, "
+               "including the GTFS timetable, is licensed CC BY 4.0; real-time data is "
+               "obtained from the AT developer portal under AT's API terms of use. "
+               "Processed by Hoki (hoki.co.nz), which is not affiliated with or endorsed "
+               "by Auckland Transport.")
 NOTICE = ("Independent service with no uptime or accuracy guarantee. Do not present "
           "scheduled times as live. Keep this attribution when showing the data to people.")
 
@@ -79,8 +80,13 @@ ONBOARD_MESSAGE = ("If that address can receive email, a verification code is on
 
 
 def enabled() -> bool:
-    """Kill switch: AGENT_ACCESS=off closes onboarding, the API and MCP."""
-    return os.environ.get("AGENT_ACCESS", "on").strip().lower() != "off"
+    """Launch switch, OFF unless AGENT_ACCESS=on is set explicitly.
+
+    Off by default because AT's terms for re-serving real-time data to third
+    parties are not confirmed (docs/agent_access.md). Off closes onboarding,
+    the keyed API and MCP; /llms.txt stays up and says agent access is closed.
+    """
+    return os.environ.get("AGENT_ACCESS", "off").strip().lower() == "on"
 
 
 @dataclass
@@ -151,8 +157,12 @@ def meta(kind: str, source: str, provenance: str, **extra) -> dict:
     out = {"retrieved_at": _iso(time.time()),
            "data_kind": kind, "source": source, "provenance": provenance}
     out.update({k: v for k, v in extra.items()})
-    out.update({"attribution": ATTRIBUTION, "licence": "CC BY 4.0 (AT open data)",
-                "licence_url": AT_LICENCE_URL, "at_api_terms_url": AT_API_TERMS_URL,
+    out.update({"attribution": ATTRIBUTION,
+                "licence": ("CC BY 4.0 (AT open data)" if kind != "live" else
+                            "AT open data (CC BY 4.0 per " + AT_DATA_URL + "), real-time "
+                            "via the AT developer portal API terms"),
+                "licence_url": AT_LICENCE_URL, "at_data_url": AT_DATA_URL,
+                "at_api_terms_url": AT_API_TERMS_URL,
                 "notice": NOTICE, "docs": DOCS_URL})
     return out
 
@@ -241,8 +251,8 @@ async def departures(ctx: Context, station: str, limit=8) -> tuple[int, dict]:
     if src == "at-live":
         m = meta("live", "at-departure-board",
                  "AT's own station departure board (what platform screens show), cached "
-                 "15 s. Rows with live=false are AT's scheduled times.",
-                 **_live_meta(ctx))
+                 "up to 15 s by Hoki. Rows with live=false are AT's scheduled times.",
+                 cache_max_age_s=15)
     else:
         m = meta("scheduled", "gtfs-timetable",
                  "AT's live board was unavailable, so these are scheduled times from the "

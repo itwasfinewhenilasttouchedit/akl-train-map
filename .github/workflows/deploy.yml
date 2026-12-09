@@ -81,7 +81,7 @@ jobs:
           python -m py_compile \
             src/server.py src/live.py src/alerts.py \
             src/feedback.py src/consist_at.py src/board.py \
-            src/auth.py
+            src/auth.py src/agent_access.py src/agent_api.py
 
       - name: Static gates
         # Brace/tag balance, no CJK, no Google-font host in live rules, and the
@@ -135,6 +135,10 @@ jobs:
           python src/test_histnote.py
           python src/test_auth_fleet.py
           python src/test_auth_smtp.py
+          # Agent onboarding/keys/API/MCP incl. negative cases, then the real
+          # server + a local implicit-TLS SMTP capture (no real email sent).
+          python src/test_agent_access.py
+          ARCHIVE_DB=off python src/test_agent_e2e.py
           python src/test_ride_match.py
           # Replays the real AMP 593 ride (archive rows 2026-12-08 07:10-07:20Z)
           # with AT fixes 30+ s behind the phone, starting from a speed-0 fix.

@@ -1473,12 +1473,17 @@ def client_ip(request: Request) -> str:
     except ValueError:
         is_trusted = False
     if is_trusted:
-        fly = (request.headers.get("fly-client-ip") or "").strip()
-        if fly:
-            try:
-                return str(ipaddress.ip_address(fly))
-            except ValueError:
-                pass
+        # Cloudflare sets CF-Connecting-IP itself and overwrites any client
+        # copy, so behind the tunnel it is the one unspoofable header. The
+        # first X-Forwarded-For entry is NOT: Cloudflare appends to whatever
+        # the client sent.
+        for name in ("cf-connecting-ip", "fly-client-ip"):
+            value = (request.headers.get(name) or "").strip()
+            if value:
+                try:
+                    return str(ipaddress.ip_address(value))
+                except ValueError:
+                    pass
         for candidate in (request.headers.get("x-forwarded-for") or "").split(","):
             try:
                 return str(ipaddress.ip_address(candidate.strip()))

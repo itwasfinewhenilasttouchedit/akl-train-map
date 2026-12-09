@@ -73,6 +73,21 @@ class _IPReq:
     headers = {"x-forwarded-for": "203.0.113.77", "fly-client-ip": "203.0.113.78"}
 assert client_ip(_IPReq()) == "198.51.100.10"
 
+# Behind a trusted proxy (the S21 docker gateway, where cloudflared's
+# connections arrive), CF-Connecting-IP wins: Cloudflare overwrites it, while
+# the first X-Forwarded-For entry is whatever the client sent.
+class _CFReq:
+    client = type("Peer", (), {"host": "172.18.0.1"})()
+    headers = {"x-forwarded-for": "203.0.113.77, 198.51.100.200",
+               "cf-connecting-ip": "198.51.100.200"}
+os.environ["FLEET_TRUSTED_PROXY_CIDRS"] = "172.18.0.1/32"
+assert client_ip(_CFReq()) == "198.51.100.200"
+_CFReq.headers = {"x-forwarded-for": "203.0.113.77", "cf-connecting-ip": "not-an-ip"}
+assert client_ip(_CFReq()) == "203.0.113.77"  # pre-existing XFF fallback
+assert client_ip(_IPReq()) == "198.51.100.10"  # untrusted peer: headers ignored
+os.environ.pop("FLEET_TRUSTED_PROXY_CIDRS")
+assert client_ip(_CFReq()) == "172.18.0.1"
+
 import asyncio
 class _Req:
     cookies = {"fleet_session": session}
