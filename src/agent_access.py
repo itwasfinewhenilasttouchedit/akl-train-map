@@ -11,7 +11,9 @@ reports or rides, and nothing returned to an agent reads those tables.
 
 What is stored, and for how long:
   agent_pending   email, agent name, salted code digest, attempts. Deleted on
-                  use, on the fifth wrong code, or at expiry (10 min).
+                  use, on the fifth wrong code, on failed delivery (that
+                  challenge only), or by the purge timer within
+                  PURGE_INTERVAL_S of expiry (10 min).
   agent_account   operator email + agent name. Deleted 30 days after its last
                   key was revoked.
   agent_key       key prefix (for display), SHA-256 of the key, scope,
@@ -126,8 +128,16 @@ def _key_digest(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+PURGE_INTERVAL_S = int(os.environ.get("AGENT_PURGE_INTERVAL", "300"))
+
+
 def purge(now: int | None = None) -> None:
-    """Retention: drop everything past its documented lifetime."""
+    """Retention: drop everything past its documented lifetime.
+
+    Runs on a timer (agent_api.register schedules it every PURGE_INTERVAL_S,
+    whether or not AGENT_ACCESS is on) as well as on each onboarding, so the
+    documented lifetimes hold at zero traffic, not only when someone signs up.
+    """
     now = _now() if now is None else now
     usage_cut = _day(now - USAGE_RETENTION_DAYS * 86400)
     revoked_cut = now - REVOKED_RETENTION_DAYS * 86400
@@ -145,29 +155,41 @@ def purge(now: int | None = None) -> None:
                   (revoked_cut,))
 
 
-def start(agent_name, email) -> tuple[str, str, str]:
+def start(agent_name, email) -> tuple[str, str, str, str]:
     """Create (or replace) the pending verification for an email.
 
-    Returns (email, agent_name, code). The caller emails the code and must
-    never log or return it. Raises OnboardingError only for malformed input.
+    Returns (email, agent_name, code, challenge). The caller emails the code
+    and must never log or return it. `challenge` identifies THIS issued code
+    (its stored digest) so a failed delivery can cancel exactly this one and
+    not a newer code issued to the same address meanwhile. Raises
+    OnboardingError only for malformed input.
     """
     name = canonical_agent_name(agent_name)
     email = canonical_email(email)
     code = str(secrets.randbelow(10 ** CODE_DIGITS)).zfill(CODE_DIGITS)
     salt = secrets.token_bytes(16)
+    digest = _code_digest(salt, email, code)
     with auth._conn() as c:
         c.execute("""INSERT INTO agent_pending(email,agent_name,code_salt,code_hash,attempts,expires_at)
                      VALUES(?,?,?,?,0,?)
                      ON CONFLICT(email) DO UPDATE SET agent_name=excluded.agent_name,
                        code_salt=excluded.code_salt, code_hash=excluded.code_hash,
                        attempts=0, expires_at=excluded.expires_at""",
-                  (email, name, salt, _code_digest(salt, email, code), _now() + CODE_TTL_S))
-    return email, name, code
+                  (email, name, salt, digest, _now() + CODE_TTL_S))
+    return email, name, code, digest
 
 
-def cancel_pending(email: str) -> None:
+def cancel_pending(email: str, challenge: str) -> bool:
+    """Drop one issued challenge (an undelivered code), and only that one.
+
+    Scoped to the challenge, not the address: two onboarding requests for one
+    address can overlap, and an older request whose send fails must not
+    delete the newer, successfully delivered code. Returns True if a row went.
+    """
     with auth._conn() as c:
-        c.execute("DELETE FROM agent_pending WHERE email=?", (email,))
+        cur = c.execute("DELETE FROM agent_pending WHERE email=? AND code_hash=?",
+                        (email, str(challenge)))
+        return cur.rowcount == 1
 
 
 class VerifyResult:
@@ -192,10 +214,14 @@ def verify(email, code) -> VerifyResult:
         c.execute("BEGIN IMMEDIATE")
         row = c.execute("SELECT * FROM agent_pending WHERE email=?", (email,)).fetchone()
         if row is None or row["expires_at"] < now:
-            # Same work as the real comparison, so timing is no oracle either.
-            _code_digest(b"\0" * 16, email, code)
+            # Same work as the real comparison (digest, constant-time compare
+            # and one write), so the state path is a weak timing oracle at
+            # most; the per-client verify cap bounds how often it can be asked.
+            hmac.compare_digest(_code_digest(b"\0" * 16, email, code), "0" * 64)
             if row is not None:
                 c.execute("DELETE FROM agent_pending WHERE email=?", (email,))
+            else:
+                c.execute("UPDATE agent_pending SET attempts=attempts WHERE email=?", (email,))
             return VerifyResult(False, "invalid_or_expired")
         good = bool(_CODE_RE.fullmatch(code)) and hmac.compare_digest(
             _code_digest(row["code_salt"], email, code), row["code_hash"])

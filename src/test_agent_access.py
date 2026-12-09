@@ -55,9 +55,11 @@ async def fake_departures(station, limit):
     if station == "Offline":
         return 200, {"station": station, "source": "timetable", "live_error": "timeout",
                      "departures": [{"dep": "07:00", "dest": "Britomart", "live": False}]}
+    # The server's agent board is risk-free and carries "unit" itself; a stray
+    # "risk" object here must still never reach an agent.
     return 200, {"station": station, "source": "at-live", "departures": [
         {"dep": "07:42", "mins_away": 3, "dest": "Swanson", "live": True, "platform": "2",
-         "risk": {"unit": "AMP 123", "score": 0.7, "reports": 4}}][:limit]}
+         "unit": "AMP 123", "risk": {"unit": "AMP 999", "score": 0.7, "reports": 4}}][:limit]}
 
 
 async def fake_ferry_departures(terminal, limit):
@@ -160,6 +162,39 @@ with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
     check(db.execute("SELECT COUNT(*) FROM agent_pending WHERE email='fail@example.test'").fetchone()[0] == 0,
           "undelivered code must be dropped")
 
+# A failed send cancels only ITS challenge. Overlapping requests: the newer
+# code is delivered while the older send fails afterwards; the newer one must
+# survive the older one's cleanup.
+OUTBOX.clear()
+email_c, _n, _code_old, challenge_old = aa.start("Race Bot", "race@example.test")
+email_c, _n, code_new, challenge_new = aa.start("Race Bot", "race@example.test")
+check(challenge_old != challenge_new, "challenges are distinct")
+check(aa.cancel_pending(email_c, challenge_old) is False, "stale cleanup must not match")
+with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+    check(db.execute("SELECT COUNT(*) FROM agent_pending WHERE email='race@example.test'").fetchone()[0] == 1,
+          "newer challenge survives an older failed send")
+check(aa.verify("race@example.test", code_new).ok, "newer code still redeemable")
+_, _, _, ch = aa.start("Race Bot", "race2@example.test")
+check(aa.cancel_pending("race2@example.test", ch) is True, "own challenge cancelled")
+# End to end through the route: the send fails AFTER a newer code was issued.
+OUTBOX.clear()
+_real_send = ctx.send_email
+_late = {}
+
+
+def _send_then_fail(to, subj, body):
+    if not _late:
+        _late["new"] = aa.start("Race Bot", to)  # a concurrent, newer request
+        raise RuntimeError("smtp down")
+    OUTBOX.append((to, subj, body))
+
+
+ctx.send_email = _send_then_fail
+r = onboard("Race Bot", "race3@example.test", ip(3))
+ctx.send_email = _real_send
+check(r.status_code == 202, "failed send still 202")
+check(aa.verify("race3@example.test", _late["new"][2]).ok, "route cleanup spared the newer code")
+
 # ---- verification negatives ---------------------------------------------------
 def verify(email, code, h=None):
     return c.post("/api/agent/verify", json={"email": email, "code": code}, headers=h or ip(4))
@@ -201,7 +236,8 @@ with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
 check(key1 not in dump and aa._key_digest(key1) in dump, "key must be stored hashed only")
 
 # ---- authenticated reads -------------------------------------------------------
-for h in ({}, {"Authorization": "Basic " + key1}, bearer("hoki_short"), bearer(key1[:-1] + "A"),
+for h in ({}, {"Authorization": "Basic " + key1}, bearer("hoki_short"),
+          bearer(key1[:-1] + ("B" if key1[-1] == "A" else "A")),  # never the real key
           bearer(key1 + "x")):
     r = c.get("/api/agent/v1/status", headers={**h, **ip(7)})
     check(r.status_code == 401 and "Bearer" in r.headers.get("www-authenticate", ""), f"bad auth {h}")
@@ -219,7 +255,7 @@ check(c.get("/api/agent/v1/vehicles?mode=bus", headers=H).status_code == 400, "b
 r = c.get("/api/agent/v1/departures?station=Newmarket", headers=H).json()
 check(r["meta"]["data_kind"] == "live" and r["data"]["departures"][0] == {
     "time": "07:42", "minutes_away": 3, "destination": "Swanson", "platform": "2", "live": True,
-    "unit": "AMP 123"}, "live departures whitelisted (unit only from risk)")
+    "unit": "AMP 123"}, "live departures whitelisted (AT unit, no risk)")
 r = c.get("/api/agent/v1/departures?station=Offline", headers=H).json()
 check(r["meta"]["data_kind"] == "scheduled" and r["meta"]["source"] == "gtfs-timetable", "fallback labelled")
 check(c.get("/api/agent/v1/departures?station=Nowhere", headers=H).status_code == 404, "unknown station")
@@ -275,9 +311,91 @@ check(rpc("tools/call", {"name": "delete_everything"}).json()["error"]["code"] =
 check(rpc("resources/list").json()["error"]["code"] == -32601, "unknown method")
 r = c.post("/api/agent/mcp", json=[{"jsonrpc": "2.0", "id": 1, "method": "ping"}], headers=H)
 check(r.status_code == 400, "batch rejected")
-r = c.post("/api/agent/mcp", content=b"{not json", headers=H)
+r = c.post("/api/agent/mcp", content=b"{not json", headers={**H, "content-type": "application/json"})
 check(r.json()["error"]["code"] == -32700, "parse error")
 check(rpc("tools/list", h=ip(9)).status_code == 401, "mcp requires key")
+
+# ---- MCP request validation and bounds (review t_3be5eb69) ------------------------
+def raw_rpc(msg, h=None):
+    return c.post("/api/agent/mcp", json=msg, headers={**H, **(h or {})})
+
+
+def call(args, name="station_departures"):
+    return rpc("tools/call", {"name": name, "arguments": args})
+
+
+# Unhashable / non-string tool names: a JSON-RPC error, never a 500.
+for bad_name in ([], {}, ["station_departures"], 7, None):
+    r = rpc("tools/call", {"name": bad_name, "arguments": {}})
+    check(r.status_code == 200 and r.json()["error"]["code"] == -32602, f"bad tool name {bad_name!r}")
+for bad_args in ([], "station=Newmarket", 5):
+    r = rpc("tools/call", {"name": "station_departures", "arguments": bad_args})
+    check(r.json()["error"]["code"] == -32602, f"non-object arguments {bad_args!r}")
+r = raw_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": ["x"]})
+check(r.json()["error"]["code"] == -32602, "params must be an object")
+for bad_id in (None, {"a": 1}, [1], True, 1.5):
+    r = raw_rpc({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
+    check(r.status_code == 400 and r.json()["error"]["code"] == -32600, f"bad id {bad_id!r}")
+r = raw_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ["x"]}})
+check(r.json()["result"]["protocolVersion"] == agent_api.MCP_PROTOCOLS[0], "unhashable protocolVersion")
+# Arguments are validated against the advertised inputSchema (isError results).
+for bad in ({"station": 5}, {"station": ["Newmarket"]}, {"station": {"x": 1}},
+            {"station": "Newmarket", "limit": "5"}, {"station": "Newmarket", "limit": True},
+            {"station": "Newmarket", "limit": 0}, {"station": "Newmarket", "limit": 21},
+            {"station": "Newmarket", "limit": 2.5}, {"station": "N" * 81},
+            {"station": "Newmarket", "extra": 1}, {}):
+    res = call(bad).json()["result"]
+    check(res["isError"] is True and "invalid arguments" in res["structuredContent"]["error"],
+          f"schema violation accepted: {bad}")
+for bad in ({"mode": "bus"}, {"mode": 1}, {"route": ["E-W"]}, {"route": "x" * 81}):
+    res = call(bad, "list_vehicles").json()["result"]
+    check(res["isError"] is True, f"list_vehicles accepted {bad}")
+res = call({"terminal": {"$ne": 1}}, "ferry_departures").json()["result"]
+check(res["isError"] is True, "ferry terminal object")
+res = call({"x": 1}, "hoki_status").json()["result"]
+check(res["isError"] is True, "no-arg tool rejects arguments")
+res = call({"station": "Newmarket", "limit": 20}).json()["result"]
+check(res["isError"] is False, "max limit accepted")
+check(all(p.get("maxLength") == agent_api.MAX_QUERY_VALUE
+          for t in agent_api.MCP_TOOLS for p in t["inputSchema"]["properties"].values()
+          if p.get("type") == "string" and "enum" not in p), "string bounds advertised")
+# Transport headers are checked on every POST, not just at initialize.
+r = rpc("tools/list", h={**H, "MCP-Protocol-Version": "1999-01-01"})
+check(r.status_code == 400, "unsupported MCP-Protocol-Version")
+r = rpc("tools/list", h={**H, "MCP-Protocol-Version": "2025-06-18"})
+check(r.status_code == 200, "supported MCP-Protocol-Version")
+r = rpc("tools/list", h={**H, "Accept": "text/event-stream"})
+check(r.status_code == 406, "Accept without JSON")
+r = rpc("tools/list", h={**H, "Accept": "application/json"})
+check(r.status_code == 200, "Accept JSON only")
+r = c.post("/api/agent/mcp", content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+           headers={**H, "content-type": "text/plain"})
+check(r.status_code == 415, "non-JSON content type")
+# Body cap is enforced while streaming, with or without Content-Length.
+big = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"pad": "x" * 20000}}).encode()
+
+
+def chunks(data, n=1024):
+    for i in range(0, len(data), n):
+        yield data[i:i + n]
+
+
+r = c.post("/api/agent/mcp", content=chunks(big), headers={**H, "content-type": "application/json"})
+check(r.status_code == 413, "chunked oversized MCP body (no Content-Length)")
+r = c.post("/api/agent/mcp", content=big, headers={**H, "content-type": "application/json"})
+check(r.status_code == 413, "oversized MCP body with Content-Length")
+r = c.post("/api/agent/mcp", content=b"x", headers={**H, "content-type": "application/json",
+                                                    "content-length": "not-a-number"})
+check(r.status_code in (400, 413), "bogus Content-Length")
+r = c.post("/api/agent/onboard", content=chunks(b'{"agent_name": "' + b"a" * 9000 + b'"}'),
+           headers={**ip(19), "content-type": "application/json"})
+check(r.status_code == 400, "chunked oversized onboarding body: %d" % r.status_code)
+# Unauthenticated: 401 before any body read (a huge body changes nothing).
+r = c.post("/api/agent/mcp", content=chunks(big), headers={**ip(9), "content-type": "application/json"})
+check(r.status_code == 401, "unauthenticated MCP body not read")
+# REST query bounds.
+check(c.get("/api/agent/v1/vehicles?route=" + "x" * 81, headers=H).status_code == 400, "route bound")
+check(c.get("/api/agent/v1/departures?station=" + "x" * 81, headers=H).status_code == 400, "station bound")
 check(rpc("tools/list", h={**H, "Origin": "https://evil.example"}).status_code == 403, "origin guard")
 check(c.get("/api/agent/mcp", headers=H).status_code == 405, "no GET stream")
 who = c.get("/api/agent/v1/whoami", headers=H).json()
@@ -346,6 +464,74 @@ agent_api.LIMITS["key_hour"] = 3
 codes = [c.get("/api/agent/v1/status", headers={**bearer(k), **ip(53)}).status_code for _ in range(4)]
 check(codes == [200, 200, 200, 429], "per-key hourly cap")
 
+# ---- account-level controls survive key rotation ---------------------------------------------
+codes = [c.get("/api/agent/v1/status", headers={**bearer(k), **ip(53)}).status_code for _ in range(1)]
+check(codes == [429], "still capped")
+r = c.post("/api/agent/v1/key/rotate", headers={**bearer(k), **ip(53)})
+check(r.status_code == 429, "rotation is itself a request under the account cap")
+agent_api.LIMITS["key_hour"] = 1000
+rot_key = k
+statuses = []
+for _ in range(agent_api.LIMITS["rotate_key_day"] + 1):
+    r = c.post("/api/agent/v1/key/rotate", headers={**bearer(rot_key), **ip(53)})
+    statuses.append(r.status_code)
+    if r.status_code == 201:
+        rot_key = r.json()["api_key"]
+check(statuses[:-1] == [201] * agent_api.LIMITS["rotate_key_day"] and statuses[-1] == 429,
+      "rotation cap is per account, not per disposable key: %s" % statuses)
+agent_api.LIMITS["key_hour"] = 3
+with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+    db.execute("DELETE FROM fleet_rate_limit WHERE bucket NOT LIKE 'agent-rotate-acct:%'")
+codes = [c.get("/api/agent/v1/status", headers={**bearer(rot_key), **ip(53)}).status_code for _ in range(2)]
+check(codes == [200, 200], "fresh hour")
+agent_api.LIMITS["rotate_key_day"] = 100
+r = c.post("/api/agent/v1/key/rotate", headers={**bearer(rot_key), **ip(53)})
+check(r.status_code == 201, "third request of the hour: a rotation")
+r = c.get("/api/agent/v1/status", headers={**bearer(r.json()["api_key"]), **ip(53)})
+check(r.status_code == 429, "a rotated key does not bring a fresh request allowance")
+with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+    db.execute("DELETE FROM fleet_rate_limit")
+agent_api.LIMITS["key_hour"] = 600
+agent_api.LIMITS["rotate_key_day"] = 10
+
+# ---- mixed-window caps: daily limits survive hourly pruning -----------------------------------
+import types  # noqa: E402
+_real_time = auth.time
+clock = [86400 * 2000 + 60]
+auth.time = types.SimpleNamespace(time=lambda: clock[0])
+try:
+    with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+        db.execute("DELETE FROM fleet_rate_limit")
+    OUTBOX.clear()
+    sent = []
+    for hour in (0, 2, 4, 6):
+        clock[0] = 86400 * 2000 + 60 + hour * 3600
+        for i in range(agent_api.LIMITS["onboard_email_hour"]):
+            # other traffic in between runs hourly checks (and their pruning)
+            c.get("/api/agent/v1/status", headers={**bearer("hoki_" + "B" * 43), **ip(60 + hour)})
+            n0 = len(OUTBOX)
+            onboard("Daily Bot", "daily@example.test", ip(70 + hour * 4 + i))
+            sent.append(len(OUTBOX) - n0)
+    check(sum(sent) == agent_api.LIMITS["onboard_email_day"],
+          "per-address daily cap held across hours: %d mails" % sum(sent))
+    clock[0] = 86400 * 2001 + 60
+    n0 = len(OUTBOX)
+    onboard("Daily Bot", "daily@example.test", ip(99))
+    check(len(OUTBOX) == n0 + 1, "daily cap resets the next UTC day")
+    # global daily cap likewise
+    with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+        db.execute("DELETE FROM fleet_rate_limit")
+    agent_api.LIMITS["onboard_global_hour"], agent_api.LIMITS["onboard_global_day"] = 2, 3
+    res = []
+    for hour in (0, 2):
+        clock[0] = 86400 * 2002 + 60 + hour * 3600
+        res += [onboard("Glob", "gd%d-%d@example.test" % (hour, i), ip(110 + hour * 2 + i)).status_code
+                for i in range(2)]
+    check(res == [202, 202, 202, 429], "global daily cap held across hours: %s" % res)
+finally:
+    auth.time = _real_time
+    agent_api.LIMITS["onboard_global_hour"], agent_api.LIMITS["onboard_global_day"] = 30, 200
+
 # ---- retention ----------------------------------------------------------------------------
 with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
     db.execute("UPDATE agent_key SET revoked_at=? WHERE revoked_at IS NOT NULL", (int(time.time()) - 31 * 86400,))
@@ -360,10 +546,33 @@ with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
     check(db.execute("SELECT COUNT(*) FROM agent_account WHERE email='lim@example.test'").fetchone()[0] == 1,
           "active account kept")
 
+# Retention runs on a timer from app startup, with no onboarding traffic and
+# with agent access switched OFF: an expired pending code and old rate rows go.
+os.environ["AGENT_ACCESS"] = "off"
+with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+    db.execute("INSERT OR REPLACE INTO agent_pending VALUES('stale@example.test','S',x'00','h',0,?)",
+               (int(time.time()) - 5,))
+    db.execute("INSERT INTO fleet_rate_limit(bucket,window_start,hits,expires_at) VALUES('old-b',0,1,10)")
+app2 = FastAPI()
+agent_api.register(app2, ctx)
+with TestClient(app2):
+    for _ in range(50):
+        with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+            left = db.execute("SELECT COUNT(*) FROM agent_pending WHERE email='stale@example.test'").fetchone()[0]
+            left += db.execute("SELECT COUNT(*) FROM fleet_rate_limit WHERE bucket='old-b'").fetchone()[0]
+        if not left:
+            break
+        time.sleep(0.05)
+    check(app2.state.agent_purge_task is not None and not app2.state.agent_purge_task.done(),
+          "purge timer running")
+check(left == 0, "scheduled purge removed expired code and rate rows without onboarding")
+os.environ["AGENT_ACCESS"] = "on"
+
 # ---- nothing sensitive in logs --------------------------------------------------------------
 logs = LOGBUF.getvalue()
 for secret in [code1, code2, code3, key1, key2, key3, k, "op@example.test", "victim@example.test"]:
     check(secret not in logs, "secret in logs")
-check("agent verification email failed: RuntimeError" in logs, "send failure logged by type only")
+check("agent verification email failed: other (RuntimeError)" in logs, "send failure logged by class only")
+check("smtp down" not in logs, "exception text never logged")
 
 print(f"test_agent_access: {n_ok} checks passed")

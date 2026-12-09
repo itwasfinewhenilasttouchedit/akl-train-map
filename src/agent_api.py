@@ -1,9 +1,16 @@
 """Hoki's read-only agent API, its MCP endpoint, and agent onboarding routes.
 
-Everything an agent reads comes from data the server already holds: the
-poller's last payload (STATE), the 15 s-cached AT departure board that
-/api/departures already uses, the GTFS baked at build time, and the 300 s
-alert cache. Nothing here polls AT; there is no new feed loop.
+Agents read through the same caches and helpers the public map uses: the
+poller's last payload (STATE), the AT station departure board cache (15 s,
+shared with /api/departures), the GTFS baked at build time, and the alert
+cache (300 s, shared with /api/alerts). There is no new feed loop or poller.
+
+These are NOT cache-only reads. On a cache miss the shared board and alert
+helpers fetch from AT exactly as they do for a map visitor, and the result
+then serves everyone. So an agent asking for a station nobody has viewed in
+the last 15 s causes one upstream board request (bounded by the per-key and
+per-account limits below). Vehicles, stations, terminals and ferry
+departures never trigger an upstream request.
 
 Agent responses are WHITELISTED, field by field. Rider reports, report-based
 risk, accounts, rides and leaderboard data are never included.
@@ -68,11 +75,15 @@ LIMITS = {
     "onboard_global_day": _int_env("AGENT_ONBOARD_GLOBAL_DAILY", 200),
     "verify_ip_hour": _int_env("AGENT_VERIFY_IP_HOURLY", 20),
     "badkey_ip_hour": _int_env("AGENT_BADKEY_IP_HOURLY", 60),
+    # Request and rotation caps are per AGENT ACCOUNT (stable across key
+    # rotation and re-verification), not per key id: a fresh key must not
+    # come with a fresh allowance.
     "key_hour": _int_env("AGENT_KEY_HOURLY", 600),
     "key_day": _int_env("AGENT_KEY_DAILY", 5000),
     "rotate_key_day": _int_env("AGENT_ROTATE_DAILY", 10),
 }
 MAX_BODY = 8192
+MAX_QUERY_VALUE = 80
 NO_STORE = {"Cache-Control": "no-store"}
 ONBOARD_MESSAGE = ("If that address can receive email, a verification code is on its way. "
                    "Ask your operator for it, then POST it to /api/agent/verify. "
@@ -93,6 +104,8 @@ def enabled() -> bool:
 class Context:
     """What the agent API needs from the server, injected to avoid a cycle."""
     state: Callable[[], dict]
+    # Rider-risk-free board: rows carry AT's unit assignment as "unit" and
+    # never a "risk" object (server._agent_departures).
     departures: Callable[[str, int], Awaitable[tuple[int, dict]]]
     ferry_departures: Callable[[str, int], Awaitable[tuple[int, dict]]]
     stations: Callable[[], list]
@@ -185,9 +198,11 @@ def _live_meta(ctx: Context) -> dict:
 
 
 def vehicles(ctx: Context, mode: str = "all", route: str | None = None) -> tuple[int, dict]:
-    mode = (mode or "all").lower()
-    if mode not in ("all", "train", "ferry"):
+    if not isinstance(mode, str) or (mode or "all").lower() not in ("all", "train", "ferry"):
         return 400, {"error": "mode must be train, ferry or all"}
+    mode = (mode or "all").lower()
+    if route is not None and (not isinstance(route, str) or len(route) > MAX_QUERY_VALUE):
+        return 400, {"error": "route must be a short route code or line name"}
     d = ctx.state().get("data") or {}
     data: dict[str, Any] = {}
     want = (route or "").strip().casefold()
@@ -235,36 +250,39 @@ def _clamp_limit(limit) -> int:
 
 
 async def departures(ctx: Context, station: str, limit=8) -> tuple[int, dict]:
-    if not station or len(str(station)) > 80:
+    if not isinstance(station, str) or not station.strip() or len(station) > MAX_QUERY_VALUE:
         return 400, {"error": "station is required (a name from /api/agent/v1/stations)"}
-    code, body = await ctx.departures(str(station), _clamp_limit(limit))
+    code, body = await ctx.departures(station, _clamp_limit(limit))
     if code != 200:
         return code, {"error": body.get("error") or "unknown station"}
     rows = []
     for dep in body.get("departures") or []:
         r = _pick(dep, _DEP_FIELDS)
-        unit = (dep.get("risk") or {}).get("unit")  # AT's unit assignment only
-        if unit:
+        unit = dep.get("unit")  # AT's unit assignment (vehicle feed / tripupdates)
+        if isinstance(unit, str) and unit:
             r["unit"] = unit
         rows.append(r)
     src = body.get("source")
     if src == "at-live":
         m = meta("live", "at-departure-board",
-                 "AT's own station departure board (what platform screens show), cached "
-                 "up to 15 s by Hoki. Rows with live=false are AT's scheduled times.",
+                 "AT's own station departure board (what platform screens show), from a "
+                 "15 s cache shared with hoki.co.nz; a cache miss fetches the board from AT. "
+                 "Per row, live=true is AT's real-time expected time and live=false is AT's "
+                 "scheduled time for a service it has no prediction for yet.",
                  cache_max_age_s=15)
     else:
         m = meta("scheduled", "gtfs-timetable",
-                 "AT's live board was unavailable, so these are scheduled times from the "
-                 "baked GTFS timetable, with AT cancellations applied where known. Not live.",
+                 "AT's live board was unavailable (or returned nothing), so these are "
+                 "scheduled times from the baked GTFS timetable, with AT cancellations "
+                 "applied where known. Not live, whatever any row says.",
                  live_board_error=body.get("live_error"), **_schedule_meta())
     return 200, {"data": {"station": body.get("station"), "departures": rows}, "meta": m}
 
 
 async def ferry_departures(ctx: Context, terminal: str, limit=8) -> tuple[int, dict]:
-    if not terminal or len(str(terminal)) > 80:
+    if not isinstance(terminal, str) or not terminal.strip() or len(terminal) > MAX_QUERY_VALUE:
         return 400, {"error": "terminal is required (a name or code from /api/agent/v1/ferry/terminals)"}
-    code, body = await ctx.ferry_departures(str(terminal), _clamp_limit(limit))
+    code, body = await ctx.ferry_departures(terminal, _clamp_limit(limit))
     if code != 200:
         return code, {"error": body.get("error") or "unknown ferry terminal"}
     rows = []
@@ -286,8 +304,9 @@ async def alerts(ctx: Context) -> tuple[int, dict]:
     data = {k: body.get(k) or [] for k in keep}
     return 200, {"data": data, "meta": meta(
         "live", "at-service-alerts",
-        "AT's GTFS-realtime service alerts touching rail routes or stations, cached up to "
-        "300 s. 'now' = in force; 'upcoming' = scheduled to start.",
+        "AT's GTFS-realtime service alerts touching rail routes or stations, from a "
+        "cache shared with hoki.co.nz (up to 300 s; a miss fetches from AT). "
+        "'now' = in force; 'upcoming' = announced to start later.",
         generated_at=_iso(body.get("generated")), upstream_error=body.get("error"))}
 
 
@@ -342,12 +361,56 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
 ]
 _TOOL_NAMES = {t["name"] for t in MCP_TOOLS}
+_TOOL_SCHEMAS = {t["name"]: t["inputSchema"] for t in MCP_TOOLS}
+for _t in MCP_TOOLS:
+    for _p in _t["inputSchema"]["properties"].values():
+        if _p.get("type") == "string" and "enum" not in _p:
+            _p.setdefault("maxLength", MAX_QUERY_VALUE)
+
+
+def validate_args(name: str, args) -> str | None:
+    """Check tool arguments against the tool's advertised inputSchema.
+
+    Covers exactly the JSON Schema subset the tools use: object, properties,
+    required, additionalProperties=false, string (enum, maxLength) and
+    integer (minimum, maximum). Returns an error message or None.
+    """
+    schema = _TOOL_SCHEMAS[name]
+    if not isinstance(args, dict):
+        return "arguments must be an object"
+    props = schema.get("properties") or {}
+    for key in args:
+        if not isinstance(key, str) or key not in props:
+            return "unexpected argument %r" % (str(key)[:40],)
+    for key in schema.get("required") or []:
+        if key not in args:
+            return "missing required argument %r" % key
+    for key, value in args.items():
+        spec = props[key]
+        if spec.get("type") == "string":
+            if not isinstance(value, str):
+                return "%s must be a string" % key
+            if "enum" in spec and value not in spec["enum"]:
+                return "%s must be one of %s" % (key, ", ".join(spec["enum"]))
+            if len(value) > spec.get("maxLength", MAX_QUERY_VALUE):
+                return "%s is too long" % key
+        elif spec.get("type") == "integer":
+            if isinstance(value, bool) or not isinstance(value, int):
+                return "%s must be an integer" % key
+            if value < spec.get("minimum", value) or value > spec.get("maximum", value):
+                return "%s must be between %s and %s" % (key, spec.get("minimum"), spec.get("maximum"))
+    return None
 for _t in MCP_TOOLS:
     _t["annotations"] = {"readOnlyHint": True, "destructiveHint": False,
                          "idempotentHint": True, "openWorldHint": True}
 
 
 async def call_tool(ctx: Context, name: str, args: dict) -> tuple[int, dict]:
+    problem = validate_args(name, args) if name in _TOOL_SCHEMAS else None
+    if problem:
+        # A tool execution error (isError), not a protocol error, so the model
+        # sees what to fix; the schema is in tools/list.
+        return 400, {"error": "invalid arguments: " + problem}
     if name == "hoki_status":
         return status(ctx)
     if name == "list_vehicles":
@@ -370,18 +433,29 @@ def _rpc_error(rid, code: int, message: str, status_code: int = 200) -> JSONResp
                         status_code=status_code, headers=NO_STORE)
 
 
+def _valid_id(rid) -> bool:
+    """JSON-RPC ids here must be a string or an integer (MCP forbids null)."""
+    return (isinstance(rid, str) and len(rid) <= 128) or (
+        isinstance(rid, int) and not isinstance(rid, bool) and abs(rid) < 2 ** 53)
+
+
 async def handle_mcp(ctx: Context, msg) -> JSONResponse | Response:
     if isinstance(msg, list):
         return _rpc_error(None, -32600, "batch requests are not supported", 400)
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
-        return _rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request", 400)
+        rid = msg.get("id") if isinstance(msg, dict) else None
+        return _rpc_error(rid if _valid_id(rid) else None, -32600, "invalid request", 400)
     method, rid = msg["method"], msg.get("id")
     if "id" not in msg:  # a notification (e.g. notifications/initialized)
         return Response(status_code=202, headers=NO_STORE)
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if not _valid_id(rid):
+        return _rpc_error(None, -32600, "id must be a string or an integer", 400)
+    if "params" in msg and not isinstance(msg["params"], dict):
+        return _rpc_error(rid, -32602, "params must be an object")
+    params = msg.get("params") or {}
     if method == "initialize":
         asked = params.get("protocolVersion")
-        version = asked if asked in MCP_PROTOCOLS else MCP_PROTOCOLS[0]
+        version = asked if isinstance(asked, str) and asked in MCP_PROTOCOLS else MCP_PROTOCOLS[0]
         result = {"protocolVersion": version,
                   "capabilities": {"tools": {"listChanged": False}},
                   "serverInfo": {"name": "hoki", "title": "Hoki — Auckland trains & ferries",
@@ -397,15 +471,43 @@ async def handle_mcp(ctx: Context, msg) -> JSONResponse | Response:
         result = {"tools": MCP_TOOLS}
     elif method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        if name not in _TOOL_NAMES:
+        args = params.get("arguments", {})
+        if not isinstance(name, str) or name not in _TOOL_NAMES:
             return _rpc_error(rid, -32602, "unknown tool")
+        if not isinstance(args, dict):
+            return _rpc_error(rid, -32602, "arguments must be an object")
         code, body = await call_tool(ctx, name, args)
         result = {"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
                   "structuredContent": body, "isError": code != 200}
     else:
         return _rpc_error(rid, -32601, "method not found")
     return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": result}, headers=NO_STORE)
+
+
+def _media_types(value: str) -> list[str]:
+    return [part.split(";", 1)[0].strip().lower() for part in value.split(",") if part.strip()]
+
+
+def transport_problem(request: Request) -> tuple[int, str] | None:
+    """Streamable-HTTP transport checks for every POST, not just initialize.
+
+    - Content-Type must be application/json (415).
+    - Accept, when sent, must allow application/json; this server never
+      streams, so text/event-stream alone cannot be satisfied (406).
+    - MCP-Protocol-Version, when sent, must be one this server speaks (400).
+      Per the spec an absent header means the client predates it; accepted.
+    """
+    ctype = _media_types(request.headers.get("content-type") or "")
+    if ctype != ["application/json"]:
+        return 415, "Content-Type must be application/json"
+    accept = request.headers.get("accept")
+    if accept is not None and not set(_media_types(accept)) & {
+            "application/json", "application/*", "*/*"}:
+        return 406, "Accept must allow application/json"
+    version = request.headers.get("mcp-protocol-version")
+    if version is not None and version.strip() not in MCP_PROTOCOLS:
+        return 400, "unsupported MCP-Protocol-Version"
+    return None
 
 
 # ------------------------------------------------------------------ routes
@@ -419,15 +521,36 @@ def _off() -> JSONResponse:
     return _json({"error": "agent access is switched off"}, 503)
 
 
+class BodyTooLarge(Exception):
+    pass
+
+
+async def read_capped(request: Request, cap: int = MAX_BODY) -> bytes:
+    """The request body, read incrementally and abandoned past `cap` bytes.
+
+    Never buffers more than cap + one chunk, with or without Content-Length
+    (chunked uploads have none). Raises BodyTooLarge.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                raise BodyTooLarge
+        except ValueError:
+            raise BodyTooLarge from None
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > cap:
+            raise BodyTooLarge
+    return bytes(buf)
+
+
 async def _body(request: Request) -> dict | None:
     try:
-        if int(request.headers.get("content-length") or 0) > MAX_BODY:
-            return None
-        raw = await request.body()
-        if len(raw) > MAX_BODY:
-            return None
+        raw = await read_capped(request)
         body = json.loads(raw or b"null")
-    except (ValueError, TypeError):
+    except (BodyTooLarge, ValueError, TypeError, RecursionError):
         return None
     return body if isinstance(body, dict) else None
 
@@ -445,8 +568,12 @@ def _unauthorised(message: str = "missing or invalid API key") -> JSONResponse:
                  {"WWW-Authenticate": 'Bearer realm="hoki-agent"'})
 
 
-def _authenticate(ctx: Context, request: Request, endpoint: str):
-    """(key_row, None) or (None, error response). Counts usage on success."""
+def _authenticate(ctx: Context, request: Request, endpoint: str | None):
+    """(key_row, None) or (None, error response).
+
+    Rate limits are charged to the agent ACCOUNT, so rotating or reissuing a
+    key does not reset them. Counts usage under `endpoint` on success; pass
+    None to count later (MCP names the tool only after parsing)."""
     raw = _bearer(request)
     row = aa.lookup(raw)
     if row is None:
@@ -457,22 +584,48 @@ def _authenticate(ctx: Context, request: Request, endpoint: str):
         return None, _unauthorised()
     if "read" not in (row["scopes"] or "").split():
         return None, _json({"error": "key lacks the read scope"}, 403)
-    kid = str(row["key_id"])
-    if not auth.allow_rate("agent-key-h:" + kid, LIMITS["key_hour"], 3600):
-        return None, _json({"error": "hourly request limit reached for this key",
+    acct = str(row["account_id"])
+    if not auth.allow_rate("agent-acct-h:" + acct, LIMITS["key_hour"], 3600):
+        return None, _json({"error": "hourly request limit reached for this agent",
                             "limit": LIMITS["key_hour"]}, 429, {"Retry-After": "600"})
-    if not auth.allow_rate("agent-key-d:" + kid, LIMITS["key_day"], 86400):
-        return None, _json({"error": "daily request limit reached for this key",
+    if not auth.allow_rate("agent-acct-d:" + acct, LIMITS["key_day"], 86400):
+        return None, _json({"error": "daily request limit reached for this agent",
                             "limit": LIMITS["key_day"]}, 429, {"Retry-After": "3600"})
+    if endpoint is not None:
+        _record(row, endpoint)
+    return row, None
+
+
+def _record(row, endpoint: str) -> None:
     try:
         aa.record_use(row["key_id"], endpoint)
     except Exception as exc:  # noqa: BLE001 - accounting must not break reads
         LOG.warning("agent usage accounting failed: %s", type(exc).__name__)
-    return row, None
+
+
+def _purge_once() -> None:
+    try:
+        aa.purge()
+        auth.purge_rate_limits()
+    except Exception as exc:  # noqa: BLE001 - retention must not kill the loop
+        LOG.warning("agent retention purge failed: %s", type(exc).__name__)
+
+
+async def purge_loop(interval_s: int = aa.PURGE_INTERVAL_S) -> None:
+    """Retention on a timer, independent of onboarding traffic and of the
+    AGENT_ACCESS switch (data written while on must still age out when off)."""
+    loop = asyncio.get_running_loop()
+    while True:
+        await loop.run_in_executor(None, _purge_once)
+        await asyncio.sleep(max(30, int(interval_s)))
 
 
 def register(app: FastAPI, ctx: Context) -> None:
     aa.init_db()
+
+    @app.on_event("startup")
+    async def _agent_retention() -> None:
+        app.state.agent_purge_task = asyncio.create_task(purge_loop())
 
     @app.get("/llms.txt")
     async def llms_txt() -> Response:
@@ -511,16 +664,18 @@ def register(app: FastAPI, ctx: Context) -> None:
             return _json({"error": "onboarding is busy, try again later"}, 429,
                          {"Retry-After": "3600"})
         aa.purge()
-        email, name, code = aa.start(name, email)
+        email, name, code, challenge = aa.start(name, email)
         subject, text = aa.verification_email(name, code)
         try:
             await asyncio.get_running_loop().run_in_executor(
                 None, ctx.send_email, email, subject, text)
         except Exception as exc:  # noqa: BLE001
-            # Never log the address or the code. Drop the code: it was never
-            # delivered, so it must not stay redeemable.
-            aa.cancel_pending(email)
-            LOG.warning("agent verification email failed: %s", type(exc).__name__)
+            # Never log the address or the code. Drop THIS code (it was never
+            # delivered) and only this one: a newer code for the same address
+            # may have been issued and delivered in the meantime.
+            aa.cancel_pending(email, challenge)
+            LOG.warning("agent verification email failed: %s",
+                        auth.delivery_failure_class(exc))
         return _json({"ok": True, "message": ONBOARD_MESSAGE}, 202)
 
     @app.post("/api/agent/verify")
@@ -607,7 +762,8 @@ def register(app: FastAPI, ctx: Context) -> None:
         row, err = _authenticate(ctx, request, "key-rotate")
         if err is not None:
             return err
-        if not auth.allow_rate("agent-rotate:" + str(row["key_id"]), LIMITS["rotate_key_day"], 86400):
+        if not auth.allow_rate("agent-rotate-acct:" + str(row["account_id"]),
+                               LIMITS["rotate_key_day"], 86400):
             return _json({"error": "too many rotations, try later"}, 429)
         out = aa.rotate(row["key_id"])
         if out is None:
@@ -634,29 +790,37 @@ def register(app: FastAPI, ctx: Context) -> None:
         if origin and origin.rstrip("/") not in (SITE, "https://www.hoki.co.nz"):
             # DNS-rebinding guard from the MCP transport spec.
             return _json({"error": "origin not allowed"}, 403)
-        # Authenticate before parsing, so an unauthenticated caller learns
-        # nothing about the body; usage is then counted under the tool name.
-        if aa.lookup(_bearer(request)) is None:
-            _row, err = _authenticate(ctx, request, "mcp")
+        # Authenticate AND charge the rate limits before reading or parsing
+        # the body: an unauthenticated or throttled caller costs one key
+        # lookup, never a body read or a JSON parse. Usage is recorded once
+        # the tool name is known.
+        row, err = _authenticate(ctx, request, None)
+        if err is not None:
             return err
+        problem = transport_problem(request)
+        if problem is not None:
+            _record(row, "mcp:rejected")
+            return _rpc_error(None, -32600, problem[1], problem[0])
         try:
-            raw = await request.body()
-            if len(raw) > MAX_BODY:
-                return _rpc_error(None, -32600, "request too large", 413)
+            raw = await read_capped(request)
+        except BodyTooLarge:
+            _record(row, "mcp:rejected")
+            return _rpc_error(None, -32600, "request too large", 413)
+        try:
             msg = json.loads(raw or b"null")
-        except ValueError:
+        except (ValueError, RecursionError):
+            _record(row, "mcp:rejected")
             return _rpc_error(None, -32700, "parse error", 400)
         endpoint = "mcp"
         if isinstance(msg, dict) and isinstance(msg.get("method"), str):
             m = msg["method"]
             endpoint = ("mcp:" + m if m in ("initialize", "ping", "tools/list", "tools/call")
                         else "mcp:notification" if m.startswith("notifications/") else "mcp:other")
-            if msg["method"] == "tools/call" and isinstance(msg.get("params"), dict) \
-                    and msg["params"].get("name") in _TOOL_NAMES:
-                endpoint = "mcp:" + msg["params"]["name"]
-        _row, err = _authenticate(ctx, request, endpoint)
-        if err is not None:
-            return err
+            params = msg.get("params")
+            if m == "tools/call" and isinstance(params, dict) \
+                    and isinstance(params.get("name"), str) and params["name"] in _TOOL_NAMES:
+                endpoint = "mcp:" + params["name"]
+        _record(row, endpoint)
         return await handle_mcp(ctx, msg)
 
     @app.get("/api/agent/mcp")

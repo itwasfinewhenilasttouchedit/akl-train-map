@@ -73,9 +73,12 @@ in a GET query. The browser removes the fragment and redeems it with a no-store
 POST; tokens remain single-use and expire after `FLEET_MAGIC_LINK_TTL`.
 Authentication requests return the same generic response for valid and unknown
 accounts. Persistent SQLite limits apply to link requests, redemption attempts,
-and ride submissions. Forwarded client-IP headers are trusted only when the
-peer is in `FLEET_TRUSTED_PROXY_CIDRS`; leave it empty unless the proxy network
-is known.
+and ride submissions. A forwarded client IP is used only when the peer is in
+`FLEET_TRUSTED_PROXY_CIDRS` AND `FLEET_CLIENT_IP_HEADER` names the one header
+that proxy sets (e.g. `cf-connecting-ip`); there is no X-Forwarded-For or
+Fly-Client-IP fallback, and a trusted request without that header shares one
+"unattributed" bucket. Leave both unset until the ingress checks in
+`docs/agent_access.md` pass.
 
 ## Agent API and MCP (off by default)
 
@@ -83,7 +86,8 @@ Read-only access for AI agents: onboarding by emailed one-time code, a default
 read-only API key, a JSON API under `/api/agent/v1/`, and an MCP server at
 `/api/agent/mcp`. Agent-facing docs are served at `/llms.txt`
 (`web/llms.txt`); a companion skill is in `skills/hoki/SKILL.md`. It uses the
-same SMTP settings as Fleet and adds no AT polling. `AGENT_ACCESS=on` enables
+same SMTP settings as Fleet and adds no poller (departures/alerts cache
+misses fetch from AT through the same shared caches as the map). `AGENT_ACCESS=on` enables
 it; unset means off. See `docs/agent_access.md` for the AT terms evidence,
 limits, proxy settings and the launch checklist.
 

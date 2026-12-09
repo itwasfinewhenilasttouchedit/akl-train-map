@@ -36,9 +36,25 @@ Production (S21): cloudflared connects to `localhost:8731`, and docker-proxy for
 - 5 onboardings an hour site-wide.
 - One abuser can exhaust that bucket for everyone (denial of service, but no data exposure).
 
-`client_ip()` now prefers `CF-Connecting-IP` from a trusted peer. Cloudflare overwrites that header. The first `X-Forwarded-For` entry is spoofable through Cloudflare.
+### Client identity fails closed (revised after review t_3be5eb69)
 
-**Launch prerequisite:** set `FLEET_TRUSTED_PROXY_CIDRS=172.18.0.1/32`. Port 8731 is also bound on `0.0.0.0`. LAN clients reach it via DNAT with their own source IP, so they are not trusted. Local processes on S21 are trusted.
+`client_ip()` honours a forwarded address only when BOTH settings are present:
+
+| Setting | Meaning |
+|---|---|
+| `FLEET_TRUSTED_PROXY_CIDRS` | exact peer address(es) of the proxy as seen by the app socket |
+| `FLEET_CLIENT_IP_HEADER` | the ONE header that proxy sets authoritatively (Cloudflare: `cf-connecting-ip`) |
+
+- Trusted peer, header present once and a valid IP: that IP.
+- Trusted peer, header missing / invalid / repeated: the shared `unattributed-via-proxy` bucket. There is NO fallback to `Fly-Client-IP` or `X-Forwarded-For` (a client can forge the first XFF entry through Cloudflare).
+- CIDRs set but no header configured: forwarded identity is ignored (peer address used), with a one-time warning.
+- Untrusted peer: every forwarding header is ignored.
+
+**Do not simply set `FLEET_TRUSTED_PROXY_CIDRS=172.18.0.1/32`.** 172.18.0.1 is the Docker bridge gateway. It is not proof of Cloudflare ingress: `compose.selfhosted.yaml` publishes `8731` on all interfaces, and with docker-proxy any host-local process (and possibly other Docker paths) also arrives from the gateway and could set `CF-Connecting-IP` itself. Enabling forwarded identity therefore requires, in order:
+1. An isolated ingress: publish the app port on loopback only (or a dedicated network that only `cloudflared` can reach), so the only thing connecting from the trusted peer is the tunnel. Record the compose/network change and get it reviewed; it changes prod.
+2. Verify on S21, from the container's view (`/proc/net/tcp` or a temporary peer log), the peer address for: tunnel traffic; a LAN client hitting `<S21>:8731`; a host-local `curl`; another container on the same and on the default bridge; and Uvicorn's own `--proxy-headers`/`FORWARDED_ALLOW_IPS` behaviour (`src/server.py` runs Uvicorn directly; its default trusts XFF only from 127.0.0.1, which must stay outside the trusted set). Only the tunnel may map to the trusted CIDR.
+3. Then set both `FLEET_TRUSTED_PROXY_CIDRS` (that exact peer) and `FLEET_CLIENT_IP_HEADER=cf-connecting-ip`, and confirm that a forged `CF-Connecting-IP` from a non-tunnel path is ignored.
+Until then the shared bucket stays: degraded fairness, not spoofable identity.
 
 Limits (env-overridable, `AGENT_*`):
 
@@ -50,16 +66,29 @@ Limits (env-overridable, `AGENT_*`):
 | Verify per client | 20/h |
 | Code attempts | 5 per code |
 | Bad keys per client | 60/h |
-| Per key | 600/h, 5000/day |
-| Rotations | 10/day |
+| Per agent account (all its keys; rotation/reissue does not reset) | 600/h, 5000/day |
+| Rotations per agent account | 10/day |
+
+Rate buckets share one table but each row stores its own expiry, so an hourly check never prunes a still-current daily bucket (the reviewed head did; daily caps were unreliable). Expired buckets are also purged on a timer.
 
 ## Security properties
 
-- **Codes:** 8 digits from `secrets`, stored as HMAC-SHA256 with a per-code salt. 10 min TTL. Single use (deleted before the key is issued). 5 attempts. Dropped if the email fails to send.
+- **Codes:** 8 digits from `secrets`, stored as HMAC-SHA256 with a per-code salt. 10 min TTL. Single use (deleted before the key is issued). 5 attempts. If the email fails to send, only THAT issued challenge is dropped (matched on its digest), so an older failed send cannot delete a newer delivered code. The unknown/expired path does the same digest, constant-time compare and one write as the wrong-code path; any residual timing difference is bounded by the 20/h per-client verify cap.
 - **Anti-enumeration:** onboarding always answers the same 202 for valid input. Verification failures are always `invalid_or_expired`. The one exception is `agent_limit`, and only a holder of a valid code can reach it.
 - **Keys:** `hoki_` + 32 random bytes (urlsafe). Shown once. Stored as SHA-256 plus a display prefix. Scope `read`. Rotate, self-revoke and admin revoke are supported. Re-verifying an agent reissues its key and revokes the old one.
-- **Logging:** nothing logs codes, keys or emails. Failures log the exception type only. `/api/agent/*` is `no-store`.
+- **Logging:** nothing logs codes, keys or emails. Mail failures (agent codes AND Fleet magic links) log a failure class only, e.g. `magic-link delivery failed: tls-certificate-verification (SSLCertVerificationError)`, never the exception text (SMTP errors can embed the recipient) or a traceback. `/api/agent/*` is `no-store`.
+- **Fleet TLS failures are visible:** `ssl.SSLCertVerificationError` is a `ValueError`; the reviewed head swallowed it as "invalid address" with no log. Validation and delivery are now separate, so the client still gets the generic 200 and the operator gets the class-only line. Before any merge that deploys, confirm S21's runtime CA bundle and SMTP hostname verify (not tested from S21).
+- **MCP/REST request bounds:** the key is looked up and the per-account limits charged BEFORE any body is read. Bodies are read incrementally and abandoned past 8 KB with or without Content-Length (REST onboarding too). Every MCP POST checks Content-Type, Accept and MCP-Protocol-Version; ids must be string/integer; params/arguments must be objects; tool names must be strings; arguments are validated against the advertised `inputSchema` (string maxLength 80, integer ranges, no extra properties).
 - **SMTP:** the TLS certificate is now verified (`ssl.create_default_context()`). Before this, smtplib's default context did not verify it. This also applies to Fleet magic links.
-- **Data isolation:** agent responses are whitelisted per field. Rider reports, risk, accounts, rides and leaderboards are never read.
-- **Polling:** no new feed poller. Agents read the same `STATE`, the 15 s departures cache, the 300 s alerts cache and the baked GTFS.
-- **Retention:** pending codes ≤10 min; usage 90 days; revoked keys 30 days; empty accounts are forgotten.
+- **Data isolation:** agent responses are whitelisted per field. The agent departure board (`server._departure_board(rider_risk=False)`) never calls `feedback.summary`, so rider reports and report-based risk are not even computed for agents; only AT's unit assignment is attached. Accounts, rides and leaderboards are never read.
+- **Upstream reads (not cache-only):** no new feed poller. Agents read `STATE` (20 s poller), the baked GTFS, and two caches shared with the public map: the AT station departure board (15 s) and service alerts (300 s). On a miss those helpers fetch from AT exactly as for a map visitor, so agent traffic can cause upstream board/alert requests (bounded by the per-account limits). Vehicles, stations, terminals and ferry departures never fetch upstream.
+- **Scheduled vs live:** vehicles = live (positions may be interpolated, see `meta.positions`); rail departures = `live` when AT's board answered (per row `live` true = prediction, false = AT scheduled time) and `scheduled` for the whole board when it fell back to GTFS; ferry departures = always `scheduled` (`vessel_tracked_live` only means a vessel is reporting on that trip); alerts = live. The unit tests cover the labelling with fixtures, not live AT realtime data.
+- **Retention:** a timer started with the app (every `AGENT_PURGE_INTERVAL`, default 300 s, whether or not `AGENT_ACCESS` is on) purges expired codes, usage over 90 days, revoked keys after 30 days, empty accounts, and expired rate buckets. It no longer depends on someone onboarding.
+
+## Launch checklist (none of these is done; public launch is ON HOLD)
+
+1. Written confirmation from AT that real-time API data may be re-served to third-party API/MCP consumers with attribution.
+2. Explicit production authorisation from the site owner.
+3. Proxy ingress isolated and verified as above, then both proxy settings set.
+4. S21 runtime SMTP TLS verified (CA bundle + hostname) without sending real mail to third parties.
+5. Independent review and exact-head gate of the head being shipped; `AGENT_ACCESS` stays unset/off until 1-4 are done.

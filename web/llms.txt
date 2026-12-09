@@ -55,8 +55,10 @@ Key management (POST, same Bearer key):
 `/api/agent/v1/key/rotate` returns a new key once and revokes the current one.
 `/api/agent/v1/key/revoke` stops the current key working.
 
-Limits per key: 600 requests/hour, 5000/day (429 with Retry-After). Onboarding
-and verification are also rate limited per client and globally.
+Limits per agent (shared by all of that agent's keys, so rotating or reissuing
+a key does not reset them): 600 requests/hour, 5000/day, 10 key rotations/day
+(429 with Retry-After). Onboarding and verification are also rate limited per
+client, per address and globally.
 
 ## Every answer has `data` and `meta`
 
@@ -68,8 +70,10 @@ and verification are also rate limited per client and globally.
 - `retrieved_at`: when Hoki built this answer (UTC).
 - Live answers: `feed_generated_at`, `data_age_s` (age of Hoki's cached
   poll), `upstream_feed_age_s`, `stale`, `warming`, `positions` (GPS vs
-  interpolated from predictions). Hoki polls AT every 20 s; departure boards
-  are cached up to 15 s; alerts up to 300 s.
+  interpolated from predictions). Hoki polls AT every 20 s for vehicles.
+  Station departure boards (15 s) and alerts (up to 300 s) come from caches
+  shared with the public map: on a cache miss Hoki fetches from AT, exactly as
+  it does for a map visitor, and the result then serves everyone.
 - Scheduled/reference answers: `gtfs_feed_version`, `gtfs_valid_from`,
   `gtfs_valid_to`, `gtfs_baked_on`, `schedule_past_end`.
 - `source`, `provenance`: where the rows came from, in plain words.
@@ -77,9 +81,12 @@ and verification are also rate limited per client and globally.
   `notice`.
 
 Rules for showing the data to people:
-- Never present `scheduled` times as live. Per row, a train departure is live
-  only when `live` is true; a vehicle's ETA only when `eta_is_live_prediction`
-  is true. Ferry departures are always timetable times; `vessel_tracked_live`
+- Never present `scheduled` times as live. Train departures: when
+  `meta.data_kind` is `live` the rows come from AT's own departure board, and a
+  row is a real-time prediction only when its `live` is true (`live: false`
+  rows are AT's scheduled time). When `meta.data_kind` is `scheduled`, AT's
+  board was unavailable and EVERY row is a timetable time. A vehicle's ETA is
+  live only when `eta_is_live_prediction` is true. Ferry departures are always timetable times; `vessel_tracked_live`
   only means a vessel on that trip is reporting GPS.
 - If `stale` is true or `data_age_s` is more than about 90, say the data may be old.
 - Keep the attribution: "Contains data from Auckland Transport."
@@ -99,6 +106,13 @@ Example (shortened):
 Endpoint: `https://hoki.co.nz/api/agent/mcp` (Streamable HTTP, JSON responses,
 no sessions, POST only). Same `Authorization: Bearer hoki_...` header.
 Protocol versions 2025-06-18, 2025-03-26, 2024-11-05.
+Every POST needs `Content-Type: application/json` (else 415) and, if `Accept`
+is sent, it must allow `application/json` (else 406). An `MCP-Protocol-Version`
+header, if sent, must be one of the versions above (else 400). Bodies over
+8 KB are refused (413), chunked or not; batches are not supported. Request
+ids must be strings or integers. Tool arguments are checked against each
+tool's `inputSchema` (strings at most 80 characters, `limit` an integer 1-20,
+no extra properties); a violation is a tool result with `isError: true`.
 
 Tools (all read-only): `hoki_status`, `list_vehicles`, `list_stations`,
 `station_departures`, `list_ferry_terminals`, `ferry_departures`,
@@ -124,9 +138,13 @@ Raw call:
   says its open data is licensed CC BY 4.0, and the GTFS timetable is published
   there. Real-time data comes from the AT developer portal under AT's API terms
   of use (https://dev-portal.at.govt.nz/api-terms-of-use).
-- Hoki adds no new polling of AT for agents: agents read the same cache the map uses.
+- Hoki runs no extra poller for agents. Agents read the caches the map uses;
+  a departures or alerts cache miss makes the same single upstream request a
+  map visitor would. Vehicles, stations, terminals and ferry sailings never
+  trigger an upstream request.
 - Stored about you: operator email, agent name, key hash and prefix, and per-day
   request counts per endpoint (no IPs, no query strings), kept 90 days. Codes are
-  stored only as salted hashes and deleted on use or expiry. Revoked keys and
+  stored only as salted hashes and deleted on use, or within about 5 minutes
+  of expiring. Revoked keys and
   their counts are deleted after 30 days.
 - No uptime or accuracy guarantee. For journeys that matter, check AT.

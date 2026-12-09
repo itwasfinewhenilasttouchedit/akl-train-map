@@ -223,6 +223,19 @@ def main() -> int:
         assert st == 200 and body["result"]["isError"] is False
         assert body["result"]["structuredContent"]["data"]["terminals"], "terminals via MCP"
         ok += 1
+        # Real server, chunked body with no Content-Length: refused at the cap.
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=20)
+        pad = b'{"jsonrpc":"2.0","id":3,"method":"ping","params":{"pad":"' + b"x" * 50000 + b'"}}'
+        conn.request("POST", "/api/agent/mcp", body=iter([pad[i:i + 4096] for i in range(0, len(pad), 4096)]),
+                     headers={**mcp_h, "Content-Type": "application/json"}, encode_chunked=True)
+        resp = conn.getresponse()
+        assert resp.status == 413, resp.status
+        conn.close()
+        st, body, _ = call("POST", base + "/api/agent/mcp", {"jsonrpc": "2.0", "id": 4, "method": "ping"},
+                           {**mcp_h, "MCP-Protocol-Version": "1999-01-01"})
+        assert st == 400, "unsupported MCP-Protocol-Version"
+        ok += 1
 
         cmd = os.environ.get("MCP_CLIENT_CMD")
         if cmd:
@@ -249,8 +262,73 @@ def main() -> int:
     for s in secrets_seen:
         assert s not in server_log, "secret appeared in the server log"
     ok += 1
+    ok += fleet_untrusted_tls(smtp_port)
     print(f"test_agent_e2e: {ok} checks passed (local TLS SMTP capture; no real email sent)")
     return 0
+
+
+def fleet_untrusted_tls(smtp_port: int) -> int:
+    """Fleet sign-in, agent access OFF, SMTP cert NOT trusted (no SSL_CERT_FILE).
+
+    Delivery must fail closed (no mail), the client must get the same generic
+    200, and the operator must get a log line naming the failure class, with
+    neither the recipient nor the sign-in token in it. Regression: the cert
+    error is a ValueError and used to be swallowed silently.
+    """
+    http_port = free_port()
+    base = f"http://127.0.0.1:{http_port}"
+    env = {**os.environ,
+           "LIVE_FEED": "off", "ARCHIVE_DB": "off", "AGENT_ACCESS": "off",
+           "FEEDBACK_DB": str(TMP / "fleet-untrusted.db"),
+           "FLEET_SMTP_HOST": "localhost", "FLEET_SMTP_PORT": str(smtp_port),
+           "FLEET_SMTP_TLS_MODE": "implicit_tls", "FLEET_SMTP_FROM": "noreply@hoki.test",
+           "FLEET_SMTP_USER": "test-user", "FLEET_SMTP_PASSWORD": "test-only-password",
+           "PYTHONUNBUFFERED": "1"}
+    for name in ("AT_API_KEY", "SSL_CERT_FILE", "SSL_CERT_DIR", "ACCESS_LOG"):
+        env.pop(name, None)
+    log = open(TMP / "server-untrusted.log", "w+")
+    proc = subprocess.Popen([sys.executable, "-W", "ignore", "-m", "uvicorn", "server:app",
+                             "--host", "127.0.0.1", "--port", str(http_port)],
+                            cwd=SRC, env=env, stdout=log, stderr=subprocess.STDOUT)
+    n = 0
+    rider = "untrusted-rider@example.test"
+    mails_before = len(MAILS)
+    try:
+        for _ in range(120):
+            try:
+                if call("GET", base + "/api/health")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        else:
+            raise SystemExit("untrusted-TLS server did not start")
+        st, body, _ = call("POST", base + "/api/auth/request", {"email": rider})
+        assert st == 200 and body["ok"] is True, (st, body)
+        n += 1
+        st, _, _ = call("POST", base + "/api/agent/onboard",
+                        {"agent_name": "Off Bot", "email": rider})
+        assert st == 503, "agent onboarding must be closed with AGENT_ACCESS=off"
+        n += 1
+        time.sleep(0.5)
+        assert len(MAILS) == mails_before, "mail delivered over an untrusted certificate"
+        n += 1
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    log.seek(0)
+    server_log = log.read()
+    assert ("magic-link delivery failed: tls-certificate-verification (SSLCertVerificationError)"
+            in server_log), "TLS delivery failure was not logged"
+    for leak in (rider, "auth-token", "test-only-password", "Traceback"):
+        assert leak not in server_log, "delivery failure log leaked %r" % leak
+    n += 1
+    print("Fleet, agent access off: untrusted SMTP cert -> no mail, generic 200, "
+          "class-only operator log")
+    return n
 
 
 if __name__ == "__main__":

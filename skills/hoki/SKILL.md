@@ -42,8 +42,10 @@ and use its tools (`hoki_status`, `station_departures`, `list_vehicles`, ...).
 ## How to report the answer
 
 - Read `meta.data_kind`. `live` = from AT real-time feeds via Hoki's cache;
-  `scheduled` = timetable only. Say "scheduled" when it is. Per departure row,
-  only `live: true` is a live prediction. Ferry departures are always scheduled.
+  `scheduled` = timetable only. Say "scheduled" when it is. In a `live`
+  train board only rows with `live: true` are predictions; in a `scheduled`
+  board (AT's board unavailable) every row is a timetable time. Ferry
+  departures are always scheduled.
 - If `meta.stale` is true, `meta.warming` is true, or `meta.data_age_s` > 90,
   tell the user the live data may be out of date.
 - Include "Data: Auckland Transport, via hoki.co.nz" when you show results.
@@ -51,7 +53,9 @@ and use its tools (`hoki_status`, `station_departures`, `list_vehicles`, ...).
 
 ## Limits and housekeeping
 
-- 600 requests/hour and 5000/day per key; on 429, wait for `Retry-After`.
+- 600 requests/hour and 5000/day per agent (all its keys together; rotating
+  does not reset them); on 429, wait for `Retry-After`. A departures or alerts
+  cache miss makes Hoki ask AT, so do not sweep every station.
   Cache answers for at least 15 s; do not poll faster than every 20 s.
 - Lost key: onboard again with the same agent name (the old key is revoked).
 - Leaked key: `POST /api/agent/v1/key/rotate` (new key, old revoked) or
