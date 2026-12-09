@@ -497,6 +497,9 @@ body.pixel #menubtn {
   border: 2px solid #626D7E;
 }
 #menu .mitem:hover { background: #2c3a4e; }
+/* The Timetables item is a link (it leaves the map for /timetables), so it
+   needs a button's vertical centring and no underline. */
+#menu a.mitem { display: flex; align-items: center; text-decoration: none; }
 #menu .mitem:focus-visible,
 #menu #skinbtn:focus-visible { outline: 3px solid var(--e-copper); outline-offset: 2px; }
 body.pixel #menu {

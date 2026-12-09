@@ -1,8 +1,11 @@
-# Auckland Live Train Map
+# Auckland Live Train & Ferry Map
 
 A self-hosted website showing every Auckland train moving on a map in real
 time — real GPS positions, headings, occupancy, live delays and **unit numbers**
 (AMP 973) — with an automatic keyless fallback if no API key is configured.
+Auckland ferries are on the map too (terminals, sailings and live vessels where
+AT reports them), and every train line and ferry route has a crawlable
+scheduled timetable page (`/timetables`), baked from AT's GTFS at build time.
 
 ![screenshot](output/map.png)
 
