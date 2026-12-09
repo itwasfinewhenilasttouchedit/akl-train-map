@@ -291,60 +291,124 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
 <meta name="twitter:image" content="{SITE}/static/share-card.png">
 {jsonld}
 <style>
-  :root {{ --bg:#0d1117; --panel:#161c24; --fg:#e8edf2; --muted:#8a97a6;
-          --line:#2b3440; --edge:#626D7E; --accent:#1F5BD7; --focus:#7FB3FF; }}
+  /* Hikari daylight, the map's default skin, for the server-rendered pages:
+     white car-body cards with a sky inner line, pixel-face headings, the
+     livery band (2px copper over ao) as the rule under section titles, and
+     the map header's sky + Auckland horizon as the page header. Fonts are the
+     map's own self-hosted Latin subsets (23 KB, no third-party request). */
+  @import url('/static/fonts/pixelfonts.css');
+  :root {{ --bg:#ffffff; --fg:#15202e; --muted:#566675; --line:#c4d9ea;
+          --sky:#d8ecf9; --skyhi:#eef7fd; --ao:#16417a; --copper:#c7a252;
+          --pine:#2a6137; --shadow:rgba(21,101,168,.24); --focus:#16417a; }}
   html,body {{ margin:0; background:var(--bg); color:var(--fg);
                font:15px/1.5 "Segoe UI",system-ui,sans-serif; }}
-  main {{ max-width:720px; margin:0 auto; padding:18px 16px 60px; }}
+  .hk {{ height:88px; position:relative;
+         background:
+           url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='28' shape-rendering='crispEdges'%3E%3Cpath fill='%237cbf63' d='M0 22h2v6h-2zM2 22h2v6h-2zM4 22h2v6h-2zM6 22h2v6h-2zM8 22h2v6h-2zM10 22h2v6h-2zM12 22h2v6h-2zM14 22h2v6h-2zM16 22h2v6h-2zM18 22h2v6h-2zM20 22h2v6h-2zM22 22h2v6h-2zM24 22h2v6h-2zM26 20h2v8h-2zM28 18h2v10h-2zM30 16h2v12h-2zM32 16h2v12h-2zM34 14h2v14h-2zM36 12h2v16h-2zM38 10h2v18h-2zM40 8h2v20h-2zM42 10h2v18h-2zM44 8h2v20h-2zM46 8h2v20h-2zM48 10h2v18h-2zM50 8h2v20h-2zM52 10h2v18h-2zM54 12h2v16h-2zM56 14h2v14h-2zM58 16h2v12h-2zM60 16h2v12h-2zM62 18h2v10h-2zM64 20h2v8h-2zM66 22h2v6h-2zM68 24h2v4h-2zM70 24h2v4h-2zM72 26h2v2h-2zM74 26h2v2h-2zM76 26h2v2h-2zM78 26h2v2h-2zM80 26h2v2h-2zM82 26h2v2h-2zM84 24h2v4h-2zM86 24h2v4h-2zM88 24h2v4h-2zM90 24h2v4h-2zM92 24h2v4h-2zM94 24h2v4h-2zM96 22h2v6h-2zM98 22h2v6h-2zM100 22h2v6h-2zM102 22h2v6h-2zM104 22h2v6h-2zM106 22h2v6h-2zM108 22h2v6h-2zM110 22h2v6h-2zM112 22h2v6h-2zM114 22h2v6h-2zM116 22h2v6h-2zM118 22h2v6h-2zM120 22h2v6h-2zM122 22h2v6h-2zM124 22h2v6h-2zM126 22h2v6h-2zM128 22h2v6h-2zM130 22h2v6h-2zM132 22h2v6h-2zM134 22h2v6h-2zM136 20h2v8h-2zM138 20h2v8h-2zM140 20h2v8h-2zM142 20h2v8h-2zM144 20h2v8h-2zM146 20h2v8h-2zM148 18h2v10h-2zM150 18h2v10h-2zM152 20h2v8h-2zM154 20h2v8h-2zM156 22h2v6h-2zM158 24h2v4h-2zM160 24h2v4h-2zM162 24h2v4h-2zM164 24h2v4h-2zM166 24h2v4h-2zM168 24h2v4h-2zM170 24h2v4h-2zM172 24h2v4h-2zM174 24h2v4h-2zM176 24h2v4h-2zM178 24h2v4h-2zM180 24h2v4h-2zM182 24h2v4h-2zM184 26h2v2h-2zM186 26h2v2h-2zM188 26h2v2h-2zM190 26h2v2h-2zM192 26h2v2h-2z'/%3E%3Cpath fill='%232a6137' d='M0 22h2v2h-2zM2 22h2v2h-2zM4 22h2v2h-2zM6 22h2v2h-2zM8 22h2v2h-2zM10 22h2v2h-2zM12 22h2v2h-2zM14 22h2v2h-2zM16 22h2v2h-2zM18 22h2v2h-2zM20 22h2v2h-2zM22 22h2v2h-2zM24 22h2v2h-2zM26 20h2v2h-2zM28 18h2v2h-2zM30 16h2v2h-2zM32 16h2v2h-2zM34 14h2v2h-2zM36 12h2v2h-2zM38 10h2v2h-2zM40 8h2v2h-2zM42 10h2v2h-2zM44 8h2v2h-2zM46 8h2v2h-2zM48 10h2v2h-2zM50 8h2v2h-2zM52 10h2v2h-2zM54 12h2v2h-2zM56 14h2v2h-2zM58 16h2v2h-2zM60 16h2v2h-2zM62 18h2v2h-2zM64 20h2v2h-2zM66 22h2v2h-2zM68 24h2v2h-2zM70 24h2v2h-2zM72 26h2v2h-2zM74 26h2v2h-2zM76 26h2v2h-2zM78 26h2v2h-2zM80 26h2v2h-2zM82 26h2v2h-2zM84 24h2v2h-2zM86 24h2v2h-2zM88 24h2v2h-2zM90 24h2v2h-2zM92 24h2v2h-2zM94 24h2v2h-2zM96 22h2v2h-2zM98 22h2v2h-2zM100 22h2v2h-2zM102 22h2v2h-2zM104 22h2v2h-2zM106 22h2v2h-2zM108 22h2v2h-2zM110 22h2v2h-2zM112 22h2v2h-2zM114 22h2v2h-2zM116 22h2v2h-2zM118 22h2v2h-2zM120 22h2v2h-2zM122 22h2v2h-2zM124 22h2v2h-2zM126 22h2v2h-2zM128 22h2v2h-2zM130 22h2v2h-2zM132 22h2v2h-2zM134 22h2v2h-2zM136 20h2v2h-2zM138 20h2v2h-2zM140 20h2v2h-2zM142 20h2v2h-2zM144 20h2v2h-2zM146 20h2v2h-2zM148 18h2v2h-2zM150 18h2v2h-2zM152 20h2v2h-2zM154 20h2v2h-2zM156 22h2v2h-2zM158 24h2v2h-2zM160 24h2v2h-2zM162 24h2v2h-2zM164 24h2v2h-2zM166 24h2v2h-2zM168 24h2v2h-2zM170 24h2v2h-2zM172 24h2v2h-2zM174 24h2v2h-2zM176 24h2v2h-2zM178 24h2v2h-2zM180 24h2v2h-2zM182 24h2v2h-2zM184 26h2v2h-2zM186 26h2v2h-2zM188 26h2v2h-2zM190 26h2v2h-2zM192 26h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M14 25h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M46 11h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M120 25h2v2h-2z'/%3E%3Cpath fill='%239fd684' d='M140 23h2v2h-2z'/%3E%3C/svg%3E") no-repeat 0 calc(100% - 8px) / 200px 28px,
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='124' height='20' shape-rendering='crispEdges'%3E%3Cpath fill='%236f9e8c' d='M0 18h2v2h-2zM2 18h2v2h-2zM4 18h2v2h-2zM6 18h2v2h-2zM8 18h2v2h-2zM10 18h2v2h-2zM12 18h2v2h-2zM14 18h2v2h-2zM16 16h2v4h-2zM18 16h2v4h-2zM20 16h2v4h-2zM22 16h2v4h-2zM24 16h2v4h-2zM26 14h2v6h-2zM28 14h2v6h-2zM30 14h2v6h-2zM32 14h2v6h-2zM34 12h2v8h-2zM36 12h2v8h-2zM38 12h2v8h-2zM40 10h2v10h-2zM42 10h2v10h-2zM44 10h2v10h-2zM46 10h2v10h-2zM48 8h2v12h-2zM50 8h2v12h-2zM52 8h2v12h-2zM54 4h2v16h-2zM56 4h2v16h-2zM58 4h2v16h-2zM60 2h2v18h-2zM62 2h2v18h-2zM64 2h2v18h-2zM66 2h2v18h-2zM68 4h2v16h-2zM70 8h2v12h-2zM72 8h2v12h-2zM74 8h2v12h-2zM76 10h2v10h-2zM78 10h2v10h-2zM80 10h2v10h-2zM82 10h2v10h-2zM84 12h2v8h-2zM86 12h2v8h-2zM88 12h2v8h-2zM90 14h2v6h-2zM92 14h2v6h-2zM94 14h2v6h-2zM96 14h2v6h-2zM98 16h2v4h-2zM100 16h2v4h-2zM102 16h2v4h-2zM104 16h2v4h-2zM106 16h2v4h-2zM108 18h2v2h-2zM110 18h2v2h-2zM112 18h2v2h-2zM114 18h2v2h-2zM116 18h2v2h-2zM118 18h2v2h-2zM120 18h2v2h-2zM122 18h2v2h-2z'/%3E%3Cpath fill='%23557f70' d='M0 18h2v2h-2zM2 18h2v2h-2zM4 18h2v2h-2zM6 18h2v2h-2zM8 18h2v2h-2zM10 18h2v2h-2zM12 18h2v2h-2zM14 18h2v2h-2zM16 16h2v2h-2zM18 16h2v2h-2zM20 16h2v2h-2zM22 16h2v2h-2zM24 16h2v2h-2zM26 14h2v2h-2zM28 14h2v2h-2zM30 14h2v2h-2zM32 14h2v2h-2zM34 12h2v2h-2zM36 12h2v2h-2zM38 12h2v2h-2zM40 10h2v2h-2zM42 10h2v2h-2zM44 10h2v2h-2zM46 10h2v2h-2zM48 8h2v2h-2zM50 8h2v2h-2zM52 8h2v2h-2zM54 4h2v2h-2zM56 4h2v2h-2zM58 4h2v2h-2zM60 2h2v2h-2zM62 2h2v2h-2zM64 2h2v2h-2zM66 2h2v2h-2zM68 4h2v2h-2zM70 8h2v2h-2zM72 8h2v2h-2zM74 8h2v2h-2zM76 10h2v2h-2zM78 10h2v2h-2zM80 10h2v2h-2zM82 10h2v2h-2zM84 12h2v2h-2zM86 12h2v2h-2zM88 12h2v2h-2zM90 14h2v2h-2zM92 14h2v2h-2zM94 14h2v2h-2zM96 14h2v2h-2zM98 16h2v2h-2zM100 16h2v2h-2zM102 16h2v2h-2zM104 16h2v2h-2zM106 16h2v2h-2zM108 18h2v2h-2zM110 18h2v2h-2zM112 18h2v2h-2zM114 18h2v2h-2zM116 18h2v2h-2zM118 18h2v2h-2zM120 18h2v2h-2zM122 18h2v2h-2z'/%3E%3Cpath fill='%2386b5a2' d='M42 12h12v2h-12z'/%3E%3C/svg%3E") no-repeat calc(100% - 10px) calc(100% - 12px) / 124px 20px,
+    linear-gradient(#a8d8f3, #a8d8f3) no-repeat 0 calc(100% - 8px) / 100% 6px,
+    linear-gradient(#cbe8f8, #cbe8f8) no-repeat 0 calc(100% - 14px) / 100% 2px,
+           linear-gradient(to bottom, var(--skyhi) 0 40%, var(--sky) 40% calc(100% - 8px),
+                           var(--copper) calc(100% - 8px) calc(100% - 6px), var(--ao) calc(100% - 6px) 100%);
+         image-rendering:pixelated; }}
+  .hkin {{ max-width:720px; margin:0 auto; padding:14px 16px 0; }}
+  .hk.wide .hkin {{ max-width:1100px; }}
+  .hkbrand {{ display:inline-flex; align-items:baseline; gap:10px; color:var(--ao);
+              text-decoration:none; min-height:44px; }}
+  .hkword {{ font-family:'Press Start 2P',monospace; font-size:16px; }}
+  .hksub {{ font-family:'Pixelify Sans',monospace; font-size:14px; opacity:.85; }}
+  .hkbrand:hover .hksub {{ text-decoration:underline; }}
+  main {{ max-width:720px; margin:0 auto; padding:10px 16px 60px; }}
   main.wide {{ max-width:1100px; }}
-  a {{ color:var(--focus); }}
-  a:focus-visible {{ outline:2px solid var(--focus); outline-offset:2px; }}
-  h1 {{ font-size:22px; margin:14px 0 4px; }}
-  h2 {{ font-size:15px; margin:22px 0 6px; color:var(--muted);
-        text-transform:uppercase; letter-spacing:.06em; }}
+  a {{ color:var(--ao); }}
+  a:focus-visible, .chip:focus-visible, .mapcta:focus-visible {{ outline:3px solid var(--copper); outline-offset:2px; }}
+  /* Long, descriptive SEO titles: the rounder pixel face stays legible over
+     two or three lines where Press Start 2P turns into a wall. */
+  h1 {{ font-family:'Pixelify Sans',monospace; font-weight:700; font-size:25px;
+        line-height:1.2; color:var(--ao); margin:18px 0 10px; }}
+  h2 {{ font-family:'Press Start 2P',monospace; font-weight:normal; font-size:9px;
+        letter-spacing:.02em; text-transform:uppercase; color:var(--ao);
+        margin:26px 0 8px; padding-bottom:10px;
+        background:linear-gradient(to top, var(--ao) 0 3px, var(--copper) 3px 5px, transparent 5px) no-repeat; }}
   h3 {{ font-size:15px; margin:16px 0 6px; }}
+  h3 a {{ font-family:'Pixelify Sans',monospace; font-size:17px; }}
   .sub {{ color:var(--muted); font-size:13px; margin:0 0 6px; }}
-  .card {{ background:var(--panel); border:1px solid var(--line);
-           border-radius:12px; padding:12px 14px; margin:10px 0; }}
-  .warn {{ background:#45321d; color:#f0a35e; border-radius:6px;
-           padding:7px 9px; margin:6px 0; font-size:13.5px; }}
-  .ok {{ color:#8fd98f; font-size:13.5px; }}
+  .card {{ background:#fff; border:2px solid var(--ao);
+           box-shadow:inset 0 0 0 2px #fff, inset 0 0 0 4px var(--sky), 4px 4px 0 0 var(--shadow);
+           padding:14px 16px; margin:12px 0; }}
+  .card code {{ font-size:11.5px; overflow-wrap:anywhere; color:var(--muted); }}
+  .warn {{ background:#fff3c4; color:#4a3700; border:2px solid #b8860b;
+           padding:8px 10px; margin:8px 0; font-size:13.5px; }}
+  .warn a {{ color:#4a3700; }}
+  .ok {{ color:var(--pine); font-size:13.5px; }}
   ul.cols {{ list-style:none; padding:0; margin:0; display:flex;
-             flex-wrap:wrap; gap:6px 10px; }}
+             flex-wrap:wrap; gap:8px 8px; }}
   ul.cols li {{ margin:0; }}
-  .chip {{ display:inline-block; background:#1b2430; border:1px solid var(--edge);
-           border-radius:999px; padding:3px 10px; font-size:13px;
-           text-decoration:none; }}
-  .chip[aria-current] {{ background:var(--accent); color:#fff; border-color:var(--accent); }}
-  .mapcta {{ display:inline-block; background:var(--accent); color:#fff;
-             border-radius:8px; padding:8px 14px; text-decoration:none;
-             font-size:14px; margin-top:6px; }}
+  .chip {{ display:inline-flex; align-items:center; min-height:40px; box-sizing:border-box;
+           padding:0 12px; background:#fff; color:var(--ao);
+           border:2px solid #9db3c9; box-shadow:none;
+           font-family:'Pixelify Sans',monospace; font-size:14px; text-decoration:none; }}
+  .chip:hover {{ background:var(--skyhi); border-color:var(--ao); }}
+  .chip[aria-current] {{ background:var(--ao); color:#fff; border-color:var(--ao);
+                         box-shadow:inset 0 -2px 0 var(--copper), 2px 2px 0 0 var(--shadow); }}
+  .mapcta {{ display:inline-flex; align-items:center; gap:8px; min-height:44px;
+             box-sizing:border-box; padding:0 14px; margin-top:8px;
+             background:var(--ao); color:#fff; text-decoration:none; font-size:14px;
+             box-shadow:inset 0 -3px 0 var(--copper), 4px 4px 0 0 var(--shadow); }}
+  .mapcta::before {{ content:'A'; font-family:'Press Start 2P',monospace; font-size:8px;
+                     line-height:1; padding:4px 5px; background:#fff; color:var(--ao); }}
   /* Timetable grid. The wrapper scrolls in BOTH axes so the sticky header
      row works (a sticky element sticks to its nearest scroll container) and
-     a phone scrolls sideways through the stations instead of squashing them. */
-  .ttwrap {{ overflow:auto; max-height:78vh; border:1px solid var(--line);
-             border-radius:8px; margin:8px 0 4px; -webkit-overflow-scrolling:touch; }}
-  .ttwrap:focus-visible {{ outline:2px solid var(--focus); }}
-  table.tt {{ border-collapse:separate; border-spacing:0; font-size:13px;
+     a phone scrolls sideways through the stations instead of squashing them.
+     The first column (the origin) sticks too, so a row stays identifiable
+     however far right you scroll, and each new hour starts under a firmer
+     rule so the eye can jump to "around 8". */
+  .ttwrap {{ overflow:auto; max-height:78vh; border:2px solid var(--ao);
+             box-shadow:4px 4px 0 0 var(--shadow); background:#fff;
+             margin:10px 0 6px; -webkit-overflow-scrolling:touch; }}
+  table.tt {{ border-collapse:separate; border-spacing:0; font-size:13.5px;
               font-variant-numeric:tabular-nums; }}
-  table.tt th, table.tt td {{ padding:4px 7px; border-bottom:1px solid var(--line);
+  table.tt:not(.many) {{ width:100%; }}
+  table.tt th, table.tt td {{ padding:5px 8px; border-bottom:1px solid #e3edf6;
                               white-space:nowrap; text-align:center; }}
-  table.tt thead th {{ position:sticky; top:0; background:var(--panel); z-index:1;
-                       vertical-align:bottom; font-weight:600; font-size:12px; }}
+  table.tt thead th {{ position:sticky; top:0; background:var(--skyhi); z-index:2;
+                       vertical-align:bottom; font-weight:normal;
+                       font-family:'Pixelify Sans',monospace; font-size:13px;
+                       border-bottom:2px solid var(--ao); }}
   table.tt.many thead th {{ writing-mode:vertical-rl; transform:rotate(180deg);
-                            text-align:left; padding:8px 4px; max-height:140px; }}
+                            text-align:left; padding:8px 5px; max-height:140px; }}
   table.tt thead th a {{ text-decoration:none; }}
-  table.tt td.x {{ color:var(--muted); }}
-  table.tt tbody tr:nth-child(even) td {{ background:#121821; }}
+  table.tt thead th a:hover {{ text-decoration:underline; }}
+  table.tt th:first-child, table.tt td:first-child {{ position:sticky; left:0; z-index:1;
+      background:#fff; box-shadow:inset -2px 0 0 var(--sky); }}
+  table.tt thead th:first-child {{ z-index:3; background:var(--skyhi); }}
+  table.tt td.x {{ color:#9aa8b6; }}
+  table.tt tbody tr:nth-child(even) td {{ background:#f6fafd; }}
+  table.tt tbody tr.hr td {{ border-top:2px solid #9db3c9; }}
+  table.tt tbody tr:hover td {{ background:var(--sky); }}
   .sr {{ position:absolute; width:1px; height:1px; overflow:hidden;
          clip:rect(0 0 0 0); white-space:nowrap; }}
-  footer {{ margin-top:30px; color:var(--muted); font-size:12px;
-            border-top:1px solid var(--line); padding-top:12px; }}
+  /* Next departures as the map's station board: dusk ao ground, amber
+     times, white destinations (contrast on #0f2f5c: amber 7.25, white 12.4,
+     sky 8.9 -- all AAA). */
+  ul.deps {{ list-style:none; margin:8px 0; padding:4px 0; background:#0f2f5c;
+             border:2px solid var(--ao); box-shadow:inset 0 0 0 1px #24508a, 4px 4px 0 0 var(--shadow); }}
+  ul.deps li {{ padding:7px 12px; border-bottom:1px solid #1d4374; }}
+  ul.deps li:last-child {{ border-bottom:0; }}
+  ul.deps strong {{ font-weight:normal; color:#b9d7ee; font-size:14px; }}
+  ul.deps .dt {{ font-family:'Press Start 2P',monospace; font-size:11px; color:#ffb000;
+                 text-shadow:0 0 4px rgba(255,176,0,.35); }}
+  ul.deps .dd {{ color:#f4f8fc; font-weight:600; }}
+  footer {{ margin-top:32px; color:var(--muted); font-size:12px;
+            border-top:1px dashed var(--line); padding-top:12px; }}
 </style>
 </head>
 <body>
+<header class="hk{' wide' if 'class="ttwrap"' in body else ''}"><div class="hkin">
+  <a class="hkbrand" href="/"><span class="hkword">HOKI</span>
+  <span class="hksub">Auckland live train &amp; ferry map</span></a>
+</div></header>
 <main{' class="wide"' if 'class="ttwrap"' in body else ''}>
-  <p class="sub"><a href="/">&larr; Hoki &middot; Auckland live train and ferry map</a></p>
   <h1>{_esc(h1)}</h1>
 {body}
   <footer>
@@ -416,11 +480,14 @@ def _departure_html(departures: list[dict] | None, source: str) -> list[str]:
     if not departures:
         rows.append('  <p>No upcoming departures are available right now.</p>')
         return rows
-    rows.append('  <ul class="cols">')
+    # Same text as before ("18:51 · Newmarket · Southern Line · platform 1");
+    # the spans only let the page style it as the map's departure board.
+    rows.append('  <ul class="deps">')
     for d in departures[:6]:
-        bits = [_esc(str(d.get("dep") or "")), _esc(str(d.get("dest") or "the listed destination"))]
-        if d.get("route"): bits.append(_route_display(str(d["route"])))
-        if d.get("platform"): bits.append("platform " + _esc(str(d["platform"])))
+        bits = [f'<span class="dt">{_esc(str(d.get("dep") or ""))}</span>',
+                f'<span class="dd">{_esc(str(d.get("dest") or "the listed destination"))}</span>']
+        if d.get("route"): bits.append(f'<span class="dl">{_esc(_route_display(str(d["route"])))}</span>')
+        if d.get("platform"): bits.append(f'<span class="dp">platform {_esc(str(d["platform"]))}</span>')
         rows.append('    <li><strong>' + ' · '.join(bits) + '</strong></li>')
     rows.append('  </ul>')
     return rows
@@ -793,8 +860,14 @@ def _grid_html(d: dict, gi: int, kind: str, caption: str) -> str:
             head.append(f'<th scope="col"><a href="/terminal/{_esc(terminal_slug(t["name"]))}">'
                         f'{_esc(n)}</a></th>' if t else f'<th scope="col">{_esc(n)}</th>')
     body = []
+    prev_h = None
     for r in rows:
-        body.append("<tr>" + "".join(
+        # A firmer rule where the first time in the row enters a new hour.
+        first = next((m for m in r if m is not None), None)
+        h = None if first is None else (first // 60) % 24
+        cls = ' class="hr"' if body and h is not None and h != prev_h else ''
+        prev_h = h if h is not None else prev_h
+        body.append(f"<tr{cls}>" + "".join(
             '<td class="x">&ndash;</td>' if m is None else f"<td>{tt.fmt(m)}</td>"
             for m in r) + "</tr>")
     return (f'  <div class="ttwrap" tabindex="0" role="region" aria-label="{_esc(caption)}">'
