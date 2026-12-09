@@ -83,8 +83,10 @@ client, per address and globally.
 Rules for showing the data to people:
 - Never present `scheduled` times as live. Train departures: when
   `meta.data_kind` is `live` the rows come from AT's own departure board, and a
-  row is a real-time prediction only when its `live` is true (`live: false`
-  rows are AT's scheduled time). When `meta.data_kind` is `scheduled`, AT's
+  row is a real-time prediction only when its `live` is true: AT is tracking a
+  vehicle for that service and `time` is AT's expected time. Every `live: false`
+  row's `time` is AT's scheduled time (AT is not tracking a vehicle, or sent no
+  expected time); Hoki does not show untracked estimates. When `meta.data_kind` is `scheduled`, AT's
   board was unavailable and EVERY row is a timetable time. A vehicle's ETA is
   live only when `eta_is_live_prediction` is true. Ferry departures are always timetable times; `vessel_tracked_live`
   only means a vessel on that trip is reporting GPS.
@@ -107,9 +109,16 @@ Endpoint: `https://hoki.co.nz/api/agent/mcp` (Streamable HTTP, JSON responses,
 no sessions, POST only). Same `Authorization: Bearer hoki_...` header.
 Protocol versions 2025-06-18, 2025-03-26, 2024-11-05.
 Every POST needs `Content-Type: application/json` (else 415) and, if `Accept`
-is sent, it must allow `application/json` (else 406). An `MCP-Protocol-Version`
+is sent, it must give `application/json` a non-zero quality, judged by the
+most specific matching range, so `application/json;q=0` refuses it even
+alongside `*/*` (else 406). An `MCP-Protocol-Version`
 header, if sent, must be one of the versions above (else 400). Bodies over
-8 KB are refused (413), chunked or not; batches are not supported. Request
+8 KB are refused (413), chunked or not; batches are not supported. Every JSON
+string must be valid Unicode (a lone surrogate escape such as `"\ud800"` is a
+-32700 parse error, HTTP 400). `initialize` must carry `protocolVersion` (a
+string), `capabilities` (an object) and `clientInfo` with string `name` and
+`version` (else a -32602 error); a well-formed but unknown version is answered
+with 2025-06-18. Request
 ids must be strings or integers. Tool arguments are checked against each
 tool's `inputSchema` (strings at most 80 characters, `limit` an integer 1-20,
 no extra properties); a violation is a tool result with `isError: true`.

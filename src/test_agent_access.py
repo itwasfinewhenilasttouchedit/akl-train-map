@@ -55,6 +55,29 @@ async def fake_departures(station, limit):
     if station == "Offline":
         return 200, {"station": station, "source": "timetable", "live_error": "timeout",
                      "departures": [{"dep": "07:00", "dest": "Britomart", "live": False}]}
+    if station == "OfflineFlagged":
+        return 200, {"station": station, "source": "timetable", "live_error": "timeout",
+                     "departures": [{"dep": "07:00", "dest": "Britomart", "live": True},
+                                    {"dep": "07:10", "dest": "Swanson"}]}
+    if station == "Synthetic":
+        # SYNTHETIC movements built to exercise each labelling case of the
+        # real board.to_departures; not data observed from AT's feed.
+        import datetime as dt
+        import board
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def at(minutes):
+            return (now + dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        mv = [{"destinationDisplay": "Tracked", "monitored": True,
+               "scheduledDepartureTime": at(10), "expectedDepartureTime": at(14)},
+              {"destinationDisplay": "Untracked", "monitored": False,
+               "scheduledDepartureTime": at(20), "expectedDepartureTime": at(26)},
+              {"destinationDisplay": "NoExpected", "monitored": True,
+               "scheduledDepartureTime": at(30)},
+              {"destinationDisplay": "ExpectedOnly", "monitored": False,
+               "expectedDepartureTime": at(40)}]
+        return 200, {"station": station, "source": "at-live",
+                     "departures": board.to_departures(mv, [], {}, limit)}
     # The server's agent board is risk-free and carries "unit" itself; a stray
     # "risk" object here must still never reach an agent.
     return 200, {"station": station, "source": "at-live", "departures": [
@@ -136,6 +159,23 @@ for bad in ({"agent_name": "x", "email": "a@b.test"}, {"agent_name": "evil.com/x
     check(r.status_code == 400, f"malformed accepted: {bad}")
 r = c.post("/api/agent/onboard", content=b"x" * 9000, headers={**ip(2), "content-type": "application/json"})
 check(r.status_code == 400, "oversized body")
+# Invalid Unicode in onboarding/verify bodies (review t_d54e5689): a controlled
+# 400 before the address is hashed, stored or mailed; never a 500.
+SMTP_OK["on"] = True
+_mails_before = len(OUTBOX)
+for n_ip, raw in enumerate((b'{"agent_name":"Ok Bot","email":"a\\ud800@b.test"}',
+                            b'{"agent_name":"Ok\\udfffBot","email":"a@b.test"}',
+                            b'{"agent_name":"Ok Bot","email":"a\xed\xa0\x80@b.test"}',
+                            b'{"agent_name":"Ok Bot","email":"a@b.test","\\ud800":1}')):
+    r = c.post("/api/agent/onboard", content=raw, headers={**ip(60 + n_ip), "content-type": "application/json"})
+    check(r.status_code == 400 and "error" in r.json(), f"onboard invalid Unicode: {raw!r}")
+for raw in (b'{"email":"a\\ud800@b.test","code":"12345678"}', b'{"email":"a@b.test","code":"1\\ud8002"}'):
+    r = c.post("/api/agent/verify", content=raw, headers={**ip(64), "content-type": "application/json"})
+    check(r.status_code == 400 and r.json()["reason"] == "invalid_or_expired", f"verify invalid Unicode: {raw!r}")
+check(len(OUTBOX) == _mails_before, "no mail for invalid-Unicode onboarding")
+with sqlite3.connect(os.environ["FEEDBACK_DB"]) as db:
+    check(db.execute("SELECT COUNT(*) FROM agent_pending WHERE email LIKE 'a%@b.test'").fetchone()[0] == 0,
+          "nothing stored for invalid-Unicode onboarding")
 SMTP_OK["on"] = False
 r = onboard("Trip Helper", "op@example.test", ip(3))
 check(r.status_code == 503 and not OUTBOX, "no SMTP must be an honest 503, no fake code")
@@ -258,6 +298,27 @@ check(r["meta"]["data_kind"] == "live" and r["data"]["departures"][0] == {
     "unit": "AMP 123"}, "live departures whitelisted (AT unit, no risk)")
 r = c.get("/api/agent/v1/departures?station=Offline", headers=H).json()
 check(r["meta"]["data_kind"] == "scheduled" and r["meta"]["source"] == "gtfs-timetable", "fallback labelled")
+check(all(d["live"] is False for d in r["data"]["departures"]), "fallback rows never live")
+r = c.get("/api/agent/v1/departures?station=OfflineFlagged", headers=H).json()
+check(r["meta"]["data_kind"] == "scheduled" and r["data"]["departures"]
+      and all(d["live"] is False for d in r["data"]["departures"]),
+      "a stray live flag on a timetable-fallback row is not passed to agents")
+# The real board.to_departures, fed SYNTHETIC movements (constructed to hit each
+# case; not observed from AT), through the agent shaping (review t_d54e5689):
+# live=false must always mean time == scheduled_time.
+r = c.get("/api/agent/v1/departures?station=Synthetic&limit=20", headers=H).json()
+rows = {d["destination"]: d for d in r["data"]["departures"]}
+check(r["meta"]["data_kind"] == "live" and set(rows) == {"Tracked", "Untracked", "NoExpected"},
+      f"synthetic board rows: {sorted(rows)}")
+check(rows["Tracked"]["live"] is True and rows["Tracked"]["time"] != rows["Tracked"]["scheduled_time"],
+      "monitored + expected: live, time is the expected time")
+check(rows["Untracked"]["live"] is False and rows["Untracked"]["time"] == rows["Untracked"]["scheduled_time"],
+      "expected but unmonitored: not live, time is the scheduled time")
+check(rows["NoExpected"]["live"] is False and rows["NoExpected"]["time"] == rows["NoExpected"]["scheduled_time"],
+      "monitored without expected: not live, time is the scheduled time")
+check(all(d["time"] == d["scheduled_time"] for d in rows.values() if not d["live"]),
+      "live=false implies time == scheduled_time")
+check("untracked estimate" in r["meta"]["provenance"], "provenance states the untracked-estimate policy")
 check(c.get("/api/agent/v1/departures?station=Nowhere", headers=H).status_code == 404, "unknown station")
 check(c.get("/api/agent/v1/departures", headers=H).status_code == 400, "missing station")
 r = c.get("/api/agent/v1/ferry/departures?terminal=DEV", headers=H).json()
@@ -293,11 +354,15 @@ def rpc(method, params=None, rid=1, h=None):
     return c.post("/api/agent/mcp", json=msg, headers=h or {**H, "Accept": "application/json, text/event-stream"})
 
 
-r = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                       "clientInfo": {"name": "t", "version": "1"}})
+INIT = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+r = rpc("initialize", INIT)
 check(r.status_code == 200 and r.json()["result"]["protocolVersion"] == "2025-06-18", "mcp init")
-check(rpc("initialize", {"protocolVersion": "1999-01-01"}).json()["result"]["protocolVersion"]
-      in agent_api.MCP_PROTOCOLS, "mcp version negotiation")
+r = rpc("initialize", {**INIT, "protocolVersion": "1999-01-01"})
+check(r.json()["result"]["protocolVersion"] == agent_api.MCP_PROTOCOLS[0],
+      "well-formed unsupported version negotiates to the server's preferred one")
+for v in ("2025-03-26", "2024-11-05"):
+    check(rpc("initialize", {**INIT, "protocolVersion": v}).json()["result"]["protocolVersion"] == v,
+          f"supported version {v} echoed")
 check(rpc("notifications/initialized", rid=None).status_code == 202, "notification 202")
 tools = rpc("tools/list").json()["result"]["tools"]
 check({t["name"] for t in tools} == agent_api._TOOL_NAMES and all(t["annotations"]["readOnlyHint"] for t in tools),
@@ -337,7 +402,29 @@ for bad_id in (None, {"a": 1}, [1], True, 1.5):
     r = raw_rpc({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
     check(r.status_code == 400 and r.json()["error"]["code"] == -32600, f"bad id {bad_id!r}")
 r = raw_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ["x"]}})
-check(r.json()["result"]["protocolVersion"] == agent_api.MCP_PROTOCOLS[0], "unhashable protocolVersion")
+check(r.status_code == 200 and r.json()["error"]["code"] == -32602 and "result" not in r.json(),
+      "list-valued protocolVersion is invalid params, not a negotiation")
+# initialize's REQUIRED fields are shape-checked before any version is chosen
+# (review t_d54e5689): malformed is -32602, only well-formed-but-unknown negotiates.
+for bad_init in ({}, {"protocolVersion": "2025-06-18"},
+                 {**INIT, "protocolVersion": ["2025-06-18"]}, {**INIT, "protocolVersion": 20250618},
+                 {**INIT, "protocolVersion": None}, {**INIT, "protocolVersion": ""},
+                 {**INIT, "protocolVersion": "x" * 65},
+                 {k: v for k, v in INIT.items() if k != "capabilities"}, {**INIT, "capabilities": []},
+                 {**INIT, "capabilities": "all"},
+                 {k: v for k, v in INIT.items() if k != "clientInfo"}, {**INIT, "clientInfo": "t/1"},
+                 {**INIT, "clientInfo": {"name": "t"}}, {**INIT, "clientInfo": {"version": "1"}},
+                 {**INIT, "clientInfo": {"name": 1, "version": "1"}},
+                 {**INIT, "clientInfo": {"name": "t", "version": 1}}):
+    r = raw_rpc({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": bad_init})
+    check(r.status_code == 200 and r.json().get("error", {}).get("code") == -32602
+          and r.json()["id"] == 7, f"malformed initialize accepted: {bad_init!r}")
+r = raw_rpc({"jsonrpc": "2.0", "id": 7, "method": "initialize"})
+check(r.json()["error"]["code"] == -32602, "initialize without params")
+# Optional extra fields from real SDKs (title, icons, capability objects) are fine.
+r = rpc("initialize", {**INIT, "capabilities": {"roots": {"listChanged": True}, "sampling": {}},
+                       "clientInfo": {"name": "t", "version": "1", "title": "T"}})
+check(r.json()["result"]["protocolVersion"] == "2025-06-18", "extra optional initialize fields")
 # Arguments are validated against the advertised inputSchema (isError results).
 for bad in ({"station": 5}, {"station": ["Newmarket"]}, {"station": {"x": 1}},
             {"station": "Newmarket", "limit": "5"}, {"station": "Newmarket", "limit": True},
@@ -368,6 +455,63 @@ r = rpc("tools/list", h={**H, "Accept": "text/event-stream"})
 check(r.status_code == 406, "Accept without JSON")
 r = rpc("tools/list", h={**H, "Accept": "application/json"})
 check(r.status_code == 200, "Accept JSON only")
+# Accept quality and specificity (review t_d54e5689): the most specific
+# matching range decides, and q=0 means "not acceptable".
+for acc, want in (("application/json;q=0, text/event-stream", 406),
+                  ("text/event-stream, application/json; q=0", 406),
+                  ("*/*, application/json;q=0", 406),
+                  ("application/*, application/json;q=0.000", 406),
+                  ("application/json;q=0, */*;q=1", 406),
+                  ("*/*;q=0", 406), ("application/*;q=0, text/event-stream", 406),
+                  ("application/json;q=abc, text/event-stream", 406),
+                  ("application/json;q=2, text/event-stream", 406),
+                  ("application/json;q=0.001, text/event-stream", 200),
+                  ("application/json;q=0, application/json;q=0.5", 200),
+                  ("application/json, text/event-stream", 200),
+                  ("text/event-stream, application/json", 200),
+                  ("application/json;charset=utf-8;q=0.9", 200),
+                  ("APPLICATION/JSON;Q=1", 200),
+                  ("*/*", 200), ("*/*;q=0.1", 200), ("application/*", 200),
+                  ("text/html, */*;q=0.8", 200),
+                  ("application/*;q=0, application/json", 200),
+                  ("*/*;q=0, application/json;q=0.5", 200),
+                  ("", 200)):
+    r = rpc("tools/list", h={**H, "Accept": acc})
+    check(r.status_code == want, f"Accept {acc!r}: {r.status_code} != {want}")
+    if want == 406:
+        check(r.json()["error"]["code"] == -32600, f"Accept {acc!r} error body")
+check(agent_api._json_quality("application/json;q=0.5, */*") == 0.5, "specific range wins over */*")
+check(agent_api._json_quality("text/plain") == 0.0, "no matching range")
+# Client JSON strings must be valid Unicode (review t_d54e5689): a lone
+# surrogate, escaped or as raw bytes, is a controlled parse error, never a 500,
+# and its content is never echoed (the id) or stored.
+for raw in (b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}',
+            b'{"jsonrpc":"2.0","id":1,"method":"\\udfff"}',
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"station_departures",'
+            b'"arguments":{"station":"New\\ud83dmarket"}}}',
+            b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",'
+            b'"capabilities":{},"clientInfo":{"name":"\\ud800","version":"1"}}}',
+            b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"\\udc00":1}}',
+            b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":["\xed\xa0\x80"]}}',
+            b'{"jsonrpc":"2.0","id":"\xff","method":"ping"}'):
+    r = c.post("/api/agent/mcp", content=raw,
+               headers={**H, "Accept": "application/json", "Content-Type": "application/json"})
+    check(r.status_code == 400 and r.json()["error"]["code"] == -32700 and r.json()["id"] is None,
+          f"invalid Unicode MCP body not rejected: {raw!r}")
+# A valid astral character (a proper surrogate PAIR escape) is fine.
+r = c.post("/api/agent/mcp", headers={**H, "Accept": "application/json", "Content-Type": "application/json"},
+           content=b'{"jsonrpc":"2.0","id":"\\ud83d\\ude86","method":"ping"}')
+check(r.status_code == 200 and r.json()["id"] == "\U0001F686", "valid surrogate pair accepted and echoed")
+import asyncio as _asyncio  # noqa: E402
+_loop = _asyncio.new_event_loop()
+r = _loop.run_until_complete(agent_api.handle_mcp(ctx, {"jsonrpc": "2.0", "id": "\ud800", "method": "ping"}))
+_loop.close()
+check(r.status_code == 400 and json.loads(bytes(r.body))["id"] is None, "handle_mcp guards direct callers too")
+check(agent_api.has_invalid_unicode({"a": [{"b": "ok", "\ud800": 1}]}) is True
+      and agent_api.has_invalid_unicode({"a": [1, None, True, "é\U0001F686"]}) is False, "unicode walker")
+deep = b"[" * 4000 + b"]" * 4000  # under the 8 KB cap
+r = c.post("/api/agent/mcp", content=deep, headers={**H, "Content-Type": "application/json"})
+check(r.status_code == 400, "deeply nested body is a controlled error")
 r = c.post("/api/agent/mcp", content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
            headers={**H, "content-type": "text/plain"})
 check(r.status_code == 415, "non-JSON content type")

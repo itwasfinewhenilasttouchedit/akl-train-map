@@ -236,6 +236,25 @@ def main() -> int:
                            {**mcp_h, "MCP-Protocol-Version": "1999-01-01"})
         assert st == 400, "unsupported MCP-Protocol-Version"
         ok += 1
+        # Real server (review t_d54e5689): JSON refused by Accept quality is a
+        # 406; a lone surrogate (escaped or raw bytes) is a controlled 400, in
+        # MCP and in onboarding, never a 500.
+        st, body, _ = call("POST", base + "/api/agent/mcp", {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+                           {**mcp_h, "Accept": "*/*, application/json;q=0"})
+        assert st == 406, ("Accept q=0", st)
+        for path, raw, hdrs in (
+                ("/api/agent/mcp", b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}', mcp_h),
+                ("/api/agent/mcp", b'{"jsonrpc":"2.0","id":6,"method":"ping","params":{"x":"\xed\xa0\x80"}}', mcp_h),
+                ("/api/agent/onboard", b'{"agent_name":"E2E Bot","email":"x\\ud800@example.test"}', {})):
+            conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=20)
+            conn.request("POST", path, body=raw, headers={**hdrs, "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+            conn.close()
+            assert resp.status == 400, (path, resp.status, data)
+            if path.endswith("/mcp"):
+                assert data["error"]["code"] == -32700 and data["id"] is None, data
+        ok += 1
 
         cmd = os.environ.get("MCP_CLIENT_CMD")
         if cmd:

@@ -160,15 +160,29 @@ def to_departures(movements_: list[dict], trip_ids: list[str], geo: dict,
     """AT movements -> the shape the front end and attach_risk() already expect.
 
     Deliberate choices:
-      * `expectedDepartureTime` wins over `scheduledDepartureTime`. The expected
-        time is the whole reason for using this API; falling back to scheduled
-        only when AT has no estimate.
+      * ONE rule decides both the time shown and `live`, so they can never
+        disagree (they used to: the time preferred `expectedDepartureTime`
+        whenever AT sent one, while `live` copied `monitored`, so a row
+        could say live=false yet show an expected time):
+
+          monitored AND a parseable expected time
+              -> dep = expected, live = True  (AT is tracking a vehicle)
+          anything else, i.e. expected but NOT monitored, or monitored
+          with no (or an unparseable) expected time
+              -> dep = scheduled, live = False
+
+        An expected time for an untracked vehicle is not a tracked
+        prediction, and the rider UI labels non-live rows "timetable", so
+        such rows show AT's scheduled time. A monitored row without an
+        expected time has nothing live to show. In both cases live=False
+        means exactly "dep is AT's scheduled time", which is what
+        llms.txt promises agents. A row without a usable time under this
+        rule (no parseable scheduled time and not live) is dropped rather
+        than shown with an unlabelled untracked estimate.
       * Sorted by the time actually shown, not by schedule, so a delayed train
         appears where the rider will really catch it.
       * The platform comes from AT (`departurePlatformName`), not from our
         timetable, so a platform change is reflected.
-      * `monitored` is passed through as `live`. A rider deserves to know
-        whether a time is a tracked estimate or just the timetable.
     """
     import datetime as _dt
 
@@ -177,13 +191,21 @@ def to_departures(movements_: list[dict], trip_ids: list[str], geo: dict,
     out: list[dict] = []
     now = _dt.datetime.now(_dt.timezone.utc)
 
-    for m in movements_:
-        iso = m.get("expectedDepartureTime") or m.get("scheduledDepartureTime")
-        if not iso:
-            continue
+    def _parse(iso) -> "_dt.datetime | None":
+        if not isinstance(iso, str) or not iso:
+            return None
         try:
-            when = _dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+            t = _dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
         except ValueError:
+            return None
+        return t if t.tzinfo else None
+
+    for m in movements_:
+        expected = _parse(m.get("expectedDepartureTime"))
+        scheduled = _parse(m.get("scheduledDepartureTime"))
+        live = bool(m.get("monitored")) and expected is not None
+        when = expected if live else scheduled
+        if when is None:
             continue
         eta_s = int((when - now).total_seconds())
         if eta_s < -60:          # already gone
@@ -211,14 +233,7 @@ def to_departures(movements_: list[dict], trip_ids: list[str], geo: dict,
         # ISO string. AT returns UTC ("...T10:59:00.000Z"), so slicing gave
         # "sched 10:59" next to a 23:59 departure — a 13-hour discrepancy that
         # reads as a badly broken board.
-        sched = None
-        iso_s = m.get("scheduledDepartureTime")
-        if iso_s:
-            try:
-                sched = (_dt.datetime.fromisoformat(iso_s.replace("Z", "+00:00"))
-                         .astimezone(NZT).strftime("%H:%M"))
-            except ValueError:
-                sched = None
+        sched = scheduled.astimezone(NZT).strftime("%H:%M") if scheduled else None
 
         out.append({
             "dep": nz.strftime("%H:%M"),
@@ -230,7 +245,7 @@ def to_departures(movements_: list[dict], trip_ids: list[str], geo: dict,
             "platform": m.get("departurePlatformName")
                         or m.get("arrivalPlatformName"),
             "eta_s": eta_s,
-            "live": bool(m.get("monitored")),
+            "live": live,
             "scheduled": sched,
             "trip_id": tid,
             "trip_ids": [tid] if tid else [],

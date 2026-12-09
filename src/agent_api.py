@@ -256,19 +256,25 @@ async def departures(ctx: Context, station: str, limit=8) -> tuple[int, dict]:
     if code != 200:
         return code, {"error": body.get("error") or "unknown station"}
     rows = []
+    src = body.get("source")
     for dep in body.get("departures") or []:
         r = _pick(dep, _DEP_FIELDS)
         unit = dep.get("unit")  # AT's unit assignment (vehicle feed / tripupdates)
         if isinstance(unit, str) and unit:
             r["unit"] = unit
+        # board.to_departures sets live=True only for a monitored row with an
+        # expected time, and then time is that expected time; otherwise time
+        # is AT's scheduled time. Timetable-fallback rows are never live.
+        r["live"] = bool(r.get("live")) if src == "at-live" else False
         rows.append(r)
-    src = body.get("source")
     if src == "at-live":
         m = meta("live", "at-departure-board",
                  "AT's own station departure board (what platform screens show), from a "
                  "15 s cache shared with hoki.co.nz; a cache miss fetches the board from AT. "
-                 "Per row, live=true is AT's real-time expected time and live=false is AT's "
-                 "scheduled time for a service it has no prediction for yet.",
+                 "Per row, live=true means AT is tracking a vehicle for that service "
+                 "(monitored) and time is AT's real-time expected time; live=false means "
+                 "time is AT's scheduled time (no tracked vehicle, or no expected time), "
+                 "even if AT supplied an untracked estimate.",
                  cache_max_age_s=15)
     else:
         m = meta("scheduled", "gtfs-timetable",
@@ -439,7 +445,69 @@ def _valid_id(rid) -> bool:
         isinstance(rid, int) and not isinstance(rid, bool) and abs(rid) < 2 ** 53)
 
 
+def initialize_problem(params: dict) -> str | None:
+    """Shape check for initialize's REQUIRED params, before any negotiation.
+
+    MCP's InitializeRequest requires protocolVersion (string), capabilities
+    (object) and clientInfo (object with string name and version). A
+    malformed request is an Invalid-params error; only a WELL-FORMED request
+    naming a version this server does not speak is answered with the
+    server's preferred version (the spec's negotiation rule).
+    """
+    if not isinstance(params.get("protocolVersion"), str) or not params["protocolVersion"].strip():
+        return "initialize requires protocolVersion (a string)"
+    if len(params["protocolVersion"]) > 64:
+        return "protocolVersion is too long"
+    if not isinstance(params.get("capabilities"), dict):
+        return "initialize requires capabilities (an object)"
+    info = params.get("clientInfo")
+    if not isinstance(info, dict):
+        return "initialize requires clientInfo (an object)"
+    if not isinstance(info.get("name"), str) or not isinstance(info.get("version"), str):
+        return "clientInfo requires name and version (strings)"
+    return None
+
+
+def has_invalid_unicode(value) -> bool:
+    """True if any string (object key or value) in decoded JSON is not valid
+    Unicode, i.e. holds a lone UTF-16 surrogate.
+
+    Python's json module accepts "\\ud800" escapes and, for bytes input,
+    raw surrogate byte sequences, yielding str objects that cannot be encoded
+    as UTF-8. Echoing one (a JSON-RPC id, a tool argument) or hashing or
+    storing one (an email address) would then raise mid-request. Checked
+    once, right after parsing, so every later use sees valid text.
+    Iterative, so a deeply nested body cannot exhaust the stack.
+    """
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return False
+
+
+def parse_json(raw: bytes):
+    """Decode a request body as JSON whose strings are all valid Unicode.
+
+    Raises ValueError on malformed JSON or invalid Unicode."""
+    msg = json.loads(raw or b"null")
+    if has_invalid_unicode(msg):
+        raise ValueError("strings must be valid Unicode")
+    return msg
+
+
 async def handle_mcp(ctx: Context, msg) -> JSONResponse | Response:
+    if has_invalid_unicode(msg):
+        return _rpc_error(None, -32700, "parse error: strings must be valid Unicode", 400)
     if isinstance(msg, list):
         return _rpc_error(None, -32600, "batch requests are not supported", 400)
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
@@ -454,8 +522,11 @@ async def handle_mcp(ctx: Context, msg) -> JSONResponse | Response:
         return _rpc_error(rid, -32602, "params must be an object")
     params = msg.get("params") or {}
     if method == "initialize":
-        asked = params.get("protocolVersion")
-        version = asked if isinstance(asked, str) and asked in MCP_PROTOCOLS else MCP_PROTOCOLS[0]
+        problem = initialize_problem(params)
+        if problem:
+            return _rpc_error(rid, -32602, problem)
+        asked = params["protocolVersion"]
+        version = asked if asked in MCP_PROTOCOLS else MCP_PROTOCOLS[0]
         result = {"protocolVersion": version,
                   "capabilities": {"tools": {"listChanged": False}},
                   "serverInfo": {"name": "hoki", "title": "Hoki — Auckland trains & ferries",
@@ -488,12 +559,54 @@ def _media_types(value: str) -> list[str]:
     return [part.split(";", 1)[0].strip().lower() for part in value.split(",") if part.strip()]
 
 
+def _json_quality(accept: str) -> float:
+    """The quality an Accept header gives application/json (RFC 9110 §12.5.1).
+
+    The MOST SPECIFIC matching media range decides: application/json beats
+    application/* beats */*, whatever their order or their q values, so
+    "*/*, application/json;q=0" refuses JSON. A range whose q is malformed or
+    out of range is ignored. Media-type parameters other than q do not
+    narrow the match (this server's JSON is UTF-8 either way).
+    """
+    best: tuple[int, float] | None = None  # (specificity, q)
+    for part in accept.split(","):
+        bits = [b.strip() for b in part.split(";")]
+        mtype = bits[0].lower()
+        if not mtype:
+            continue
+        q = 1.0
+        valid = True
+        for param in bits[1:]:
+            key, _, val = param.partition("=")
+            if key.strip().lower() == "q":
+                val = val.strip()
+                try:
+                    q = float(val)
+                except ValueError:
+                    valid = False
+                    break
+                if not (0.0 <= q <= 1.0) or len(val) > 5:
+                    valid = False
+                break  # parameters after q are accept-extensions
+        if not valid:
+            continue
+        spec = {"application/json": 3, "application/*": 2, "*/*": 1}.get(mtype)
+        if spec is None:
+            continue
+        if best is None or spec > best[0]:
+            best = (spec, q)
+        elif spec == best[0]:
+            best = (spec, max(best[1], q))
+    return best[1] if best else 0.0
+
+
 def transport_problem(request: Request) -> tuple[int, str] | None:
     """Streamable-HTTP transport checks for every POST, not just initialize.
 
     - Content-Type must be application/json (415).
-    - Accept, when sent, must allow application/json; this server never
-      streams, so text/event-stream alone cannot be satisfied (406).
+    - Accept, when sent and non-empty, must give application/json a quality
+      above zero, judged by the most specific matching range; this server
+      never streams, so text/event-stream alone cannot be satisfied (406).
     - MCP-Protocol-Version, when sent, must be one this server speaks (400).
       Per the spec an absent header means the client predates it; accepted.
     """
@@ -501,8 +614,7 @@ def transport_problem(request: Request) -> tuple[int, str] | None:
     if ctype != ["application/json"]:
         return 415, "Content-Type must be application/json"
     accept = request.headers.get("accept")
-    if accept is not None and not set(_media_types(accept)) & {
-            "application/json", "application/*", "*/*"}:
+    if accept is not None and accept.strip() and _json_quality(accept) <= 0:
         return 406, "Accept must allow application/json"
     version = request.headers.get("mcp-protocol-version")
     if version is not None and version.strip() not in MCP_PROTOCOLS:
@@ -549,7 +661,7 @@ async def read_capped(request: Request, cap: int = MAX_BODY) -> bytes:
 async def _body(request: Request) -> dict | None:
     try:
         raw = await read_capped(request)
-        body = json.loads(raw or b"null")
+        body = parse_json(raw)
     except (BodyTooLarge, ValueError, TypeError, RecursionError):
         return None
     return body if isinstance(body, dict) else None
@@ -811,6 +923,10 @@ def register(app: FastAPI, ctx: Context) -> None:
         except (ValueError, RecursionError):
             _record(row, "mcp:rejected")
             return _rpc_error(None, -32700, "parse error", 400)
+        if has_invalid_unicode(msg):
+            # Never echo (the id) or record anything from such a body.
+            _record(row, "mcp:rejected")
+            return _rpc_error(None, -32700, "parse error: strings must be valid Unicode", 400)
         endpoint = "mcp"
         if isinstance(msg, dict) and isinstance(msg.get("method"), str):
             m = msg["method"]

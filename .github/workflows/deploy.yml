@@ -138,6 +138,8 @@ jobs:
           # Agent onboarding/keys/API/MCP incl. negative cases, then the real
           # server + a local implicit-TLS SMTP capture (no real email sent).
           python src/test_agent_access.py
+          # Rail board live/scheduled labelling policy (synthetic movements).
+          python src/test_board_live.py
           ARCHIVE_DB=off python src/test_agent_e2e.py
           python src/test_ride_match.py
           # Replays the real AMP 593 ride (archive rows 2026-12-08 07:10-07:20Z)
