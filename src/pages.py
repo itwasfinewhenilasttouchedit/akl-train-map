@@ -44,6 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import journey   # noqa: E402
 import live      # noqa: E402
+import timetables as tt   # noqa: E402
 
 SITE = "https://hoki.co.nz"
 DISPLAY_NAMES = {"Fruitvale": "Fruitvale Rd", "Waitemata": "Waitematā"}
@@ -253,7 +254,7 @@ def _esc(s) -> str:
 
 
 def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
-           jsonld: str = "") -> str:
+           jsonld: str = "", footer: str | None = None) -> str:
     """One template for every page.
 
     Plain server-rendered HTML with its own title/description/canonical — the
@@ -261,6 +262,10 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
     header mark, but deliberately does NOT load Leaflet or the app: a crawler
     (and a rider on a slow connection) should get the answer as text.
     """
+    if footer is None:
+        footer = ("Live positions and reports come from riders and from Auckland Transport&rsquo;s\n"
+                  "    open data. Report counts on this page are open reports at the time it was\n"
+                  "    served &mdash; the <a href=\"/\">live map</a> is always current.")
     return f"""<!doctype html>
 <html lang="en-nz">
 <head>
@@ -281,7 +286,7 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
 <meta property="og:image" content="{SITE}/static/share-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Hoki Trains — Auckland live train map">
+<meta property="og:image:alt" content="Hoki Trains — Auckland live train and ferry map">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="{SITE}/static/share-card.png">
 {jsonld}
@@ -291,11 +296,13 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
   html,body {{ margin:0; background:var(--bg); color:var(--fg);
                font:15px/1.5 "Segoe UI",system-ui,sans-serif; }}
   main {{ max-width:720px; margin:0 auto; padding:18px 16px 60px; }}
+  main.wide {{ max-width:1100px; }}
   a {{ color:var(--focus); }}
   a:focus-visible {{ outline:2px solid var(--focus); outline-offset:2px; }}
   h1 {{ font-size:22px; margin:14px 0 4px; }}
   h2 {{ font-size:15px; margin:22px 0 6px; color:var(--muted);
         text-transform:uppercase; letter-spacing:.06em; }}
+  h3 {{ font-size:15px; margin:16px 0 6px; }}
   .sub {{ color:var(--muted); font-size:13px; margin:0 0 6px; }}
   .card {{ background:var(--panel); border:1px solid var(--line);
            border-radius:12px; padding:12px 14px; margin:10px 0; }}
@@ -308,22 +315,40 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
   .chip {{ display:inline-block; background:#1b2430; border:1px solid var(--edge);
            border-radius:999px; padding:3px 10px; font-size:13px;
            text-decoration:none; }}
+  .chip[aria-current] {{ background:var(--accent); color:#fff; border-color:var(--accent); }}
   .mapcta {{ display:inline-block; background:var(--accent); color:#fff;
              border-radius:8px; padding:8px 14px; text-decoration:none;
              font-size:14px; margin-top:6px; }}
+  /* Timetable grid. The wrapper scrolls in BOTH axes so the sticky header
+     row works (a sticky element sticks to its nearest scroll container) and
+     a phone scrolls sideways through the stations instead of squashing them. */
+  .ttwrap {{ overflow:auto; max-height:78vh; border:1px solid var(--line);
+             border-radius:8px; margin:8px 0 4px; -webkit-overflow-scrolling:touch; }}
+  .ttwrap:focus-visible {{ outline:2px solid var(--focus); }}
+  table.tt {{ border-collapse:separate; border-spacing:0; font-size:13px;
+              font-variant-numeric:tabular-nums; }}
+  table.tt th, table.tt td {{ padding:4px 7px; border-bottom:1px solid var(--line);
+                              white-space:nowrap; text-align:center; }}
+  table.tt thead th {{ position:sticky; top:0; background:var(--panel); z-index:1;
+                       vertical-align:bottom; font-weight:600; font-size:12px; }}
+  table.tt.many thead th {{ writing-mode:vertical-rl; transform:rotate(180deg);
+                            text-align:left; padding:8px 4px; max-height:140px; }}
+  table.tt thead th a {{ text-decoration:none; }}
+  table.tt td.x {{ color:var(--muted); }}
+  table.tt tbody tr:nth-child(even) td {{ background:#121821; }}
+  .sr {{ position:absolute; width:1px; height:1px; overflow:hidden;
+         clip:rect(0 0 0 0); white-space:nowrap; }}
   footer {{ margin-top:30px; color:var(--muted); font-size:12px;
             border-top:1px solid var(--line); padding-top:12px; }}
 </style>
 </head>
 <body>
-<main>
-  <p class="sub"><a href="/">&larr; Hoki &middot; Auckland live train map</a></p>
+<main{' class="wide"' if 'class="ttwrap"' in body else ''}>
+  <p class="sub"><a href="/">&larr; Hoki &middot; Auckland live train and ferry map</a></p>
   <h1>{_esc(h1)}</h1>
 {body}
   <footer>
-    Live positions and reports come from riders and from Auckland Transport&rsquo;s
-    open data. Report counts on this page are open reports at the time it was
-    served &mdash; the <a href="/">live map</a> is always current.
+    {footer}
   </footer>
 </main>
 </body>
@@ -554,12 +579,13 @@ def line_page(slug: str, summary: dict, couples: dict) -> str:
 
     body = ['  <div class="card">']
     body.append(f'    <p class="sub">Auckland rail &middot; {len(sts)} stations</p>')
-    body.append('    <p>See every timetable station served by this route, with links to '
-                'station departures and the live map. Station membership is '
-                'derived from the baked Auckland Transport timetable; occasional '
-                'services are listed separately where the data shows a branch.</p>')
+    body.append('    <p>Timetables for each direction and day, and every timetable station '
+                'served by this route, with links to station departures and the live map. '
+                'Station membership is derived from the baked Auckland Transport timetable; '
+                'occasional services are listed separately where the data shows a branch.</p>')
     body.append('    <a class="mapcta" href="/">Open the live map</a>')
     body.append('  </div>')
+    body.extend(_line_tt_section(slug))
 
     def chips(names: list[str]) -> list[str]:
         rows = ['  <ul class="cols">']
@@ -590,17 +616,440 @@ def line_page(slug: str, summary: dict, couples: dict) -> str:
         body.append(f'    <li><a class="chip" href="/line/{_esc(s_)}">'
                     f'{_esc(LINES[s_]["name"])}</a></li>')
     body.append('  </ul>')
+    body.append('  <p><a href="/timetables">All train and ferry timetables</a></p>')
 
     return _shell(
-        title=f"{name} — live trains & stations",
-        desc=(f"Auckland {name} live map: stations, departures, and rider carriage "
-              "reports for this route."),
+        title=f"{name} — timetables, stations & live map",
+        desc=(f"Auckland {name}: timetables by direction and day, every station, "
+              "departures, and rider carriage reports for this route."),
         canonical=f"{SITE}/line/{slug}",
         h1=name,
         body="\n".join(body),
         jsonld=_breadcrumb([("Home", f"{SITE}/"),
                            (name, f"{SITE}/line/{slug}")]),
     )
+
+
+# --------------------------------------------------------------- timetables
+#
+# Pages built from output/timetables.json (baked at image build time; see
+# src/timetable_build.py). Three kinds:
+#
+#   /timetables                                  hub: every line and route
+#   /line/{line}/timetable/{direction}/{days}    one rail grid per page
+#   /ferry/{route}                               all of a route on one page
+#
+# WHY RAIL IS SPLIT AND FERRY IS NOT (measured on the 2026-12 feed): one rail
+# direction x day group is up to 104 trains x 27 stations, about 2,800 cells
+# and 60 KB of HTML. All eight of a line's grids on /line/{slug} would be
+# about 0.5 MB -- too heavy for the phone this is read on, and a station
+# list page buried under it. So the line page links to one page per
+# direction and day group, each with its own canonical URL and its own title
+# (they are genuinely different tables, not duplicates). A ferry route is 2-5
+# stops; its busiest (Devonport) is ~770 cells in total, so the whole route
+# fits one page with anchors per direction and day.
+#
+# HONESTY: every page says these are SCHEDULED times from AT's GTFS, names
+# the version and validity dates, links the live map for real time, lists
+# upcoming dates that do not follow the usual pattern, and stops showing
+# times once the schedule it was built from has expired.
+
+LINE_OF_ROUTE = {r: slug for slug, m in LINES.items() for r in m["routes"]}
+
+
+def _today():
+    from datetime import datetime
+    return datetime.now(live.NZ).date()
+
+
+def _disp(name: str) -> str:
+    return DISPLAY_NAMES.get(name, name)
+
+
+def _line_entry(slug: str) -> dict | None:
+    meta = LINES.get(slug)
+    return tt.rail(meta["routes"][0]) if meta else None
+
+
+def line_tt_url(slug: str, d: dict, g: dict) -> str:
+    return f"/line/{slug}/timetable/{d['slug']}/{g['slug']}"
+
+
+def ferry_url(e: dict, d: dict | None = None, g: dict | None = None) -> str:
+    base = f"/ferry/{e['slug']}"
+    return base + (f"#{d['slug']}-{g['slug']}" if d and g else "")
+
+
+def _source_html() -> str:
+    data = tt.data()
+    return ('  <p class="sub">Timetable from AT GTFS version <code style="word-break:break-all">'
+            f'{_esc(data.get("version") or "unknown")}</code>, valid '
+            f'{_esc(tt.nice_date(data.get("feed_start") or ""))} &ndash; '
+            f'{_esc(tt.nice_date(data.get("feed_end") or ""))}. <strong>Scheduled times '
+            'only, not real-time</strong>: for live positions and delays open the '
+            '<a href="/">live map</a>.</p>')
+
+
+def _stale_html() -> str:
+    data = tt.data()
+    return ('  <div class="warn"><strong>This timetable may be out of date.</strong> '
+            'It was built from Auckland Transport&rsquo;s schedule valid until '
+            f'{_esc(tt.nice_date(data.get("feed_end") or ""))}, and this site has not '
+            'been rebuilt since, so times are not shown here. Use the '
+            '<a href="/">live map</a> and station departure boards instead.</div>')
+
+
+def _unavailable_html() -> str:
+    return ('  <p class="warn">Timetables are not available in this build of the site. '
+            'The <a href="/">live map</a> and station departure boards still work.</p>')
+
+
+TT_FOOTER = ("Scheduled times from Auckland Transport&rsquo;s published GTFS timetable. "
+             "Trains and ferries can run early, late or not at all &mdash; the "
+             "<a href=\"/\">live map</a> shows where they actually are.")
+
+
+def _days_none(e: dict) -> list[int]:
+    used = {d for g in e.get("groups") or [] for d in g["days"]}
+    return [d for d in range(7) if d not in used]
+
+
+def _exceptions_html(e: dict, g: dict, link) -> list[str]:
+    """Upcoming dates on this group's days that run something else, and
+    dates on other days that run this group's timetable."""
+    today = _today()
+    by_slug = {x["slug"]: x for x in e.get("groups") or []}
+    exc = tt.upcoming_exceptions(e, today, g["days"])
+    out = []
+    if exc:
+        bits = []
+        for iso, same in exc[:12]:
+            when = _esc(tt.nice_date(iso, year=False))
+            if same in by_slug:
+                bits.append(f'{when} (runs the <a href="{_esc(link(by_slug[same]))}">'
+                            f'{_esc(by_slug[same]["label"])}</a> timetable)')
+            elif same == "none":
+                bits.append(f"{when} (no services)")
+            else:
+                bits.append(f"{when} (a different timetable)")
+        more = f" and {len(exc) - 12} more" if len(exc) > 12 else ""
+        out.append(f'  <p class="warn">Not the usual {_esc(g["label"])} timetable on: '
+                   + "; ".join(bits) + more + '. Check the live departure board on '
+                   'those days.</p>')
+    also = [iso for iso in tt.also_used_on(e, g["slug"], today)
+            if tt.parse(iso) and tt.parse(iso).weekday() not in g["days"]]
+    if also:
+        out.append('  <p class="sub">This timetable also runs on '
+                   + ", ".join(_esc(tt.nice_date(i, year=False)) for i in also[:12])
+                   + ("" if len(also) <= 12 else f" and {len(also) - 12} more")
+                   + '.</p>')
+    if e.get("minor_variants"):
+        out.append('  <p class="sub">On some days AT moves individual stops by a minute '
+                   'or two; the departure board has each day&rsquo;s own times.</p>')
+    return out
+
+
+def _grid_html(d: dict, gi: int, kind: str, caption: str) -> str:
+    rows = tt.rows(d, gi)
+    many = len(d["slots"]) > 4
+    head = []
+    if kind == "rail":
+        known = {station_slug(s["name"]) for s in stations()}
+        for n in d["names"]:
+            sl = station_slug(n)
+            label = _esc(_disp(n))
+            head.append(f'<th scope="col"><a href="/station/{_esc(sl)}">{label}</a></th>'
+                        if sl in known else f'<th scope="col">{label}</th>')
+    else:
+        terms = {t["code"]: t for t in ferry_terminals()}
+        for code, n in zip(d["slots"], d["names"]):
+            t = terms.get(code)
+            head.append(f'<th scope="col"><a href="/terminal/{_esc(terminal_slug(t["name"]))}">'
+                        f'{_esc(n)}</a></th>' if t else f'<th scope="col">{_esc(n)}</th>')
+    body = []
+    for r in rows:
+        body.append("<tr>" + "".join(
+            '<td class="x">&ndash;</td>' if m is None else f"<td>{tt.fmt(m)}</td>"
+            for m in r) + "</tr>")
+    return (f'  <div class="ttwrap" tabindex="0" role="region" aria-label="{_esc(caption)}">'
+            f'<table class="tt{" many" if many else ""}"><caption class="sr">{_esc(caption)}'
+            '. A dash means the service does not stop there.</caption>'
+            f'<thead><tr>{"".join(head)}</tr></thead><tbody>\n'
+            + "\n".join(body) + "\n</tbody></table></div>\n"
+            '  <p class="sub">Times are departures (arrival at the last stop). '
+            '&ndash; = does not stop. Scroll sideways for more stops.</p>')
+
+
+def _starts(d: dict, gi: int) -> tuple[int, int | None, int | None]:
+    rows = tt.rows(d, gi)
+    starts = [next(m for m in r if m is not None) for r in rows]
+    return len(rows), (min(starts) if starts else None), (max(starts) if starts else None)
+
+
+def _webpage_ld(name: str, url: str, desc: str, items: list[tuple[str, str]],
+                list_name: str) -> str:
+    """WebPage + ItemList (all real schema.org types/properties: WebPage,
+    ItemList, ListItem, WebSite; name/url/description/isPartOf/dateModified/
+    mainEntity/itemListElement/position/numberOfItems)."""
+    page = {"@context": "https://schema.org", "@type": "WebPage",
+            "name": name, "url": url, "description": desc, "inLanguage": "en-NZ",
+            "isPartOf": {"@type": "WebSite", "name": "Hoki Trains", "url": f"{SITE}/"}}
+    built = tt.data().get("built")
+    if built:
+        page["dateModified"] = built
+    if items:
+        page["mainEntity"] = {
+            "@type": "ItemList", "name": list_name, "numberOfItems": len(items),
+            "itemListElement": [{"@type": "ListItem", "position": i, "name": n, "url": u}
+                                for i, (n, u) in enumerate(items, 1)]}
+    return '<script type="application/ld+json">' + _json_obj(page) + '</script>'
+
+
+def _pick_title(cands: list[str]) -> str:
+    return next((c for c in cands if len(c) < 60), cands[-1][:59])
+
+
+def _pick_desc(cands: list[str]) -> str:
+    return next((c for c in cands if len(c) < 160), cands[-1][:159])
+
+
+def line_timetable_page(slug: str, dir_slug: str, day_slug: str) -> str | None:
+    meta = LINES.get(slug)
+    e = _line_entry(slug)
+    if not meta or not e:
+        return None
+    d = tt.dir_by_slug(e, dir_slug)
+    gi = tt.group_index(e, day_slug)
+    if d is None or gi is None:
+        return None
+    g = e["groups"][gi]
+    line = meta["name"]
+    frm, to = _disp(d["from"]), _disp(d["to"])
+    n, first, last = _starts(d, gi)
+    stale = tt.is_stale(_today())
+    url = f"{SITE}{line_tt_url(slug, d, g)}"
+
+    title = _pick_title([
+        f"{line} timetable to {to}, {g['label']} | Hoki",
+        f"{frm} to {to} trains, {g['label']} | Hoki",
+        f"Trains to {to}, {g['label']} timetable | Hoki",
+    ])
+    span = f" from {tt.fmt(first)} to {tt.fmt(last)}" if first is not None else ""
+    desc = _pick_desc([
+        f"{line} timetable from {frm} to {to}, {g['long']}: {n} scheduled trains{span}, "
+        "every station. From Auckland Transport's GTFS.",
+        f"{line} timetable, {frm} to {to}, {g['long']}: {n} scheduled trains{span}.",
+        f"{line} train timetable to {to}, {g['label']}.",
+    ])
+
+    body = ['  <div class="card">']
+    body.append(f'    <p class="sub">Auckland train timetable &middot; {_esc(line)}</p>')
+    body.append(f'    <p>Scheduled departure times for {_esc(line)} trains from '
+                f'{_esc(frm)} to {_esc(to)} on <strong>{_esc(g["long"])}</strong>: '
+                f'{n} train{"s" if n != 1 else ""}'
+                + (f', the first leaving at {tt.fmt(first)} and the last at {tt.fmt(last)}'
+                   if first is not None else '') + '.</p>')
+    body.append(_source_html())
+    body.append(f'    <a class="mapcta" href="/">Live map &mdash; real-time trains</a>')
+    body.append('  </div>')
+
+    body.append('  <h2>Direction</h2><ul class="cols">')
+    for od in e["dirs"]:
+        cur = ' aria-current="page"' if od is d else ''
+        body.append(f'    <li><a class="chip"{cur} href="{_esc(line_tt_url(slug, od, g))}">'
+                    f'{_esc(_disp(od["from"]))} &rarr; {_esc(_disp(od["to"]))}</a></li>')
+    body.append('  </ul>')
+    body.append('  <h2>Days</h2><ul class="cols">')
+    for og in e["groups"]:
+        cur = ' aria-current="page"' if og is g else ''
+        body.append(f'    <li><a class="chip"{cur} href="{_esc(line_tt_url(slug, d, og))}">'
+                    f'{_esc(og["label"])}</a></li>')
+    body.append('  </ul>')
+    none = _days_none(e)
+    if none:
+        body.append('  <p class="sub">No trains on '
+                    + _esc(", ".join(tt.DAY_LONG[x] for x in none)) + '.</p>')
+
+    body.append(f'  <h2>{_esc(frm)} to {_esc(to)} &middot; {_esc(g["label"])}</h2>')
+    body.extend(_exceptions_html(e, g, lambda og: line_tt_url(slug, d, og)))
+    if stale:
+        body.append(_stale_html())
+    else:
+        body.append(_grid_html(d, gi, "rail",
+                               f"{line}, {frm} to {to}, {g['long']}: scheduled times"))
+
+    body.append('  <h2>More</h2>')
+    body.append(f'  <p><a href="/line/{_esc(slug)}">{_esc(line)}: stations and other '
+                'timetables</a> &middot; <a href="/timetables">All train and ferry '
+                'timetables</a></p>')
+
+    known = {station_slug(s["name"]) for s in stations()}
+    items = [(_disp(n), f"{SITE}/station/{station_slug(n)}") for n in d["names"]
+             if station_slug(n) in known]
+    seen: set[str] = set()
+    items = [x for x in items if not (x[1] in seen or seen.add(x[1]))]
+    jsonld = (_webpage_ld(f"{line} timetable: {frm} to {to}, {g['label']}", url, desc,
+                          items, f"Stations, {frm} to {to}")
+              + _breadcrumb([("Home", f"{SITE}/"), ("Timetables", f"{SITE}/timetables"),
+                             (line, f"{SITE}/line/{slug}"),
+                             (f"{frm} to {to}, {g['label']}", url)]))
+    return _shell(title=title, desc=desc, canonical=url,
+                  h1=f"{line} timetable: {frm} to {to}",
+                  body="\n".join(body), jsonld=jsonld, footer=TT_FOOTER)
+
+
+def _line_tt_section(slug: str) -> list[str]:
+    e = _line_entry(slug)
+    out = ['  <h2 id="timetables">Timetables</h2>']
+    if not e:
+        out.append(_unavailable_html())
+        return out
+    for d in e["dirs"]:
+        out.append(f'  <p><strong>{_esc(_disp(d["from"]))} &rarr; {_esc(_disp(d["to"]))}</strong></p>')
+        out.append('  <ul class="cols">')
+        for g in e["groups"]:
+            out.append(f'    <li><a class="chip" href="{_esc(line_tt_url(slug, d, g))}">'
+                       f'{_esc(g["label"])}</a></li>')
+        out.append('  </ul>')
+    out.append(_source_html())
+    return out
+
+
+def ferry_page(code: str, e: dict) -> str:
+    name = e["name"]
+    agency = e.get("agency") or ""
+    stale = tt.is_stale(_today())
+    url = f"{SITE}{ferry_url(e)}"
+    labels = ", ".join(g["label"] for g in e["groups"])
+    title = _pick_title([f"{name} ferry timetable | Hoki", f"{name} ferry times | Hoki",
+                         f"{name} | Hoki"])
+    desc = _pick_desc([
+        f"{name} ferry timetable{' (' + agency + ')' if agency else ''}: scheduled "
+        f"sailings for {labels}, every stop. From Auckland Transport's GTFS; live map for real time.",
+        f"{name} ferry timetable: scheduled sailings for {labels}, from Auckland Transport's GTFS.",
+        f"{name} ferry timetable from Auckland Transport's GTFS.",
+    ])
+    terms = {t["code"]: t for t in ferry_terminals()}
+    codes: list[str] = []
+    for d in e["dirs"]:
+        for c in d["slots"]:
+            if c not in codes:
+                codes.append(c)
+
+    body = ['  <div class="card">']
+    body.append('    <p class="sub">Auckland ferry timetable'
+                + (f' &middot; operated by {_esc(agency)}' if agency else '') + '</p>')
+    body.append(f'    <p>Scheduled sailings for the {_esc(name)} ferry, by direction and '
+                f'day: {_esc(labels)}.</p>')
+    body.append(_source_html())
+    body.append('    <a class="mapcta" href="/">Live map &mdash; real-time ferries</a>')
+    body.append('  </div>')
+    body.append('  <h2>Terminals</h2><ul class="cols">')
+    for c in codes:
+        t = terms.get(c)
+        nm = next((n for d in e["dirs"] for k, n in zip(d["slots"], d["names"]) if k == c), c)
+        body.append(f'    <li><a class="chip" href="/terminal/{_esc(terminal_slug(t["name"]))}">'
+                    f'{_esc(nm)}</a></li>' if t else f'    <li>{_esc(nm)}</li>')
+    body.append('  </ul>')
+    none = _days_none(e)
+    if none:
+        body.append('  <p class="sub">No sailings on '
+                    + _esc(", ".join(tt.DAY_LONG[x] for x in none)) + '.</p>')
+    if stale:
+        body.append(_stale_html())
+
+    for d in e["dirs"]:
+        frm, to = d["from"], d["to"]
+        body.append(f'  <h2 id="{_esc(d["slug"])}">{_esc(frm)} to {_esc(to)}</h2>')
+        body.append('  <ul class="cols">')
+        for g in e["groups"]:
+            body.append(f'    <li><a class="chip" href="#{_esc(d["slug"])}-{_esc(g["slug"])}">'
+                        f'{_esc(g["label"])}</a></li>')
+        body.append('  </ul>')
+        for gi, g in enumerate(e["groups"]):
+            n, first, last = _starts(d, gi)
+            body.append(f'  <h3 id="{_esc(d["slug"])}-{_esc(g["slug"])}">{_esc(g["label"])}: '
+                        f'{n} sailing{"s" if n != 1 else ""}</h3>')
+            if n == 0:
+                body.append(f'  <p class="sub">No sailings from {_esc(frm)} on these days.</p>')
+                continue
+            body.extend(_exceptions_html(e, g, lambda og, d=d: ferry_url(e, d, og)))
+            if not stale:
+                body.append(_grid_html(d, gi, "ferry",
+                                       f"{name} ferry, {frm} to {to}, {g['long']}: scheduled times"))
+
+    body.append('  <h2>More</h2>')
+    body.append('  <p><a href="/timetables">All train and ferry timetables</a></p>')
+    items = [(next((n for d in e["dirs"] for k, n in zip(d["slots"], d["names"]) if k == c), c),
+              f"{SITE}/terminal/{terminal_slug(terms[c]['name'])}") for c in codes if c in terms]
+    jsonld = (_webpage_ld(f"{name} ferry timetable", url, desc, items, f"{name} ferry terminals")
+              + _breadcrumb([("Home", f"{SITE}/"), ("Timetables", f"{SITE}/timetables"),
+                             (f"{name} ferry", url)]))
+    return _shell(title=title, desc=desc, canonical=url, h1=f"{name} ferry timetable",
+                  body="\n".join(body), jsonld=jsonld, footer=TT_FOOTER)
+
+
+def timetables_index() -> str:
+    url = f"{SITE}/timetables"
+    title = "Auckland train and ferry timetables | Hoki"
+    desc = ("Scheduled timetables for every Auckland train line and ferry route, by "
+            "direction and day, from Auckland Transport's published GTFS data.")
+    body = ['  <div class="card">',
+            '    <p>Every Auckland train line and ferry route, by direction and day of the '
+            'week. Pick a line or route below.</p>']
+    items: list[tuple[str, str]] = []
+    if tt.data():
+        body.append(_source_html())
+    body.append('    <a class="mapcta" href="/">Open the live map</a>')
+    body.append('  </div>')
+    if not tt.data():
+        body.append(_unavailable_html())
+    if tt.data() and tt.is_stale(_today()):
+        body.append(_stale_html())
+    body.append('  <h2>Trains</h2>')
+    for slug, meta in LINES.items():
+        e = _line_entry(slug)
+        body.append(f'  <h3><a href="/line/{_esc(slug)}">{_esc(meta["name"])}</a></h3>')
+        if not e:
+            body.append('  <p class="sub">No timetable in this build.</p>')
+            continue
+        for d in e["dirs"]:
+            body.append(f'  <p class="sub">{_esc(_disp(d["from"]))} &rarr; {_esc(_disp(d["to"]))}</p>')
+            body.append('  <ul class="cols">')
+            for g in e["groups"]:
+                body.append(f'    <li><a class="chip" href="{_esc(line_tt_url(slug, d, g))}">'
+                            f'{_esc(g["label"])}</a></li>')
+                items.append((f"{meta['name']}: {_disp(d['from'])} to {_disp(d['to'])}, {g['label']}",
+                               f"{SITE}{line_tt_url(slug, d, g)}"))
+            body.append('  </ul>')
+    body.append('  <h2>Ferries</h2>')
+    routes = tt.ferry_routes()
+    if routes:
+        body.append('  <ul class="cols">')
+        for _code, e in routes:
+            body.append(f'    <li><a class="chip" href="{_esc(ferry_url(e))}">{_esc(e["name"])}</a></li>')
+            items.append((f"{e['name']} ferry", f"{SITE}{ferry_url(e)}"))
+        body.append('  </ul>')
+    else:
+        body.append('  <p class="sub">No ferry timetables in this build.</p>')
+    jsonld = (_webpage_ld("Auckland train and ferry timetables", url, desc, items,
+                          "Auckland train and ferry timetables")
+              + _breadcrumb([("Home", f"{SITE}/"), ("Timetables", url)]))
+    return _shell(title=title, desc=desc, canonical=url,
+                  h1="Auckland train and ferry timetables", body="\n".join(body),
+                  jsonld=jsonld, footer=TT_FOOTER)
+
+
+def timetable_urls() -> list[str]:
+    """Every timetable page path, for the sitemap and the tests."""
+    urls = ["/timetables"]
+    for slug in LINES:
+        e = _line_entry(slug)
+        for d in (e or {}).get("dirs", []):
+            for g in e["groups"]:
+                urls.append(line_tt_url(slug, d, g))
+    urls += [ferry_url(e) for _c, e in tt.ferry_routes()]
+    return urls
 
 
 def _json(s: str) -> str:
