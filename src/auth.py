@@ -277,19 +277,40 @@ def record_ride(user_id: int, set_no: int, started_at: int, ended_at: int,
         return True
 
 
+def smtp_configured() -> bool:
+    """True when the deployment has the settings send_email() needs.
+
+    Says nothing about whether delivery works; only that it can be attempted.
+    """
+    mode = os.environ.get("FLEET_SMTP_TLS_MODE", "").strip().casefold()
+    return bool(os.environ.get("FLEET_SMTP_HOST", "").strip()
+                and os.environ.get("FLEET_SMTP_FROM", "").strip()
+                and mode in ("implicit_tls", "starttls"))
+
+
 def send_magic_link(email: str, raw: str, base_url: str) -> None:
-    host = os.environ.get("FLEET_SMTP_HOST", "").strip()
-    if not host:
-        raise RuntimeError("FLEET_SMTP_HOST is not configured")
     # Fragment data is not sent in the initial HTTP request, so the token is
     # absent from origin/proxy/access logs, browser history URL queries, and
     # Referer headers. The app redeems it with POST after loading the shell.
     url = base_url.rstrip("/") + "/#auth-token=" + raw
+    send_email(email, "Your Hoki Fleet sign-in link",
+               "Open this one-time Fleet sign-in link (expires soon):\n\n" + url)
+
+
+def send_email(to: str, subject: str, body: str) -> None:
+    """Send one plain-text message through the deployment's SMTP transport.
+
+    Shared by Fleet magic links and agent verification codes, so there is one
+    transport, one set of FLEET_SMTP_* settings and one TLS policy.
+    """
+    host = os.environ.get("FLEET_SMTP_HOST", "").strip()
+    if not host:
+        raise RuntimeError("FLEET_SMTP_HOST is not configured")
     msg = EmailMessage()
-    msg["Subject"] = "Your Hoki Fleet sign-in link"
+    msg["Subject"] = subject
     msg["From"] = os.environ.get("FLEET_SMTP_FROM", "").strip()
-    msg["To"] = email
-    msg.set_content("Open this one-time Fleet sign-in link (expires soon):\n\n" + url)
+    msg["To"] = to
+    msg.set_content(body)
     port = int(os.environ.get("FLEET_SMTP_PORT", "587"))
     tls_mode = os.environ.get("FLEET_SMTP_TLS_MODE", "").strip().casefold()
     if tls_mode == "implicit_tls":

@@ -1,0 +1,669 @@
+"""Hoki's read-only agent API, its MCP endpoint, and agent onboarding routes.
+
+Everything an agent reads comes from data the server already holds: the
+poller's last payload (STATE), the 15 s-cached AT departure board that
+/api/departures already uses, the GTFS baked at build time, and the 300 s
+alert cache. Nothing here polls AT; there is no new feed loop.
+
+Agent responses are WHITELISTED, field by field. Rider reports, report-based
+risk, accounts, rides and leaderboard data are never included.
+
+Routes (all JSON, all Cache-Control: no-store):
+  POST /api/agent/onboard          {agent_name, email}  -> code emailed
+  POST /api/agent/verify           {email, code}        -> API key (shown once)
+  GET  /api/agent/v1/...           read-only data, Authorization: Bearer <key>
+  POST /api/agent/v1/key/rotate    new key, old one revoked
+  POST /api/agent/v1/key/revoke    this key stops working
+  POST /api/agent/mcp              MCP (Streamable HTTP, JSON responses)
+  GET  /llms.txt                   the agent documentation
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+
+import agent_access as aa
+import auth
+import timetables
+
+LOG = logging.getLogger("akl.agent")
+WEB = Path(__file__).resolve().parent.parent / "web"
+
+SITE = "https://hoki.co.nz"
+DOCS_URL = SITE + "/llms.txt"
+AT_LICENCE_URL = "https://creativecommons.org/licenses/by/4.0/"
+AT_DATA_URL = "https://at.govt.nz/about-us/at-data-sources"
+AT_API_TERMS_URL = "https://dev-portal.at.govt.nz/api-terms-of-use"
+ATTRIBUTION = ("Contains data from Auckland Transport. AT open data, including the GTFS "
+               "timetable, is licensed CC BY 4.0; AT real-time data is provided under the "
+               "AT developer portal API terms of use. Processed by Hoki (hoki.co.nz), which "
+               "is not affiliated with or endorsed by Auckland Transport.")
+NOTICE = ("Independent service with no uptime or accuracy guarantee. Do not present "
+          "scheduled times as live. Keep this attribution when showing the data to people.")
+
+# Limits. Env-overridable so an abuse spike can be throttled without a deploy.
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+LIMITS = {
+    "onboard_ip_hour": _int_env("AGENT_ONBOARD_IP_HOURLY", 5),
+    "onboard_email_hour": _int_env("AGENT_ONBOARD_EMAIL_HOURLY", 3),
+    "onboard_email_day": _int_env("AGENT_ONBOARD_EMAIL_DAILY", 6),
+    "onboard_global_hour": _int_env("AGENT_ONBOARD_GLOBAL_HOURLY", 30),
+    "onboard_global_day": _int_env("AGENT_ONBOARD_GLOBAL_DAILY", 200),
+    "verify_ip_hour": _int_env("AGENT_VERIFY_IP_HOURLY", 20),
+    "badkey_ip_hour": _int_env("AGENT_BADKEY_IP_HOURLY", 60),
+    "key_hour": _int_env("AGENT_KEY_HOURLY", 600),
+    "key_day": _int_env("AGENT_KEY_DAILY", 5000),
+    "rotate_key_day": _int_env("AGENT_ROTATE_DAILY", 10),
+}
+MAX_BODY = 8192
+NO_STORE = {"Cache-Control": "no-store"}
+ONBOARD_MESSAGE = ("If that address can receive email, a verification code is on its way. "
+                   "Ask your operator for it, then POST it to /api/agent/verify. "
+                   "Codes expire in %d minutes." % max(1, aa.CODE_TTL_S // 60))
+
+
+def enabled() -> bool:
+    """Kill switch: AGENT_ACCESS=off closes onboarding, the API and MCP."""
+    return os.environ.get("AGENT_ACCESS", "on").strip().lower() != "off"
+
+
+@dataclass
+class Context:
+    """What the agent API needs from the server, injected to avoid a cycle."""
+    state: Callable[[], dict]
+    departures: Callable[[str, int], Awaitable[tuple[int, dict]]]
+    ferry_departures: Callable[[str, int], Awaitable[tuple[int, dict]]]
+    stations: Callable[[], list]
+    ferry_terminals: Callable[[], list]
+    alerts: Callable[[], Awaitable[dict]]
+    client_ip: Callable[[Request], str]
+    bucket: Callable[[str], str]
+    admin_ok: Callable[[Request], bool]
+    revision: str | None = None
+    send_email: Callable[[str, str, str], None] = auth.send_email
+    smtp_configured: Callable[[], bool] = auth.smtp_configured
+
+
+# ------------------------------------------------------------------ shaping
+_TRAIN_FIELDS = {
+    "trip_id": "trip_id", "unit": "unit", "route": "route", "line": "line",
+    "dest": "destination", "origin": "origin", "terminus": "terminus",
+    "from": "previous_stop", "to": "next_stop", "platform": "next_platform",
+    "eta_s": "next_stop_eta_s", "delay_s": "delay_s", "predicted": "eta_is_live_prediction",
+    "lat": "lat", "lon": "lon", "bearing": "bearing", "speed_kmh": "speed_kmh",
+    "moving": "moving", "occupancy": "occupancy_status", "fix_age_s": "position_age_s",
+    "geometry": "position_method", "in_service": "in_service", "cancelled": "cancelled",
+    "skipped_stops": "skipped_stops", "consist": "cars", "partner_set": "coupled_to_set",
+}
+_FERRY_FIELDS = {
+    "trip_id": "trip_id", "vessel": "vessel", "route": "route", "dest": "destination",
+    "origin": "origin", "terminus": "terminus", "next_stop": "next_stop", "pier": "pier",
+    "eta_s": "next_stop_eta_s", "eta_live": "eta_is_live_prediction",
+    "lat": "lat", "lon": "lon", "bearing": "bearing", "speed_kmh": "speed_kmh",
+    "occupancy": "occupancy_status", "fix_age_s": "position_age_s",
+}
+_DEP_FIELDS = {
+    "dep": "time", "dep_s": "time_s_since_midnight", "mins_away": "minutes_away",
+    "eta_s": "eta_s", "dest": "destination", "route": "route", "platform": "platform",
+    "pier": "pier", "live": "live", "scheduled": "scheduled_time", "trip_id": "trip_id",
+    "cancelled": "cancelled", "skipped_stops": "skipped_stops",
+}
+
+
+def _pick(row: dict, fields: dict) -> dict:
+    return {out: row[k] for k, out in fields.items() if k in row and row[k] is not None}
+
+
+def _iso(ts: float | int | None) -> str | None:
+    if not ts:
+        return None
+    return datetime.fromtimestamp(int(ts), timezone.utc).isoformat()
+
+
+def _schedule_meta() -> dict:
+    d = timetables.data()
+    stale = timetables.is_stale(date.today()) if d else None
+    return {"gtfs_feed_version": d.get("version") or None,
+            "gtfs_valid_from": d.get("feed_start") or None,
+            "gtfs_valid_to": d.get("feed_end") or None,
+            "gtfs_baked_on": d.get("built") or None,
+            "schedule_past_end": stale}
+
+
+def meta(kind: str, source: str, provenance: str, **extra) -> dict:
+    """The envelope every agent answer carries: freshness, provenance, terms."""
+    out = {"retrieved_at": _iso(time.time()),
+           "data_kind": kind, "source": source, "provenance": provenance}
+    out.update({k: v for k, v in extra.items()})
+    out.update({"attribution": ATTRIBUTION, "licence": "CC BY 4.0 (AT open data)",
+                "licence_url": AT_LICENCE_URL, "at_api_terms_url": AT_API_TERMS_URL,
+                "notice": NOTICE, "docs": DOCS_URL})
+    return out
+
+
+def _live_meta(ctx: Context) -> dict:
+    d = ctx.state().get("data") or {}
+    st = ctx.state()
+    ts = d.get("ts")
+    src = d.get("source")
+    return {"feed_source": src,
+            "feed_generated_at": d.get("generated") or _iso(ts),
+            "data_age_s": (int(time.time()) - int(ts)) if ts else None,
+            "upstream_feed_age_s": d.get("feed_age_s"),
+            "stale": bool(d.get("stale")) if d else None,
+            "warming": not bool(d),
+            "last_poll_error": st.get("error"),
+            "positions": ("GPS from AT's vehicle-positions feed" if src == "gtfs-realtime"
+                          else "interpolated along the track from AT departure predictions (no GPS)"
+                          if src == "departures-inference" else None)}
+
+
+def vehicles(ctx: Context, mode: str = "all", route: str | None = None) -> tuple[int, dict]:
+    mode = (mode or "all").lower()
+    if mode not in ("all", "train", "ferry"):
+        return 400, {"error": "mode must be train, ferry or all"}
+    d = ctx.state().get("data") or {}
+    data: dict[str, Any] = {}
+    want = (route or "").strip().casefold()
+    if mode in ("all", "train"):
+        rows = [_pick(t, _TRAIN_FIELDS) for t in d.get("trains") or []]
+        if want:
+            rows = [r for r in rows if want in (str(r.get("route", "")).casefold(),
+                                                str(r.get("line", "")).casefold())]
+        data["trains"] = rows
+    if mode in ("all", "ferry"):
+        rows = [_pick(f, _FERRY_FIELDS) for f in d.get("ferries") or []]
+        if want:
+            rows = [r for r in rows if want == str(r.get("route", "")).casefold()]
+        data["ferries"] = rows
+    lm = _live_meta(ctx)
+    return 200, {"data": data, "meta": meta(
+        "live", lm["feed_source"] or "none",
+        "Hoki's server polls AT once every 20 s and caches the result; this is that cache. "
+        "Train ETAs are live only where eta_is_live_prediction is true, otherwise "
+        "timetable-based. Ferry ETAs are timetable-based unless eta_is_live_prediction "
+        "is true. occupancy_status is AT's GTFS-realtime OccupancyStatus enum.",
+        **lm)}
+
+
+def stations(ctx: Context) -> tuple[int, dict]:
+    rows = [{"name": s["name"], "lat": s["lat"], "lon": s["lon"]} for s in ctx.stations()]
+    return 200, {"data": {"stations": rows}, "meta": meta(
+        "reference", "gtfs", "Rail stations from AT's GTFS, baked when this server was built.",
+        **_schedule_meta())}
+
+
+def ferry_terminals(ctx: Context) -> tuple[int, dict]:
+    rows = [{"name": t.get("name"), "code": t.get("code"), "lat": t.get("lat"),
+             "lon": t.get("lon")} for t in ctx.ferry_terminals()]
+    return 200, {"data": {"terminals": rows}, "meta": meta(
+        "reference", "gtfs", "Ferry terminals from AT's GTFS, baked when this server was built.",
+        **_schedule_meta())}
+
+
+def _clamp_limit(limit) -> int:
+    try:
+        return max(1, min(20, int(limit)))
+    except (TypeError, ValueError):
+        return 8
+
+
+async def departures(ctx: Context, station: str, limit=8) -> tuple[int, dict]:
+    if not station or len(str(station)) > 80:
+        return 400, {"error": "station is required (a name from /api/agent/v1/stations)"}
+    code, body = await ctx.departures(str(station), _clamp_limit(limit))
+    if code != 200:
+        return code, {"error": body.get("error") or "unknown station"}
+    rows = []
+    for dep in body.get("departures") or []:
+        r = _pick(dep, _DEP_FIELDS)
+        unit = (dep.get("risk") or {}).get("unit")  # AT's unit assignment only
+        if unit:
+            r["unit"] = unit
+        rows.append(r)
+    src = body.get("source")
+    if src == "at-live":
+        m = meta("live", "at-departure-board",
+                 "AT's own station departure board (what platform screens show), cached "
+                 "15 s. Rows with live=false are AT's scheduled times.",
+                 **_live_meta(ctx))
+    else:
+        m = meta("scheduled", "gtfs-timetable",
+                 "AT's live board was unavailable, so these are scheduled times from the "
+                 "baked GTFS timetable, with AT cancellations applied where known. Not live.",
+                 live_board_error=body.get("live_error"), **_schedule_meta())
+    return 200, {"data": {"station": body.get("station"), "departures": rows}, "meta": m}
+
+
+async def ferry_departures(ctx: Context, terminal: str, limit=8) -> tuple[int, dict]:
+    if not terminal or len(str(terminal)) > 80:
+        return 400, {"error": "terminal is required (a name or code from /api/agent/v1/ferry/terminals)"}
+    code, body = await ctx.ferry_departures(str(terminal), _clamp_limit(limit))
+    if code != 200:
+        return code, {"error": body.get("error") or "unknown ferry terminal"}
+    rows = []
+    for dep in body.get("departures") or []:
+        r = _pick(dep, _DEP_FIELDS)
+        r["vessel_tracked_live"] = bool(r.pop("live", False))
+        rows.append(r)
+    return 200, {"data": {"terminal": body.get("terminal"), "departures": rows}, "meta": meta(
+        "scheduled", "gtfs-timetable",
+        "Scheduled sailings from the baked GTFS timetable. AT has no live ferry departure "
+        "board; vessel_tracked_live=true only means a vessel is currently reporting GPS "
+        "on that exact trip, not that the time is a live prediction.",
+        **_schedule_meta())}
+
+
+async def alerts(ctx: Context) -> tuple[int, dict]:
+    body = await ctx.alerts()
+    keep = ("now", "upcoming")
+    data = {k: body.get(k) or [] for k in keep}
+    return 200, {"data": data, "meta": meta(
+        "live", "at-service-alerts",
+        "AT's GTFS-realtime service alerts touching rail routes or stations, cached up to "
+        "300 s. 'now' = in force; 'upcoming' = scheduled to start.",
+        generated_at=_iso(body.get("generated")), upstream_error=body.get("error"))}
+
+
+def status(ctx: Context) -> tuple[int, dict]:
+    d = ctx.state().get("data") or {}
+    data = {"trains": len(d.get("trains") or []), "ferries": len(d.get("ferries") or []),
+            "revision": ctx.revision}
+    return 200, {"data": data, "meta": meta(
+        "live", (d.get("source") or "none"),
+        "Freshness of Hoki's cached live feed and of the baked timetable.",
+        **_live_meta(ctx), **_schedule_meta())}
+
+
+# ------------------------------------------------------------------ MCP
+MCP_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_STR = {"type": "string"}
+MCP_TOOLS = [
+    {"name": "hoki_status",
+     "description": "Freshness of Hoki's live Auckland train/ferry feed and timetable "
+                    "(age in seconds, source, GTFS validity). Call first if freshness matters.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "list_vehicles",
+     "description": "Live positions of Auckland trains and/or ferries from Hoki's cache "
+                    "(polled from Auckland Transport every 20 s): unit, line, destination, "
+                    "next stop and ETA, delay, speed, position age.",
+     "inputSchema": {"type": "object", "properties": {
+         "mode": {"type": "string", "enum": ["all", "train", "ferry"], "default": "all"},
+         "route": {"type": "string", "description": "Optional route code (e.g. E-W, STH, DEV) or line name"}},
+         "additionalProperties": False}},
+    {"name": "list_stations",
+     "description": "All Auckland rail stations (name, lat, lon). Use a name for station_departures.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "station_departures",
+     "description": "Next train departures at an Auckland rail station. meta.data_kind says "
+                    "whether they are live (AT board) or scheduled (timetable fallback).",
+     "inputSchema": {"type": "object", "properties": {
+         "station": {"type": "string", "description": "Station name, e.g. 'Waitematā' or 'Newmarket'"},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8}},
+         "required": ["station"], "additionalProperties": False}},
+    {"name": "list_ferry_terminals",
+     "description": "Auckland ferry terminals (name, code, lat, lon).",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "ferry_departures",
+     "description": "Scheduled ferry sailings from a terminal (timetable only; AT publishes "
+                    "no live ferry departure board).",
+     "inputSchema": {"type": "object", "properties": {
+         "terminal": {"type": "string", "description": "Terminal name or code"},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8}},
+         "required": ["terminal"], "additionalProperties": False}},
+    {"name": "service_alerts",
+     "description": "Auckland Transport service alerts affecting rail, in force now and upcoming.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+]
+_TOOL_NAMES = {t["name"] for t in MCP_TOOLS}
+for _t in MCP_TOOLS:
+    _t["annotations"] = {"readOnlyHint": True, "destructiveHint": False,
+                         "idempotentHint": True, "openWorldHint": True}
+
+
+async def call_tool(ctx: Context, name: str, args: dict) -> tuple[int, dict]:
+    if name == "hoki_status":
+        return status(ctx)
+    if name == "list_vehicles":
+        return vehicles(ctx, str(args.get("mode") or "all"), args.get("route"))
+    if name == "list_stations":
+        return stations(ctx)
+    if name == "station_departures":
+        return await departures(ctx, args.get("station"), args.get("limit", 8))
+    if name == "list_ferry_terminals":
+        return ferry_terminals(ctx)
+    if name == "ferry_departures":
+        return await ferry_departures(ctx, args.get("terminal"), args.get("limit", 8))
+    if name == "service_alerts":
+        return await alerts(ctx)
+    return 404, {"error": "unknown tool"}
+
+
+def _rpc_error(rid, code: int, message: str, status_code: int = 200) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}},
+                        status_code=status_code, headers=NO_STORE)
+
+
+async def handle_mcp(ctx: Context, msg) -> JSONResponse | Response:
+    if isinstance(msg, list):
+        return _rpc_error(None, -32600, "batch requests are not supported", 400)
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        return _rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request", 400)
+    method, rid = msg["method"], msg.get("id")
+    if "id" not in msg:  # a notification (e.g. notifications/initialized)
+        return Response(status_code=202, headers=NO_STORE)
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        version = asked if asked in MCP_PROTOCOLS else MCP_PROTOCOLS[0]
+        result = {"protocolVersion": version,
+                  "capabilities": {"tools": {"listChanged": False}},
+                  "serverInfo": {"name": "hoki", "title": "Hoki — Auckland trains & ferries",
+                                 "version": (ctx.revision or "dev")[:12]},
+                  "instructions": ("Read-only Auckland train and ferry data from hoki.co.nz. "
+                                   "Every tool result has meta.data_kind (live / scheduled / "
+                                   "reference), freshness and attribution: keep the AT "
+                                   "attribution and never present scheduled times as live. "
+                                   "Docs: " + DOCS_URL)}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": MCP_TOOLS}
+    elif method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if name not in _TOOL_NAMES:
+            return _rpc_error(rid, -32602, "unknown tool")
+        code, body = await call_tool(ctx, name, args)
+        result = {"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
+                  "structuredContent": body, "isError": code != 200}
+    else:
+        return _rpc_error(rid, -32601, "method not found")
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": result}, headers=NO_STORE)
+
+
+# ------------------------------------------------------------------ routes
+def _json(body: dict, status_code: int = 200, headers: dict | None = None) -> JSONResponse:
+    h = dict(NO_STORE)
+    h.update(headers or {})
+    return JSONResponse(body, status_code=status_code, headers=h)
+
+
+def _off() -> JSONResponse:
+    return _json({"error": "agent access is switched off"}, 503)
+
+
+async def _body(request: Request) -> dict | None:
+    try:
+        if int(request.headers.get("content-length") or 0) > MAX_BODY:
+            return None
+        raw = await request.body()
+        if len(raw) > MAX_BODY:
+            return None
+        body = json.loads(raw or b"null")
+    except (ValueError, TypeError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _bearer(request: Request) -> str | None:
+    h = request.headers.get("authorization") or ""
+    scheme, _, value = h.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    return value.strip() or None
+
+
+def _unauthorised(message: str = "missing or invalid API key") -> JSONResponse:
+    return _json({"error": message, "docs": DOCS_URL}, 401,
+                 {"WWW-Authenticate": 'Bearer realm="hoki-agent"'})
+
+
+def _authenticate(ctx: Context, request: Request, endpoint: str):
+    """(key_row, None) or (None, error response). Counts usage on success."""
+    raw = _bearer(request)
+    row = aa.lookup(raw)
+    if row is None:
+        if not auth.allow_rate("agent-badkey:" + ctx.bucket(ctx.client_ip(request)),
+                               LIMITS["badkey_ip_hour"], 3600):
+            return None, _json({"error": "too many failed requests, try later"}, 429,
+                               {"Retry-After": "3600"})
+        return None, _unauthorised()
+    if "read" not in (row["scopes"] or "").split():
+        return None, _json({"error": "key lacks the read scope"}, 403)
+    kid = str(row["key_id"])
+    if not auth.allow_rate("agent-key-h:" + kid, LIMITS["key_hour"], 3600):
+        return None, _json({"error": "hourly request limit reached for this key",
+                            "limit": LIMITS["key_hour"]}, 429, {"Retry-After": "600"})
+    if not auth.allow_rate("agent-key-d:" + kid, LIMITS["key_day"], 86400):
+        return None, _json({"error": "daily request limit reached for this key",
+                            "limit": LIMITS["key_day"]}, 429, {"Retry-After": "3600"})
+    try:
+        aa.record_use(row["key_id"], endpoint)
+    except Exception as exc:  # noqa: BLE001 - accounting must not break reads
+        LOG.warning("agent usage accounting failed: %s", type(exc).__name__)
+    return row, None
+
+
+def register(app: FastAPI, ctx: Context) -> None:
+    aa.init_db()
+
+    @app.get("/llms.txt")
+    async def llms_txt() -> Response:
+        return Response((WEB / "llms.txt").read_text(encoding="utf-8"),
+                        media_type="text/plain; charset=utf-8",
+                        headers={"Cache-Control": "max-age=3600"})
+
+    @app.post("/api/agent/onboard")
+    async def agent_onboard(request: Request) -> JSONResponse:
+        if not enabled():
+            return _off()
+        ipb = ctx.bucket(ctx.client_ip(request))
+        if not auth.allow_rate("agent-onboard-ip:" + ipb, LIMITS["onboard_ip_hour"], 3600):
+            return _json({"error": "too many onboarding requests, try later"}, 429,
+                         {"Retry-After": "3600"})
+        body = await _body(request)
+        if body is None:
+            return _json({"error": "expected a small JSON object {agent_name, email}"}, 400)
+        try:
+            name = aa.canonical_agent_name(body.get("agent_name"))
+            email = aa.canonical_email(body.get("email"))
+        except aa.OnboardingError as exc:
+            return _json({"error": str(exc)}, 400)
+        if not ctx.smtp_configured():
+            # Honest, and independent of the address: nothing can be verified
+            # without mail, so do not pretend a code was sent.
+            return _json({"error": "onboarding email is not available on this server"}, 503)
+        eh = auth._hash(email)
+        if not (auth.allow_rate("agent-onboard-email-h:" + eh, LIMITS["onboard_email_hour"], 3600)
+                and auth.allow_rate("agent-onboard-email-d:" + eh, LIMITS["onboard_email_day"], 86400)):
+            # Same answer as success: the per-address limit must not reveal
+            # that someone else has been asking for this address.
+            return _json({"ok": True, "message": ONBOARD_MESSAGE}, 202)
+        if not (auth.allow_rate("agent-onboard-global-h", LIMITS["onboard_global_hour"], 3600)
+                and auth.allow_rate("agent-onboard-global-d", LIMITS["onboard_global_day"], 86400)):
+            return _json({"error": "onboarding is busy, try again later"}, 429,
+                         {"Retry-After": "3600"})
+        aa.purge()
+        email, name, code = aa.start(name, email)
+        subject, text = aa.verification_email(name, code)
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                None, ctx.send_email, email, subject, text)
+        except Exception as exc:  # noqa: BLE001
+            # Never log the address or the code. Drop the code: it was never
+            # delivered, so it must not stay redeemable.
+            aa.cancel_pending(email)
+            LOG.warning("agent verification email failed: %s", type(exc).__name__)
+        return _json({"ok": True, "message": ONBOARD_MESSAGE}, 202)
+
+    @app.post("/api/agent/verify")
+    async def agent_verify(request: Request) -> JSONResponse:
+        if not enabled():
+            return _off()
+        if not auth.allow_rate("agent-verify-ip:" + ctx.bucket(ctx.client_ip(request)),
+                               LIMITS["verify_ip_hour"], 3600):
+            return _json({"error": "too many verification attempts, try later"}, 429,
+                         {"Retry-After": "3600"})
+        body = await _body(request) or {}
+        res = aa.verify(body.get("email"), body.get("code"))
+        if not res.ok:
+            if res.reason == "agent_limit":
+                return _json({"error": "this address already has the maximum of %d agents"
+                                       % aa.MAX_AGENTS_PER_EMAIL, "reason": "agent_limit"}, 409)
+            return _json({"error": "invalid or expired code", "reason": "invalid_or_expired"}, 400)
+        return _json({"ok": True, "api_key": res.key, **res.info,
+                      "shown_once": True,
+                      "usage": "Send it as 'Authorization: Bearer <api_key>'. It is shown "
+                               "only now; Hoki stores a hash and cannot show it again.",
+                      "docs": DOCS_URL}, 201)
+
+    # ----- authenticated, read-only
+    def _guarded(endpoint: str):
+        def deco(fn):
+            async def wrapper(request: Request):
+                if not enabled():
+                    return _off()
+                row, err = _authenticate(ctx, request, endpoint)
+                if err is not None:
+                    return err
+                code, body = await fn(request, row)
+                return _json(body, code)
+            wrapper.__name__ = "agent_" + endpoint.replace("/", "_").replace("-", "_")
+            return wrapper
+        return deco
+
+    async def _whoami(request, row):
+        return 200, {"agent_name": row["agent_name"], "key_id": row["key_id"],
+                     "key_prefix": row["key_prefix"], "scopes": row["scopes"].split(),
+                     "created_at": row["created_at"],
+                     "limits": {"per_hour": LIMITS["key_hour"], "per_day": LIMITS["key_day"]},
+                     "usage": aa.usage(row["key_id"])}
+
+    async def _status(request, row):
+        return status(ctx)
+
+    async def _vehicles(request, row):
+        q = request.query_params
+        return vehicles(ctx, q.get("mode", "all"), q.get("route"))
+
+    async def _stations(request, row):
+        return stations(ctx)
+
+    async def _departures(request, row):
+        q = request.query_params
+        return await departures(ctx, q.get("station"), q.get("limit", 8))
+
+    async def _terminals(request, row):
+        return ferry_terminals(ctx)
+
+    async def _ferry_deps(request, row):
+        q = request.query_params
+        return await ferry_departures(ctx, q.get("terminal"), q.get("limit", 8))
+
+    async def _alerts(request, row):
+        return await alerts(ctx)
+
+    for path, ep, fn in (("/api/agent/v1/whoami", "whoami", _whoami),
+                         ("/api/agent/v1/status", "status", _status),
+                         ("/api/agent/v1/vehicles", "vehicles", _vehicles),
+                         ("/api/agent/v1/stations", "stations", _stations),
+                         ("/api/agent/v1/departures", "departures", _departures),
+                         ("/api/agent/v1/ferry/terminals", "ferry-terminals", _terminals),
+                         ("/api/agent/v1/ferry/departures", "ferry-departures", _ferry_deps),
+                         ("/api/agent/v1/alerts", "alerts", _alerts)):
+        app.add_api_route(path, _guarded(ep)(fn), methods=["GET"])
+
+    @app.post("/api/agent/v1/key/rotate")
+    async def agent_rotate(request: Request) -> JSONResponse:
+        if not enabled():
+            return _off()
+        row, err = _authenticate(ctx, request, "key-rotate")
+        if err is not None:
+            return err
+        if not auth.allow_rate("agent-rotate:" + str(row["key_id"]), LIMITS["rotate_key_day"], 86400):
+            return _json({"error": "too many rotations, try later"}, 429)
+        out = aa.rotate(row["key_id"])
+        if out is None:
+            return _unauthorised()
+        raw, info = out
+        return _json({"ok": True, "api_key": raw, **info, "shown_once": True,
+                      "previous_key": "revoked"}, 201)
+
+    @app.post("/api/agent/v1/key/revoke")
+    async def agent_revoke(request: Request) -> JSONResponse:
+        if not enabled():
+            return _off()
+        row, err = _authenticate(ctx, request, "key-revoke")
+        if err is not None:
+            return err
+        aa.revoke(row["key_id"], "self")
+        return _json({"ok": True, "revoked": True, "key_prefix": row["key_prefix"]})
+
+    @app.post("/api/agent/mcp")
+    async def agent_mcp(request: Request):
+        if not enabled():
+            return _off()
+        origin = request.headers.get("origin")
+        if origin and origin.rstrip("/") not in (SITE, "https://www.hoki.co.nz"):
+            # DNS-rebinding guard from the MCP transport spec.
+            return _json({"error": "origin not allowed"}, 403)
+        # Authenticate before parsing, so an unauthenticated caller learns
+        # nothing about the body; usage is then counted under the tool name.
+        if aa.lookup(_bearer(request)) is None:
+            _row, err = _authenticate(ctx, request, "mcp")
+            return err
+        try:
+            raw = await request.body()
+            if len(raw) > MAX_BODY:
+                return _rpc_error(None, -32600, "request too large", 413)
+            msg = json.loads(raw or b"null")
+        except ValueError:
+            return _rpc_error(None, -32700, "parse error", 400)
+        endpoint = "mcp"
+        if isinstance(msg, dict) and isinstance(msg.get("method"), str):
+            m = msg["method"]
+            endpoint = ("mcp:" + m if m in ("initialize", "ping", "tools/list", "tools/call")
+                        else "mcp:notification" if m.startswith("notifications/") else "mcp:other")
+            if msg["method"] == "tools/call" and isinstance(msg.get("params"), dict) \
+                    and msg["params"].get("name") in _TOOL_NAMES:
+                endpoint = "mcp:" + msg["params"]["name"]
+        _row, err = _authenticate(ctx, request, endpoint)
+        if err is not None:
+            return err
+        return await handle_mcp(ctx, msg)
+
+    @app.get("/api/agent/mcp")
+    async def agent_mcp_get() -> Response:
+        # No server-initiated stream: this server only answers requests.
+        return Response(status_code=405, headers={"Allow": "POST", **NO_STORE})
+
+    # ----- operator (ADMIN_TOKEN) views: aggregate only
+    @app.get("/api/admin/agents")
+    async def admin_agents(request: Request) -> JSONResponse:
+        if not ctx.admin_ok(request):
+            return _json({"error": "not authorised"}, 401)
+        return _json({"keys": aa.admin_summary(), "limits": LIMITS})
+
+    @app.post("/api/admin/agents/keys/{key_id}/revoke")
+    async def admin_revoke(key_id: int, request: Request) -> JSONResponse:
+        if not ctx.admin_ok(request):
+            return _json({"error": "not authorised"}, 401)
+        ok = aa.revoke(key_id, "admin")
+        return _json({"ok": ok, "key_id": key_id}, 200 if ok else 404)

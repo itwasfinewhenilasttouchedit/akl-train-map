@@ -41,6 +41,7 @@ import events    # noqa: E402
 import pages     # noqa: E402
 import service   # noqa: E402
 import auth      # noqa: E402
+import agent_api  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -2173,6 +2174,33 @@ async def sitemap_xml() -> Response:
     return Response(pages.sitemap(), media_type="application/xml")
 
 
+# ------------------------------------------------------------ agent access
+# Read-only agent API + MCP + onboarding. It reads the same cached state and
+# helpers as the routes above (no new poller); see src/agent_api.py.
+async def _agent_departures(station: str, limit: int) -> tuple[int, dict]:
+    r = await api_departures(station, limit)
+    return r.status_code, json.loads(r.body)
+
+
+async def _agent_ferry_departures(terminal: str, limit: int) -> tuple[int, dict]:
+    r = await api_ferry_departures(terminal, limit)
+    return r.status_code, json.loads(r.body)
+
+
+agent_api.register(app, agent_api.Context(
+    state=lambda: STATE,
+    departures=_agent_departures,
+    ferry_departures=_agent_ferry_departures,
+    stations=journey.stations,
+    ferry_terminals=journey.ferry_terminals,
+    alerts=api_alerts,
+    client_ip=lambda request: client_ip(request),
+    bucket=lambda ip: _bucket(ip),
+    admin_ok=lambda request: admin_ok(request),
+    revision=REVISION,
+))
+
+
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -2252,7 +2280,7 @@ accesslog.init()
 async def _access_log(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault("Referrer-Policy", "no-referrer")
-    if request.url.path.startswith(("/api/auth/", "/auth/consume")):
+    if request.url.path.startswith(("/api/auth/", "/auth/consume", "/api/agent/")):
         response.headers["Cache-Control"] = "no-store"
     accesslog.record(request, response.status_code,
                      response.headers.get("content-length", "-"))
