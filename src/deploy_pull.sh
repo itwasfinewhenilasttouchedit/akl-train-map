@@ -145,6 +145,12 @@ if docker create --name "$LIVE_GEOMETRY_CONTAINER" akl-train-map:local >/dev/nul
   else
     log "could not seed last-good rail geometry from live image; build will fail closed if GTFS is bad"
   fi
+  # Timetables have their own last-good: a bad feed keeps the live image's
+  # timetables instead of dropping the pages to "not available". Optional --
+  # an image from before timetables existed simply has no file to copy.
+  if docker cp "$LIVE_GEOMETRY_CONTAINER:/app/output/timetables.json" lastgood/timetables.json >/dev/null 2>&1; then
+    log "seeded last-good timetables from live image"
+  fi
   docker rm "$LIVE_GEOMETRY_CONTAINER" >/dev/null 2>&1 || true
 else
   log "live image akl-train-map:local unavailable; build will fail closed if GTFS is bad"

@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from collections import Counter, defaultdict
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timetable_build  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "output"
 OUT.mkdir(exist_ok=True)
@@ -307,6 +309,89 @@ def keep_last_good_ferry(problems: list[str], version: str) -> bool:
     return True
 
 
+def keep_last_good_timetables(problems: list[str], version: str) -> bool:
+    """Restore validated timetables from the previous image, if available.
+
+    Same contract as keep_last_good_ferry(): never stops the build. The
+    timetable pages are additive; without a valid file they say the
+    timetable is unavailable rather than showing anything wrong.
+    """
+    fallback_dir = Path(os.environ.get("GEO_LASTGOOD_DIR") or ROOT / "lastgood")
+    src = fallback_dir / "timetables.json"
+    try:
+        data = json.loads(src.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("fallback must contain a JSON object")
+        bad = timetable_build.sanity_problems(data)
+        if bad:
+            raise ValueError("fallback failed sanity check: " + "; ".join(bad))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        print(f"TIMETABLE SANITY FAIL: invalid last-good timetables ({exc})", file=sys.stderr)
+        return False
+    OUT.mkdir(exist_ok=True)
+    shutil.copyfile(src, OUT / "timetables.json")
+    (OUT / "timetables_fallback.json").write_text(json.dumps(
+        {"fallback": True, "problems": problems, "rejected_feed_version": version,
+         "at": datetime.now(timezone.utc).isoformat()}))
+    print(f"WARNING: keeping last good timetables from {fallback_dir}", file=sys.stderr)
+    return True
+
+
+def write_timetables(z: zipfile.ZipFile, rows, routes: dict) -> None:
+    """Build output/timetables.json; on a bad feed keep the last good one."""
+    import time as _time
+    from zoneinfo import ZoneInfo
+    t0 = _time.monotonic()
+    version = feed_version(z) or "unknown"
+    try:
+        info = next(iter(rows("feed_info.txt")), {})
+    except KeyError:
+        info = {}
+    try:
+        cal_dates = list(rows("calendar_dates.txt"))
+    except KeyError:
+        cal_dates = []
+    try:
+        calendar = list(rows("calendar.txt"))
+    except KeyError:
+        calendar = []
+    rids = {rid for rid, r in routes.items() if r.get("route_type") in ("2", "4")}
+    trips = [t for t in rows("trips.txt") if t["route_id"] in rids]
+    stops_all = {s["stop_id"]: s for s in rows("stops.txt")}
+    agencies = {a.get("agency_id", ""): a for a in rows("agency.txt")}
+    # GTFS service days are Auckland days; the build host may be UTC. Docker
+    # slim images can lack tzdata, so fall back to NZDT like live.NZ does.
+    try:
+        today = datetime.now(ZoneInfo("Pacific/Auckland")).date()
+    except Exception:
+        from datetime import timedelta as _td
+        today = datetime.now(timezone(_td(hours=13))).date()
+    try:
+        tt = timetable_build.build_timetables(
+            routes=routes, trips=trips, stop_times=rows("stop_times.txt"),
+            stops_all=stops_all, calendar=calendar, calendar_dates=cal_dates,
+            feed_info=info, agencies=agencies, today=today)
+        problems = timetable_build.sanity_problems(tt)
+    except Exception as exc:          # a crash here must not cost the map
+        import traceback
+        traceback.print_exc()
+        tt, problems = {}, [f"timetable build crashed: {type(exc).__name__}: {exc}"]
+    if problems:
+        for p in problems:
+            print(f"TIMETABLE SANITY FAIL: {p}", file=sys.stderr)
+        if not keep_last_good_timetables(problems, version):
+            print("no valid last-good timetables; timetable pages will say "
+                  "the timetable is unavailable", file=sys.stderr)
+            (OUT / "timetables.json").unlink(missing_ok=True)
+        return
+    p = OUT / "timetables.json"
+    p.write_text(json.dumps(tt, separators=(",", ":")))
+    (OUT / "timetables_fallback.json").unlink(missing_ok=True)
+    print("wrote", p, p.stat().st_size, "bytes,",
+          len(tt["rail"]), "rail lines,", len(tt["ferry"]), "ferry routes,",
+          f"{_time.monotonic() - t0:.1f}s")
+
+
 def download() -> None:
     if ZIP.exists() and ZIP.stat().st_size > 1_000_000:
         return
@@ -496,6 +581,12 @@ def main() -> None:
         print("wrote", fwp, fwp.stat().st_size, "bytes")
         (OUT / "ferry_geo_fallback.json").unlink(missing_ok=True)
 
+    # Line and ferry timetables (server copy only). Built here, before the
+    # rail sanity gate, because that gate RETURNS early on a collapsed feed
+    # after restoring last-good geometry -- timetables have their own sanity
+    # check and their own last-good restore, so they never ship empty from a
+    # bad feed either way.
+    write_timetables(z, rows, routes)
     # Station -> PARENT stop_code, for AT's departures board.
     #
     # serviceinfo/v1/departures/{stop_code} is keyed on stop_code (NOT the GTFS

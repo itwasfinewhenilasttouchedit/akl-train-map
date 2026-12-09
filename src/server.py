@@ -2116,6 +2116,56 @@ async def line_page(slug: str) -> Response:
                     headers=_SHELL_CACHE)
 
 
+def _tt_html(body: str) -> Response:
+    # Timetable pages hold no live data (scheduled times from the baked
+    # output/timetables.json, which only changes with the image), so they take
+    # the shell cache policy rather than the no-cache live-page policy.
+    return Response(body, media_type="text/html; charset=utf-8", headers=_SHELL_CACHE)
+
+
+@app.get("/timetables")
+async def timetables_index() -> Response:
+    return _tt_html(pages.timetables_index())
+
+
+@app.get("/line/{slug}/timetable")
+async def line_timetable_root(slug: str) -> Response:
+    # No page of its own (it would duplicate the line page's timetable
+    # section): send it to that section.
+    want = (slug or "").strip().lower()
+    want = pages.LINE_ALIASES.get(want, want)
+    if want not in pages.LINES:
+        return Response("Unknown line.", status_code=404, media_type="text/plain")
+    return RedirectResponse(f"/line/{want}#timetables", status_code=301)
+
+
+@app.get("/line/{slug}/timetable/{direction}/{days}")
+async def line_timetable(slug: str, direction: str, days: str) -> Response:
+    want = (slug or "").strip().lower()
+    if want in pages.LINE_ALIASES:
+        return RedirectResponse(
+            f"/line/{pages.LINE_ALIASES[want]}/timetable/{direction}/{days}", status_code=301)
+    if want not in pages.LINES:
+        return Response("Unknown line.", status_code=404, media_type="text/plain")
+    body = pages.line_timetable_page(want, direction.strip().lower(), days.strip().lower())
+    if body is None:
+        # Known line, unknown direction/day (e.g. a day group that a newer
+        # feed renamed): the line page lists the current ones.
+        return RedirectResponse(f"/line/{want}#timetables", status_code=301)
+    return _tt_html(body)
+
+
+@app.get("/ferry/{slug}")
+async def ferry_route_page(slug: str) -> Response:
+    hit = pages.tt.ferry_by_slug(slug)
+    if not hit:
+        by_code = pages.tt.ferry_by_code(slug)
+        if by_code:  # /ferry/dev -> /ferry/devonport-...
+            return RedirectResponse(pages.ferry_url(by_code[1]), status_code=301)
+        return Response("Unknown ferry route.", status_code=404, media_type="text/plain")
+    return _tt_html(pages.ferry_page(*hit))
+
+
 @app.get("/sitemap.xml")
 async def sitemap_xml() -> Response:
     # Built from the station list and LINES, so a new station in a rebuilt

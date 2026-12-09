@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Auckland Live Train Map — Hoki Trains</title>
-<meta name="description" content="Live map of Auckland trains with station departures, trip planning, fleet status, carriage reports and verified ride tracking.">
+<title>Auckland Live Train &amp; Ferry Map — Hoki Trains</title>
+<meta name="description" content="Live map of Auckland trains and ferries: departures, timetables, train trip planning, fleet status, carriage reports and verified train ride tracking.">
 <link rel="canonical" href="https://hoki.co.nz/">
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png">
@@ -12,16 +12,16 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Hoki Trains">
 <meta property="og:locale" content="en_NZ">
-<meta property="og:title" content="Auckland Live Train Map">
-<meta property="og:description" content="Live map of Auckland trains with station departures, trip planning, fleet status, carriage reports and verified ride tracking.">
+<meta property="og:title" content="Auckland Live Train and Ferry Map">
+<meta property="og:description" content="Live map of Auckland trains and ferries: departures, timetables, train trip planning, fleet status, carriage reports and verified train ride tracking.">
 <meta property="og:url" content="https://hoki.co.nz/">
 <meta property="og:image" content="https://hoki.co.nz/static/share-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Hoki Trains — Auckland live train map">
+<meta property="og:image:alt" content="Hoki Trains — Auckland live train and ferry map">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://hoki.co.nz/static/share-card.png">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"Hoki Trains","alternateName":"Auckland Live Train Map","url":"https://hoki.co.nz/","description":"Live map of Auckland trains with station departures, trip planning, fleet status, carriage reports and verified ride tracking.","applicationCategory":"TravelApplication","operatingSystem":"Any (web browser)","inLanguage":"en-NZ","featureList":["Live Auckland train map","Station departures and trip planning","Fleet browser for train sets and service status","Carriage reports from riders","Free account with email sign-in","GPS-verified rides that count distinct sets ridden","Public leaderboard","Optional home and away walk-time filters"],"offers":{"@type":"Offer","price":"0","priceCurrency":"NZD"}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"Hoki Trains","alternateName":"Auckland Live Train and Ferry Map","url":"https://hoki.co.nz/","description":"Live map of Auckland trains and ferries: departures, timetables, train trip planning, fleet status, carriage reports and verified train ride tracking.","applicationCategory":"TravelApplication","operatingSystem":"Any (web browser)","inLanguage":"en-NZ","featureList":["Live Auckland train and ferry map","Station and ferry terminal departures","Train and ferry timetables by direction and day","Train trip planning","Fleet browser for train sets and service status","Carriage reports from riders","Free account with email sign-in","GPS-verified rides that count distinct sets ridden","Public leaderboard","Optional home and away walk-time filters"],"offers":{"@type":"Offer","price":"0","priceCurrency":"NZD"}}</script>
 <!-- Leaflet, self-hosted from web/vendor/ (fetched + SRI-checked by
      src/fetch_leaflet.py). Was unpkg.com, which handed every visitor's IP to
      a third-party CDN before the map drew -- the same objection that put the
@@ -34,7 +34,7 @@
 <!-- ?v= is a content hash injected by src/stamp_assets.py at build time.
      An etag only helps if the browser bothers to revalidate; mobile
      Safari often will not. A changed URL cannot be served from cache. -->
-<link rel="stylesheet" href="/static/pixel.css?v=7a850c29e8">
+<link rel="stylesheet" href="/static/pixel.css?v=247777ada5">
 <script src="/static/vendor/leaflet.js"></script>
 <style>
   :root { --bg:#0d1117; --panel:#161c24; --fg:#e8edf2; --muted:#8a97a6;
@@ -982,13 +982,14 @@
      station and line pages are named because they are the crawlable surfaces
      this text should hand a reader on to. -->
 <section id="about-seo" class="sr-only">
-  <h2>Live Auckland train map</h2>
-  <p>Hoki Trains shows Auckland's electric trains moving on a live map using
+  <h2>Live Auckland train and ferry map</h2>
+  <p>Hoki Trains shows Auckland's electric trains and ferries moving on a live map using
   Auckland Transport data. It covers the Western, Eastern, Southern and Onehunga
-  lines and Te Huia.</p>
-  <h2>Station departures and trip planning</h2>
-  <p>Pick a station for upcoming departures, plan a train trip, and optionally
-  filter departures by home or away walk time.</p>
+  lines, Te Huia, and Auckland's ferry routes and terminals.</p>
+  <h2>Departures, timetables and trip planning</h2>
+  <p>Pick a station or ferry terminal for upcoming departures, plan a train trip, and optionally
+  filter departures by home or away walk time. Scheduled
+  <a href="/timetables">train and ferry timetables</a> are listed by direction and day.</p>
   <h2>Fleet and carriage reports</h2>
   <p>Browse every AM unit or set and its current service status. Riders can report
   carriage issues such as smell, mess, crowding or rowdy behaviour, with the
@@ -1037,6 +1038,7 @@
   <button id="fleetbtn" type="button" class="mitem">Fleet</button>
   <button id="accountbtn" type="button" class="mitem">Account</button>
   <button id="leaderboardbtn" type="button" class="mitem">Leaderboard</button>
+  <a id="ttlink" class="mitem" href="/timetables">Timetables</a>
   <button id="ridebtn" type="button" class="mitem" hidden>I'm on a train</button>
 </div>
 <!-- Falling blossom. Purely decorative, hidden from assistive tech, and
@@ -1151,10 +1153,10 @@
 <div id="hlwrap" role="dialog" aria-modal="true" aria-labelledby="hltitle">
   <div id="hl" class="panel">
     <button id="hlclose" type="button" aria-label="Close">&times;</button>
-    <h2 id="hltitle">Hoki &mdash; Auckland Trains</h2>
-    <p>A live map of Auckland&rsquo;s trains, with rider ratings on top. Open data from Auckland Transport; reports are from riders like you.</p>
+    <h2 id="hltitle">Hoki &mdash; Auckland Trains &amp; Ferries</h2>
+    <p>A live map of Auckland&rsquo;s trains and ferries, with rider ratings for trains on top. Open data from Auckland Transport; reports are from riders like you.</p>
     <ul>
-      <li><b>Track</b> &mdash; see every train moving, delays, and when yours arrives at Home or Away.</li>
+      <li><b>Track</b> &mdash; see trains and ferries moving, train delays, and when your train arrives at Home or Away. Scheduled <a href="/timetables">timetables</a> for every line and ferry route.</li>
       <li><b>Rate</b> &mdash; tap a train and report a smell, crowding, damage, rowdy behaviour&hellip; or praise. Units are named like <b>AM&nbsp;701</b>, with cars AMP, AMT and AMA.</li>
       <li><b>Warn</b> &mdash; reports colour the map and the planner so others can avoid a bad carriage.</li>
     </ul>

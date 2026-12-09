@@ -134,6 +134,94 @@ class TestSEO(unittest.TestCase):
         expected = "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n\nSitemap: https://hoki.co.nz/sitemap.xml\n"
         self.assertEqual(self.c.get("/robots.txt").text, expected)
 
+    # ------------------------------------------------------------ timetables
+    def _sitemap_paths(self):
+        ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+        xml = ET.fromstring(self.c.get("/sitemap.xml").content)
+        return {urllib.parse.urlparse(x.findtext(ns + "loc")).path: x.findtext(ns + "lastmod")
+                for x in xml.findall(ns + "url")}
+
+    def test_titles_and_descriptions_unique(self):
+        titles, descs = {}, {}
+        for path in self._sitemap_paths():
+            p = MetaParser(); p.feed(self.c.get(path).text)
+            self.assertNotIn(p.title, titles, (path, titles.get(p.title)))
+            self.assertNotIn(p.desc, descs, (path, descs.get(p.desc)))
+            titles[p.title] = descs[p.desc] = path
+
+    def test_sitemap_has_every_timetable_page(self):
+        import pages
+        tt_urls = pages.timetable_urls()
+        self.assertTrue(pages.tt.data(), "output/timetables.json missing: run build_static")
+        built = pages.tt.data()["built"]
+        sm = self._sitemap_paths()
+        self.assertGreater(len(tt_urls), 20)
+        for u in tt_urls:
+            self.assertIn(u, sm)
+            self.assertEqual(sm[u], built, u)
+        self.assertTrue(any(u.startswith("/ferry/") for u in tt_urls))
+        self.assertTrue(any("/timetable/" in u for u in tt_urls))
+
+    def test_timetable_routes_head_redirects_and_404s(self):
+        import pages
+        urls = pages.timetable_urls()
+        rail = next(u for u in urls if "/timetable/" in u)
+        ferry = next(u for u in urls if u.startswith("/ferry/"))
+        for u in ("/timetables", rail, ferry):
+            self.assertEqual(self.c.head(u).status_code, 200, u)
+            text = self.c.get(u).text
+            for ld in ('"@type":"WebPage"', '"@type":"ItemList"', '"@type":"BreadcrumbList"'):
+                self.assertIn(ld, text, (u, ld))
+            self.assertIn("Scheduled times only", text)
+        slug = rail.split("/")[2]
+        alias = next(a for a, s in pages.LINE_ALIASES.items() if s == slug)
+        tail = rail.split("/timetable/")[1]
+
+        def loc(path, code=301):
+            r = self.c.get(path, follow_redirects=False)
+            self.assertEqual(r.status_code, code, path)
+            return r.headers.get("location")
+        self.assertEqual(loc(f"/line/{alias}/timetable/{tail}"), f"/line/{slug}/timetable/{tail}")
+        self.assertEqual(loc(f"/line/{slug}/timetable"), f"/line/{slug}#timetables")
+        self.assertEqual(loc(f"/line/{slug}/timetable/nowhere/never"), f"/line/{slug}#timetables")
+        code, e = pages.tt.ferry_routes()[0]
+        self.assertEqual(loc(f"/ferry/{code.lower()}"), pages.ferry_url(e))
+        loc("/ferry/no-such-route", 404)
+        loc("/line/no-such-line/timetable/a/b", 404)
+        for u in ("/line/" + slug + "/timetable", "/ferry/no-such-route"):
+            self.assertIn(self.c.head(u, follow_redirects=False).status_code, (301, 404))
+
+    def test_internal_links_line_station_terminal(self):
+        import pages
+        slug = next(iter(pages.LINES))
+        line = self.c.get(f"/line/{slug}").text
+        self.assertIn(f'href="/line/{slug}/timetable/', line)
+        st = self.c.get("/station/newmarket").text
+        self.assertIn("Timetables from this station", st)
+        self.assertIn("/timetable/", st)
+        t = pages.ferry_terminals()[0]
+        tp = self.c.get(f"/terminal/{pages.terminal_slug(t['name'])}").text
+        self.assertIn("Ferry timetables from here", tp)
+        self.assertIn('href="/ferry/', tp)
+        home = self.c.get("/").text
+        self.assertIn('href="/timetables"', home)
+
+    def test_ferries_in_site_metadata(self):
+        home = self.c.get("/").text
+        p = MetaParser(); p.feed(home)
+        for v in (p.title, p.desc, p.meta["og:title"], p.meta["og:description"],
+                  p.meta["og:image:alt"]):
+            self.assertIn("erry", v.replace("erries", "erry"), v)
+        manifest = self.c.get("/static/manifest.webmanifest").json()
+        self.assertIn("ferries", manifest["description"])
+        # Claims stay true: ride tracking and carriage reports are train-only,
+        # so the site copy qualifies them and never pairs them with ferries.
+        self.assertIn("verified train ride tracking", p.desc)
+        for path in self._sitemap_paths():
+            q = MetaParser(); q.feed(self.c.get(path).text)
+            self.assertNotRegex(q.desc.lower(), r"ferry (ride|report|carriage)", path)
+            self.assertNotRegex(q.desc.lower(), r"(?<!train )ride tracking", path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
