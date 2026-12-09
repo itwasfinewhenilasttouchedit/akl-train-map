@@ -39,6 +39,7 @@ logging.getLogger().setLevel(logging.DEBUG)
 OUTBOX: list[tuple[str, str, str]] = []
 SEND_FAIL = {"on": False}
 SMTP_OK = {"on": True}
+FALLBACK_RAW: list[dict] = []
 STATE = {"data": {
     "ts": int(time.time()) - 12, "generated": "2026-12-10T00:00:00+00:00", "source": "gtfs-realtime",
     "feed_age_s": 9, "stale": False,
@@ -57,8 +58,33 @@ async def fake_departures(station, limit):
                      "departures": [{"dep": "07:00", "dest": "Britomart", "live": False}]}
     if station == "OfflineFlagged":
         return 200, {"station": station, "source": "timetable", "live_error": "timeout",
-                     "departures": [{"dep": "07:00", "dest": "Britomart", "live": True},
+                     "departures": [{"dep": "07:00", "dest": "Britomart", "live": True,
+                                     "scheduled": "06:58"},
                                     {"dep": "07:10", "dest": "Swanson"}]}
+    if station == "Fallback":
+        # The REAL timetable-fallback builder (journey.departures_at, what
+        # server._agent_departures serves when AT's board is unavailable) run on
+        # a SYNTHETIC three-trip timetable at a fixed midday clock, so the agent
+        # shaping sees exactly the row shape production fallback emits
+        # (dep/dep_s/mins_away/dest/platform/trip_id..., no "scheduled").
+        import datetime as dt
+        import journey
+        saved = journey._G
+        journey._G = {"routes": {}, "stops": {
+            "FB1": {"name": "Fallbackville 1"}, "FB2": {"name": "Fallbackville 2"},
+            "END": {"name": "Terminus 1"}, "BGN": {"name": "Origin 1"}},
+            "trips": {
+                "FT1": {"route": "WEST", "dir": 0, "calls": [["FB1", 43200 + 600], ["END", 43200 + 1800]]},
+                "FT2": {"route": "EAST", "dir": 1,
+                        "calls": [["BGN", 43200], ["FB2", 43200 + 1500], ["END", 43200 + 2400]]},
+                "FT3": {"route": "WEST", "dir": 0, "calls": [["BGN", 43200], ["FB1", 43200 + 900]]}}}
+        try:
+            deps = journey.departures_at("Fallbackville", dt.datetime(2026, 12, 10, 12, 0), limit)
+        finally:
+            journey._G = saved
+        FALLBACK_RAW[:] = [dict(d) for d in deps]
+        return 200, {"station": station, "source": "timetable", "live_error": "offline fixture",
+                     "departures": deps}
     if station == "Synthetic":
         # SYNTHETIC movements built to exercise each labelling case of the
         # real board.to_departures; not data observed from AT's feed.
@@ -303,6 +329,31 @@ r = c.get("/api/agent/v1/departures?station=OfflineFlagged", headers=H).json()
 check(r["meta"]["data_kind"] == "scheduled" and r["data"]["departures"]
       and all(d["live"] is False for d in r["data"]["departures"]),
       "a stray live flag on a timetable-fallback row is not passed to agents")
+check(all(d["scheduled_time"] == d["time"] for d in r["data"]["departures"]),
+      "fallback rows: scheduled_time is the timetable time, even over a stray 'scheduled'")
+r = c.get("/api/agent/v1/departures?station=Offline", headers=H).json()
+check(r["data"]["departures"] and all(d["scheduled_time"] == d["time"] for d in r["data"]["departures"]),
+      "minimal fallback row gets scheduled_time")
+# Non-empty fallback in the REAL fallback shape (journey.departures_at on a
+# synthetic timetable; review t_e96cc28e): live=false and time ==
+# scheduled_time on every row, over REST and MCP alike.
+r = c.get("/api/agent/v1/departures?station=Fallback", headers=H).json()
+fb = r["data"]["departures"]
+check(FALLBACK_RAW and all("scheduled" not in d and "dep" in d for d in FALLBACK_RAW),
+      f"fixture is the real fallback shape (dep, no scheduled): {FALLBACK_RAW}")
+check(r["meta"]["data_kind"] == "scheduled" and r["meta"]["source"] == "gtfs-timetable",
+      "real-shape fallback labelled scheduled")
+check([(d["time"], d["destination"], d["platform"]) for d in fb]
+      == [("12:10", "Terminus", "1"), ("12:25", "Terminus", "2")], f"real-shape fallback rows: {fb}")
+check(all(d["live"] is False and d["scheduled_time"] == d["time"] for d in fb),
+      "real-shape fallback: live=false and time == scheduled_time on every row")
+mcp_fb = c.post("/api/agent/mcp", headers={**H, "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 77, "method": "tools/call",
+                      "params": {"name": "station_departures", "arguments": {"station": "Fallback"}}}
+                ).json()["result"]
+check(mcp_fb["isError"] is False and mcp_fb["structuredContent"]["data"]["departures"] == fb
+      and json.loads(mcp_fb["content"][0]["text"])["data"]["departures"] == fb,
+      "MCP station_departures fallback rows identical to REST (scheduled_time included)")
 # The real board.to_departures, fed SYNTHETIC movements (constructed to hit each
 # case; not observed from AT), through the agent shaping (review t_d54e5689):
 # live=false must always mean time == scheduled_time.
@@ -475,6 +526,22 @@ for acc, want in (("application/json;q=0, text/event-stream", 406),
                   ("text/html, */*;q=0.8", 200),
                   ("application/*;q=0, application/json", 200),
                   ("*/*;q=0, application/json;q=0.5", 200),
+                  # Media parameters must match the emitted representation
+                  # (plain application/json, UTF-8 per RFC 8259; review t_e96cc28e).
+                  ('application/json;profile="sample"', 406),
+                  ('application/json;profile="sample", text/event-stream', 406),
+                  ("application/json;charset=iso-8859-1", 406),
+                  ("*/*;profile=x", 406),
+                  ('application/json;profile="a,b", text/event-stream', 406),
+                  ("*/*, application/json;profile=x;q=0", 200),
+                  ("application/json;q=0, application/json;charset=utf-8", 200),
+                  ("application/json;charset=utf-8;q=0, application/json", 406),
+                  ("application/json;charset=utf-8;q=0, */*", 406),
+                  ('application/json;charset="UTF-8"', 200),
+                  ("application/json;;q=0.5", 200),
+                  ("application/json;q=0.5;ext=1", 200),
+                  ("application/json;q=1.0001", 406), ("application/json;q=.5", 406),
+                  ("*/json", 406), ("application/json;bad", 406),
                   ("", 200)):
     r = rpc("tools/list", h={**H, "Accept": acc})
     check(r.status_code == want, f"Accept {acc!r}: {r.status_code} != {want}")
@@ -482,6 +549,33 @@ for acc, want in (("application/json;q=0, text/event-stream", 406),
         check(r.json()["error"]["code"] == -32600, f"Accept {acc!r} error body")
 check(agent_api._json_quality("application/json;q=0.5, */*") == 0.5, "specific range wins over */*")
 check(agent_api._json_quality("text/plain") == 0.0, "no matching range")
+check(agent_api._json_quality('application/json;profile="x";q=0.9, application/*;q=0.3') == 0.3,
+      "a non-matching parameterized range is skipped, the next most specific decides")
+# Accept split across field lines is ONE field (RFC 9110 §5.2; review t_e96cc28e):
+# every split must be judged exactly as the combined single line.
+SPLITS = ((["*/*", "application/json;q=0"], 406),
+          (["application/json;q=0", "*/*"], 406),
+          (["text/event-stream", "application/json;q=0, */*"], 406),
+          (["application/json;q=0", "application/json;q=0.5"], 200),
+          (['application/json;profile="sample"', "text/event-stream"], 406),
+          (["text/event-stream", "application/json"], 200),
+          (["application/*;q=0", "", "application/json"], 200),
+          (["text/event-stream", ""], 406),
+          (["", ""], 200))
+for lines, want in SPLITS:
+    combined = rpc("tools/list", h={**H, "Accept": ", ".join(lines)})
+    hdrs = [(k, v) for k, v in H.items()] + [("Accept", v) for v in lines]
+    split = c.post("/api/agent/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=hdrs)
+    check(combined.status_code == want and split.status_code == want,
+          f"Accept lines {lines!r}: split {split.status_code}, combined {combined.status_code}, want {want}")
+    if want == 406:
+        check(split.json()["error"]["code"] == -32600, f"Accept lines {lines!r} error body")
+from starlette.requests import Request as _Req  # noqa: E402
+for lines, want in SPLITS:  # the transport check itself, on raw ASGI field lines
+    req = _Req({"type": "http", "headers": [(b"content-type", b"application/json")]
+                + [(b"accept", v.encode()) for v in lines]})
+    got = agent_api.transport_problem(req)
+    check((got[0] if got else 200) == want, f"transport_problem {lines!r}: {got}")
 # Client JSON strings must be valid Unicode (review t_d54e5689): a lone
 # surrogate, escaped or as raw bytes, is a controlled parse error, never a 500,
 # and its content is never echoed (the id) or stored.

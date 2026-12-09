@@ -242,6 +242,24 @@ def main() -> int:
         st, body, _ = call("POST", base + "/api/agent/mcp", {"jsonrpc": "2.0", "id": 5, "method": "ping"},
                            {**mcp_h, "Accept": "*/*, application/json;q=0"})
         assert st == 406, ("Accept q=0", st)
+        # Real server (review t_e96cc28e): Accept split over several field
+        # lines is one field, and a parameter the JSON lacks does not match.
+        for lines, want in ((["*/*", "application/json;q=0"], 406),
+                            (['application/json;profile="sample"'], 406),
+                            (["text/event-stream", "application/json"], 200)):
+            conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=20)
+            raw = b'{"jsonrpc":"2.0","id":7,"method":"ping"}'
+            conn.putrequest("POST", "/api/agent/mcp", skip_accept_encoding=True)
+            for k, v in {**auth, "Content-Type": "application/json",
+                         "Content-Length": str(len(raw))}.items():
+                conn.putheader(k, v)
+            for v in lines:
+                conn.putheader("Accept", v)
+            conn.endheaders(raw)
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            assert resp.status == want, ("Accept lines", lines, resp.status, want)
         for path, raw, hdrs in (
                 ("/api/agent/mcp", b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}', mcp_h),
                 ("/api/agent/mcp", b'{"jsonrpc":"2.0","id":6,"method":"ping","params":{"x":"\xed\xa0\x80"}}', mcp_h),

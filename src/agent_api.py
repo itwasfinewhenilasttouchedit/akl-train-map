@@ -30,6 +30,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -264,8 +265,17 @@ async def departures(ctx: Context, station: str, limit=8) -> tuple[int, dict]:
             r["unit"] = unit
         # board.to_departures sets live=True only for a monitored row with an
         # expected time, and then time is that expected time; otherwise time
-        # is AT's scheduled time. Timetable-fallback rows are never live.
-        r["live"] = bool(r.get("live")) if src == "at-live" else False
+        # is AT's scheduled time. Timetable-fallback rows are never live, and
+        # their time IS the GTFS scheduled departure time, so scheduled_time
+        # is that same time: live=false always means time == scheduled_time.
+        if src == "at-live":
+            r["live"] = bool(r.get("live"))
+        else:
+            r["live"] = False
+            if "time" in r:
+                r["scheduled_time"] = r["time"]
+            else:
+                r.pop("scheduled_time", None)
         rows.append(r)
     if src == "at-live":
         m = meta("live", "at-departure-board",
@@ -559,40 +569,105 @@ def _media_types(value: str) -> list[str]:
     return [part.split(";", 1)[0].strip().lower() for part in value.split(",") if part.strip()]
 
 
-def _json_quality(accept: str) -> float:
-    """The quality an Accept header gives application/json (RFC 9110 §12.5.1).
+_QVALUE = re.compile(r"(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)")
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# The representation every MCP response here carries: Content-Type
+# "application/json" with no parameters. JSON is UTF-8 by definition
+# (RFC 8259 §8.1), so a range asking for charset=utf-8 describes this same
+# representation; any other parameter (profile=..., charset=latin-1, ...) asks
+# for something this server does not emit and does not match it.
+_JSON_PARAMS = {"charset": "utf-8"}
 
-    The MOST SPECIFIC matching media range decides: application/json beats
-    application/* beats */*, whatever their order or their q values, so
-    "*/*, application/json;q=0" refuses JSON. A range whose q is malformed or
-    out of range is ignored. Media-type parameters other than q do not
-    narrow the match (this server's JSON is UTF-8 either way).
+
+def _split_unquoted(value: str, sep: str) -> list[str]:
+    """Split on `sep` outside RFC 9110 quoted-strings (§5.6.4)."""
+    out, buf, quoted, escaped = [], [], False, False
+    for ch in value:
+        if escaped:
+            escaped = False
+        elif quoted and ch == "\\":
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif ch == sep and not quoted:
+            out.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    out.append("".join(buf))
+    return out
+
+
+def _param_value(raw: str) -> str | None:
+    """A parameter value: a token, or a quoted-string with escapes removed."""
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        return re.sub(r"\\(.)", r"\1", raw[1:-1])
+    return raw if _TOKEN.fullmatch(raw) else None
+
+
+def _json_quality(accept: str) -> float:
+    """The quality an Accept field gives this server's application/json
+    representation (RFC 9110 §§5.2, 12.5.1).
+
+    `accept` is the COMBINED field value: every Accept field line of the
+    request joined with ", " (§5.2), so a list split across lines is judged
+    exactly as the same list on one line.
+
+    Only media ranges that MATCH the representation count. A range matches
+    when its type/subtype covers application/json and every media-type
+    parameter it names is one the representation has (see _JSON_PARAMS), so
+    'application/json;profile="x"' does not match and cannot make plain JSON
+    acceptable. Among matching ranges the MOST SPECIFIC decides, whatever the
+    order or q values: application/json with parameters beats
+    application/json beats application/* beats */*, so
+    "*/*, application/json;q=0" refuses JSON. Equally specific ranges take
+    the highest q. A range that is malformed, or whose weight is not a valid
+    qvalue, is ignored. Anything after the weight (the obsolete
+    accept-extensions) does not affect matching.
     """
-    best: tuple[int, float] | None = None  # (specificity, q)
-    for part in accept.split(","):
-        bits = [b.strip() for b in part.split(";")]
-        mtype = bits[0].lower()
-        if not mtype:
+    best: tuple[tuple[int, int], float] | None = None  # ((level, n_params), q)
+    for part in _split_unquoted(accept, ","):
+        bits = _split_unquoted(part, ";")
+        mtype, _, subtype = bits[0].strip().lower().partition("/")
+        if not (_TOKEN.fullmatch(mtype) and _TOKEN.fullmatch(subtype)):
             continue
         q = 1.0
+        params: dict[str, str] = {}
         valid = True
         for param in bits[1:]:
-            key, _, val = param.partition("=")
-            if key.strip().lower() == "q":
+            if not param.strip():
+                continue  # "parameters" allows empty elements (RFC 9110 §5.6.6)
+            key, eq, val = param.partition("=")
+            key = key.strip().lower()
+            if not eq or not _TOKEN.fullmatch(key):
+                valid = False
+                break
+            if key == "q":
                 val = val.strip()
-                try:
+                if not _QVALUE.fullmatch(val):
+                    valid = False
+                else:
                     q = float(val)
-                except ValueError:
-                    valid = False
-                    break
-                if not (0.0 <= q <= 1.0) or len(val) > 5:
-                    valid = False
-                break  # parameters after q are accept-extensions
+                break  # whatever follows the weight is an accept-extension
+            pval = _param_value(val)
+            if pval is None:
+                valid = False
+                break
+            params[key] = pval
         if not valid:
             continue
-        spec = {"application/json": 3, "application/*": 2, "*/*": 1}.get(mtype)
-        if spec is None:
-            continue
+        if (mtype, subtype) == ("application", "json"):
+            level = 3
+        elif (mtype, subtype) == ("application", "*"):
+            level = 2
+        elif (mtype, subtype) == ("*", "*"):
+            level = 1
+        else:
+            continue  # text/event-stream, */json (invalid), ...: no match
+        if any(_JSON_PARAMS.get(k) != v.lower() for k, v in params.items()):
+            continue  # asks for a parameter this representation lacks
+        spec = (level, len(params))
         if best is None or spec > best[0]:
             best = (spec, q)
         elif spec == best[0]:
@@ -600,21 +675,31 @@ def _json_quality(accept: str) -> float:
     return best[1] if best else 0.0
 
 
+def accept_value(request: Request) -> str | None:
+    """The request's Accept field: all its field lines combined (RFC 9110
+    §5.2), or None when the request has none."""
+    lines = request.headers.getlist("accept")
+    return ", ".join(lines) if lines else None
+
+
 def transport_problem(request: Request) -> tuple[int, str] | None:
     """Streamable-HTTP transport checks for every POST, not just initialize.
 
     - Content-Type must be application/json (415).
-    - Accept, when sent and non-empty, must give application/json a quality
-      above zero, judged by the most specific matching range; this server
-      never streams, so text/event-stream alone cannot be satisfied (406).
+    - Accept, when sent and non-empty, must give the application/json
+      representation a quality above zero, judged over ALL Accept field
+      lines combined by the most specific range that matches it (media
+      parameters included); this server never streams, so
+      text/event-stream alone cannot be satisfied (406).
     - MCP-Protocol-Version, when sent, must be one this server speaks (400).
       Per the spec an absent header means the client predates it; accepted.
     """
     ctype = _media_types(request.headers.get("content-type") or "")
     if ctype != ["application/json"]:
         return 415, "Content-Type must be application/json"
-    accept = request.headers.get("accept")
-    if accept is not None and accept.strip() and _json_quality(accept) <= 0:
+    accept = accept_value(request)
+    if (accept is not None and any(p.strip() for p in _split_unquoted(accept, ","))
+            and _json_quality(accept) <= 0):
         return 406, "Accept must allow application/json"
     version = request.headers.get("mcp-protocol-version")
     if version is not None and version.strip() not in MCP_PROTOCOLS:
