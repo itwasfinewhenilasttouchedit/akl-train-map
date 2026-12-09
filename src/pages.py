@@ -452,6 +452,22 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
         for s_, n_ in line_links:
             body.append(f'    <li><a class="chip" href="/line/{_esc(s_)}">{_esc(n_)}</a></li>')
         body.append('  </ul>')
+        tt_links = []
+        for s_, n_ in line_links:
+            e_ = _line_entry(s_)
+            if not e_:
+                continue
+            for d_ in e_.get("dirs", []):
+                if name in d_["names"] and e_["groups"]:
+                    tt_links.append(
+                        f'    <li><a class="chip" href="{_esc(line_tt_url(s_, d_, e_["groups"][0]))}">'
+                        f'{_esc(n_)} to {_esc(_disp(d_["to"]))}</a></li>')
+        if tt_links:
+            body.append('  <h2>Timetables from this station</h2><ul class="cols">')
+            body.extend(tt_links)
+            body.append('  </ul>')
+            body.append('  <p class="sub">Scheduled times by direction and day. '
+                        '<a href="/timetables">All train and ferry timetables</a></p>')
     if neighbours:
         body.append('  <h2>Neighbouring stations</h2><ul class="cols">')
         for n_, routes_ in neighbours:
@@ -540,6 +556,16 @@ def terminal_page(terminal: dict, departures: list[dict] | None = None) -> str:
     body.append('    <a class="mapcta" href="/?ferry=' + _esc(slug) + '">Open the live map</a>')
     body.append('  </div>')
     body.extend(_ferry_departure_html(departures))
+
+    routes_here = [(c, e) for c, e in tt.ferry_routes()
+                   if any(terminal.get("code") in d.get("slots", []) for d in e.get("dirs") or [])]
+    if routes_here:
+        body.append('  <h2>Ferry timetables from here</h2><ul class="cols">')
+        for _c, e in routes_here:
+            body.append(f'    <li><a class="chip" href="{_esc(ferry_url(e))}">{_esc(e["name"])}</a></li>')
+        body.append('  </ul>')
+        body.append('  <p class="sub">Scheduled sailings by direction and day. '
+                    '<a href="/timetables">All train and ferry timetables</a></p>')
 
     body.append('  <h2>Ferry terminal index</h2>')
     body.append('  <p><a href="/">Browse all Auckland ferry terminals on the live map.</a></p>')
@@ -1062,15 +1088,23 @@ SITEMAP_LASTMOD = "2026-11-30"
 
 
 def sitemap() -> str:
-    """Every crawlable URL with a stable page-data revision date."""
+    """Every crawlable URL with a stable page-data revision date.
+
+    Timetable pages carry the date their schedule was baked (tt "built"), so
+    a redeploy with a new GTFS moves exactly those lastmods.
+    """
     urls = [f"{SITE}/"]
     urls += [f"{SITE}/line/{s}" for s in LINES]
     urls += [f"{SITE}/station/{station_slug(s['name'])}" for s in stations()]
     urls += [f"{SITE}/terminal/{terminal_slug(t['name'])}" for t in ferry_terminals()]
-    rows = "\n".join(
-        f"<url><loc>{u}</loc><lastmod>{SITEMAP_LASTMOD}</lastmod><changefreq>"
-        f"{'daily' if u.endswith('/') else 'weekly'}</changefreq></url>"
-        for u in urls)
+    built = tt.data().get("built") if tt.data() else None
+    tt_urls = [f"{SITE}{u}" for u in timetable_urls()] if built else []
+    rows = [f"<url><loc>{u}</loc><lastmod>{SITEMAP_LASTMOD}</lastmod><changefreq>"
+            f"{'daily' if u.endswith('/') else 'weekly'}</changefreq></url>"
+            for u in urls]
+    rows += [f"<url><loc>{_esc(u)}</loc><lastmod>{_esc(built)}</lastmod>"
+             "<changefreq>weekly</changefreq></url>" for u in tt_urls]
+    rows = "\n".join(rows)
     return ('<?xml version="1.0" encoding="UTF-8"?>\n'
             '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
             f"{rows}\n</urlset>\n")
