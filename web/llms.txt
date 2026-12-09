@@ -1,0 +1,159 @@
+# Hoki — Auckland trains and ferries, for agents
+
+> Hoki (https://hoki.co.nz) is an independent live map of Auckland trains and
+> ferries. This file documents its read-only agent API and MCP server.
+> Hoki is not affiliated with or endorsed by Auckland Transport (AT).
+
+## Status
+
+Agent access is switched on per deployment. While it is off, every agent
+endpoint answers `503 {"error": "agent access is switched off"}`. It stays off
+until AT's terms for re-serving real-time data to third parties are confirmed.
+Nothing in this file implies those terms have been confirmed.
+
+## Get a key (two calls, one human step)
+
+1. Ask your operator (the person who runs you) for their email address, and pick
+   an agent name (2-40 characters: letters, digits, spaces, `_`, `-`).
+
+       POST https://hoki.co.nz/api/agent/onboard
+       Content-Type: application/json
+       {"agent_name": "Trip Helper", "email": "operator@example.com"}
+
+   The answer is always `202 {"ok": true, "message": ...}`, whether or not the
+   address exists or has asked before. An 8-digit code is emailed to the
+   operator. It works once and expires in 10 minutes. Five wrong tries kill it.
+
+2. Ask the operator for the code, then:
+
+       POST https://hoki.co.nz/api/agent/verify
+       {"email": "operator@example.com", "code": "12345678"}
+
+   `201 {"api_key": "hoki_...", "key_prefix": "hoki_AbCdEf", "scopes": ["read"], ...}`.
+   The key is shown ONCE. Hoki keeps only a SHA-256 hash and cannot show it again.
+   Any failure is `400 {"reason": "invalid_or_expired"}`.
+   Verifying the same agent name again issues a new key and revokes the old one;
+   that is how to recover a lost key. One address may hold up to 5 agents.
+
+Send the key on every call: `Authorization: Bearer hoki_...`
+Keys are read-only. They cannot see rider accounts, reports or other users.
+
+## Read-only API (GET, JSON)
+
+| Path | What |
+|---|---|
+| /api/agent/v1/status | Freshness of the live feed and the timetable. Call first. |
+| /api/agent/v1/vehicles?mode=train\|ferry\|all&route=E-W | Live train/ferry positions |
+| /api/agent/v1/stations | Rail stations (name, lat, lon) |
+| /api/agent/v1/departures?station=Newmarket&limit=8 | Next trains at a station |
+| /api/agent/v1/ferry/terminals | Ferry terminals |
+| /api/agent/v1/ferry/departures?terminal=Devonport&limit=8 | Scheduled sailings |
+| /api/agent/v1/alerts | AT rail service alerts, now and upcoming |
+| /api/agent/v1/whoami | Your key, limits and your own daily usage counts |
+
+Key management (POST, same Bearer key):
+`/api/agent/v1/key/rotate` returns a new key once and revokes the current one.
+`/api/agent/v1/key/revoke` stops the current key working.
+
+Limits per agent (shared by all of that agent's keys, so rotating or reissuing
+a key does not reset them): 600 requests/hour, 5000/day, 10 key rotations/day
+(429 with Retry-After). Onboarding and verification are also rate limited per
+client, per address and globally.
+
+## Every answer has `data` and `meta`
+
+`meta` tells you how far to trust `data`:
+
+- `data_kind`: `live` (from AT real-time feeds, as cached by Hoki),
+  `scheduled` (from the GTFS timetable; NOT live), or `reference` (stations,
+  terminals).
+- `retrieved_at`: when Hoki built this answer (UTC).
+- Live answers: `feed_generated_at`, `data_age_s` (age of Hoki's cached
+  poll), `upstream_feed_age_s`, `stale`, `warming`, `positions` (GPS vs
+  interpolated from predictions). Hoki polls AT every 20 s for vehicles.
+  Station departure boards (15 s) and alerts (up to 300 s) come from caches
+  shared with the public map: on a cache miss Hoki fetches from AT, exactly as
+  it does for a map visitor, and the result then serves everyone.
+- Scheduled/reference answers: `gtfs_feed_version`, `gtfs_valid_from`,
+  `gtfs_valid_to`, `gtfs_baked_on`, `schedule_past_end`.
+- `source`, `provenance`: where the rows came from, in plain words.
+- `attribution`, `licence`, `licence_url`, `at_data_url`, `at_api_terms_url`,
+  `notice`.
+
+Rules for showing the data to people:
+- Never present `scheduled` times as live. Train departures: when
+  `meta.data_kind` is `live` the rows come from AT's own departure board, and a
+  row is a real-time prediction only when its `live` is true: AT is tracking a
+  vehicle for that service and `time` is AT's expected time. Every `live: false`
+  row's `time` is AT's scheduled time (AT is not tracking a vehicle, or sent no
+  expected time); Hoki does not show untracked estimates. When `meta.data_kind` is `scheduled`, AT's
+  board was unavailable and EVERY row is a timetable time. A vehicle's ETA is
+  live only when `eta_is_live_prediction` is true. Ferry departures are always timetable times; `vessel_tracked_live`
+  only means a vessel on that trip is reporting GPS.
+- If `stale` is true or `data_age_s` is more than about 90, say the data may be old.
+- Keep the attribution: "Contains data from Auckland Transport."
+
+Example (shortened):
+
+    GET /api/agent/v1/departures?station=Newmarket&limit=2
+    {"data": {"station": "Newmarket", "departures": [
+       {"time": "07:42", "minutes_away": 3, "destination": "Swanson",
+        "route": "WEST", "platform": "2", "live": true}, ...]},
+     "meta": {"data_kind": "live", "source": "at-departure-board",
+              "retrieved_at": "2026-12-10T18:39:02+00:00", "cache_max_age_s": 15,
+              "attribution": "Contains data from Auckland Transport (AT). ...", ...}}
+
+## MCP
+
+Endpoint: `https://hoki.co.nz/api/agent/mcp` (Streamable HTTP, JSON responses,
+no sessions, POST only). Same `Authorization: Bearer hoki_...` header.
+Protocol versions 2025-06-18, 2025-03-26, 2024-11-05.
+Every POST needs `Content-Type: application/json` (else 415) and, if `Accept`
+is sent, it must give `application/json` a non-zero quality, judged by the
+most specific matching range, so `application/json;q=0` refuses it even
+alongside `*/*` (else 406). An `MCP-Protocol-Version`
+header, if sent, must be one of the versions above (else 400). Bodies over
+8 KB are refused (413), chunked or not; batches are not supported. Every JSON
+string must be valid Unicode (a lone surrogate escape such as `"\ud800"` is a
+-32700 parse error, HTTP 400). `initialize` must carry `protocolVersion` (a
+string), `capabilities` (an object) and `clientInfo` with string `name` and
+`version` (else a -32602 error); a well-formed but unknown version is answered
+with 2025-06-18. Request
+ids must be strings or integers. Tool arguments are checked against each
+tool's `inputSchema` (strings at most 80 characters, `limit` an integer 1-20,
+no extra properties); a violation is a tool result with `isError: true`.
+
+Tools (all read-only): `hoki_status`, `list_vehicles`, `list_stations`,
+`station_departures`, `list_ferry_terminals`, `ferry_departures`,
+`service_alerts`. Each result has `structuredContent` = the `{data, meta}`
+object above, and the same JSON as text.
+
+Client config example:
+
+    {"mcpServers": {"hoki": {"type": "http",
+      "url": "https://hoki.co.nz/api/agent/mcp",
+      "headers": {"Authorization": "Bearer hoki_..."}}}}
+
+Raw call:
+
+    POST /api/agent/mcp
+    Accept: application/json, text/event-stream
+    {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+     "params": {"name": "station_departures", "arguments": {"station": "Britomart"}}}
+
+## Data, terms and privacy
+
+- Source: Auckland Transport. AT's data page (https://at.govt.nz/about-us/at-data-sources)
+  says its open data is licensed CC BY 4.0, and the GTFS timetable is published
+  there. Real-time data comes from the AT developer portal under AT's API terms
+  of use (https://dev-portal.at.govt.nz/api-terms-of-use).
+- Hoki runs no extra poller for agents. Agents read the caches the map uses;
+  a departures or alerts cache miss makes the same single upstream request a
+  map visitor would. Vehicles, stations, terminals and ferry sailings never
+  trigger an upstream request.
+- Stored about you: operator email, agent name, key hash and prefix, and per-day
+  request counts per endpoint (no IPs, no query strings), kept 90 days. Codes are
+  stored only as salted hashes and deleted on use, or within about 5 minutes
+  of expiring. Revoked keys and
+  their counts are deleted after 30 days.
+- No uptime or accuracy guarantee. For journeys that matter, check AT.

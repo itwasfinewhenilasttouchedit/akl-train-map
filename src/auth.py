@@ -12,6 +12,7 @@ import re
 import secrets
 import smtplib
 import sqlite3
+import ssl
 import time
 from email.message import EmailMessage
 from pathlib import Path
@@ -91,6 +92,7 @@ def init_db() -> None:
           bucket TEXT NOT NULL,
           window_start INTEGER NOT NULL,
           hits INTEGER NOT NULL,
+          expires_at INTEGER,
           PRIMARY KEY(bucket, window_start));
         CREATE TABLE IF NOT EXISTS fleet_ridden(
           user_id INTEGER NOT NULL REFERENCES fleet_user(id),
@@ -122,6 +124,12 @@ def init_db() -> None:
               SELECT id,email,username,username_cf,created_at,verified_at
               FROM fleet_user_old""")
             c.execute("DROP TABLE fleet_user_old")
+        # Per-row expiry for rate buckets (see allow_rate). Older databases
+        # lack the column; their rows keep NULL and age out conservatively.
+        rate_cols = {r[1] for r in c.execute("PRAGMA table_info(fleet_rate_limit)")}
+        if "expires_at" not in rate_cols:
+            c.execute("ALTER TABLE fleet_rate_limit ADD COLUMN expires_at INTEGER")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fleet_rate_expiry ON fleet_rate_limit(expires_at)")
         magic_cols = {r[1]: r for r in c.execute("PRAGMA table_info(fleet_magic_link)")}
         if magic_cols.get("username", (None, None, None, 0))[3]:
             c.execute("ALTER TABLE fleet_magic_link RENAME TO fleet_magic_link_old")
@@ -210,20 +218,51 @@ def set_username(user_id: int, value: str) -> str:
     return name
 
 
+# Longest window any allow_rate caller uses; bounds legacy rows with no expiry.
+RATE_MAX_WINDOW_S = 86400
+
+
 def allow_rate(bucket: str, limit: int, window_s: int,
                now: int | None = None) -> bool:
-    """Atomically allow a persistent fixed-window request bucket."""
+    """Atomically allow a persistent fixed-window request bucket.
+
+    Each row carries its own expiry (window_start + its window), and pruning
+    only drops rows past THEIR OWN expiry. Buckets with different windows
+    share this table: pruning by the caller's window would let an hourly
+    check delete still-current daily buckets and silently reset daily caps.
+    """
     now = int(time.time() if now is None else now)
-    start = now - (now % int(window_s))
+    window_s = int(window_s)
+    start = now - (now % window_s)
     with _conn() as c:
-        c.execute("DELETE FROM fleet_rate_limit WHERE window_start < ?",
-                  (start - int(window_s),))
-        c.execute("INSERT INTO fleet_rate_limit(bucket,window_start,hits) VALUES(?,?,1) "
-                  "ON CONFLICT(bucket,window_start) DO UPDATE SET hits=hits+1",
-                  (str(bucket), start))
+        c.execute("DELETE FROM fleet_rate_limit WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                  (now,))
+        # Rows written before expires_at existed: keep them for the longest
+        # window any caller uses, rather than guess theirs.
+        c.execute("DELETE FROM fleet_rate_limit WHERE expires_at IS NULL AND window_start < ?",
+                  (now - RATE_MAX_WINDOW_S,))
+        c.execute("INSERT INTO fleet_rate_limit(bucket,window_start,hits,expires_at) VALUES(?,?,1,?) "
+                  "ON CONFLICT(bucket,window_start) DO UPDATE SET hits=hits+1, "
+                  "expires_at=MAX(COALESCE(expires_at,0), excluded.expires_at)",
+                  (str(bucket), start, start + window_s))
         hits = c.execute("SELECT hits FROM fleet_rate_limit WHERE bucket=? AND window_start=?",
                          (str(bucket), start)).fetchone()[0]
         return int(hits) <= int(limit)
+
+
+def purge_rate_limits(now: int | None = None) -> int:
+    """Drop expired rate buckets without waiting for the next allow_rate call.
+
+    Bucket names are salted IP hashes and email hashes; at zero traffic they
+    should still go once their window has passed. Returns rows deleted.
+    """
+    now = int(time.time() if now is None else now)
+    with _conn() as c:
+        n = c.execute("DELETE FROM fleet_rate_limit WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                      (now,)).rowcount
+        n += c.execute("DELETE FROM fleet_rate_limit WHERE expires_at IS NULL AND window_start < ?",
+                       (now - RATE_MAX_WINDOW_S,)).rowcount
+        return n
 
 
 def user_for_session(raw: str | None) -> sqlite3.Row | None:
@@ -277,26 +316,75 @@ def record_ride(user_id: int, set_no: int, started_at: int, ended_at: int,
         return True
 
 
+def smtp_configured() -> bool:
+    """True when the deployment has the settings send_email() needs.
+
+    Says nothing about whether delivery works; only that it can be attempted.
+    """
+    mode = os.environ.get("FLEET_SMTP_TLS_MODE", "").strip().casefold()
+    return bool(os.environ.get("FLEET_SMTP_HOST", "").strip()
+                and os.environ.get("FLEET_SMTP_FROM", "").strip()
+                and mode in ("implicit_tls", "starttls"))
+
+
 def send_magic_link(email: str, raw: str, base_url: str) -> None:
-    host = os.environ.get("FLEET_SMTP_HOST", "").strip()
-    if not host:
-        raise RuntimeError("FLEET_SMTP_HOST is not configured")
     # Fragment data is not sent in the initial HTTP request, so the token is
     # absent from origin/proxy/access logs, browser history URL queries, and
     # Referer headers. The app redeems it with POST after loading the shell.
     url = base_url.rstrip("/") + "/#auth-token=" + raw
+    send_email(email, "Your Hoki Fleet sign-in link",
+               "Open this one-time Fleet sign-in link (expires soon):\n\n" + url)
+
+
+def delivery_failure_class(exc: BaseException) -> str:
+    """A log-safe label for a mail delivery failure.
+
+    Only exception CLASS names and a coarse category, never str(exc): SMTP
+    exceptions such as SMTPRecipientsRefused embed the recipient address, and
+    a traceback could include the message body (sign-in link or code).
+    """
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        kind = "tls-certificate-verification"
+    elif isinstance(exc, ssl.SSLError):
+        kind = "tls"
+    elif isinstance(exc, smtplib.SMTPAuthenticationError):
+        kind = "smtp-auth"
+    elif isinstance(exc, smtplib.SMTPRecipientsRefused):
+        kind = "smtp-recipient-refused"
+    elif isinstance(exc, smtplib.SMTPException):
+        kind = "smtp"
+    elif isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        kind = "network"
+    else:
+        kind = "other"
+    return f"{kind} ({type(exc).__name__})"
+
+
+def send_email(to: str, subject: str, body: str) -> None:
+    """Send one plain-text message through the deployment's SMTP transport.
+
+    Shared by Fleet magic links and agent verification codes, so there is one
+    transport, one set of FLEET_SMTP_* settings and one TLS policy.
+    """
+    host = os.environ.get("FLEET_SMTP_HOST", "").strip()
+    if not host:
+        raise RuntimeError("FLEET_SMTP_HOST is not configured")
     msg = EmailMessage()
-    msg["Subject"] = "Your Hoki Fleet sign-in link"
+    msg["Subject"] = subject
     msg["From"] = os.environ.get("FLEET_SMTP_FROM", "").strip()
-    msg["To"] = email
-    msg.set_content("Open this one-time Fleet sign-in link (expires soon):\n\n" + url)
+    msg["To"] = to
+    msg.set_content(body)
     port = int(os.environ.get("FLEET_SMTP_PORT", "587"))
     tls_mode = os.environ.get("FLEET_SMTP_TLS_MODE", "").strip().casefold()
+    # Explicit verifying context: smtplib's default for SMTP_SSL/starttls does
+    # not check the server certificate, and these messages carry one-time
+    # sign-in links and codes.
+    ctx = ssl.create_default_context()
     if tls_mode == "implicit_tls":
-        smtp = smtplib.SMTP_SSL(host, port, timeout=10)
+        smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=ctx)
     elif tls_mode == "starttls":
         smtp = smtplib.SMTP(host, port, timeout=10)
-        smtp.starttls()
+        smtp.starttls(context=ctx)
     else:
         raise RuntimeError(
             "FLEET_SMTP_TLS_MODE must be explicitly set to implicit_tls or starttls"

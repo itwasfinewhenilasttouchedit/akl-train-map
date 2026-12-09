@@ -14,17 +14,19 @@ import auth
 class FakeSMTP:
     instances = []
 
-    def __init__(self, host, port, timeout):
+    def __init__(self, host, port, timeout, context=None):
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.context = context
         self.started_tls = False
         self.logged_in = None
         self.message = None
         type(self).instances.append(self)
 
-    def starttls(self):
+    def starttls(self, context=None):
         self.started_tls = True
+        self.context = context
 
     def login(self, user, password):
         self.logged_in = (user, password)
@@ -66,6 +68,9 @@ try:
         "smtp.mx.cloudflare.net", 465, 10
     )
     assert ssl_conn.started_tls is False
+    # The certificate must be verified (smtplib's own default does not).
+    assert ssl_conn.context.verify_mode == auth.ssl.CERT_REQUIRED
+    assert ssl_conn.context.check_hostname is True
     assert ssl_conn.logged_in == ("api_token", "test-scoped-token")
     assert ssl_conn.message["To"] == "rider@example.test"
 
@@ -81,6 +86,7 @@ try:
     starttls_conn = FakeSMTP.instances[-1]
     assert (starttls_conn.host, starttls_conn.port) == ("smtp.example.test", 587)
     assert starttls_conn.started_tls is True
+    assert starttls_conn.context.verify_mode == auth.ssl.CERT_REQUIRED
     assert starttls_conn.logged_in == ("generic-user", "generic-password")
 
     # TLS mode is required and is not guessed from the port or hostname.

@@ -41,6 +41,7 @@ import events    # noqa: E402
 import pages     # noqa: E402
 import service   # noqa: E402
 import auth      # noqa: E402
+import agent_api  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -815,23 +816,29 @@ async def api_auth_request(request: Request) -> JSONResponse:
     if not auth.allow_rate("auth-ip:" + _bucket(client_ip(request)), 5, 3600):
         return JSONResponse({"error": "too many sign-in requests, try later"}, status_code=429,
                             headers={"Cache-Control": "no-store"})
+    generic = JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
+                           headers={"Cache-Control": "no-store"})
+    # Input validation and delivery are separate try blocks on purpose:
+    # ssl.SSLCertVerificationError (and other ssl errors) subclass ValueError,
+    # so a single `except ValueError` swallowed real delivery failures as if
+    # the address were malformed, with no operator diagnostic at all.
     try:
         body = await request.json()
-        email = auth.canonical_email(body.get("email"))
-        if not auth.allow_rate("auth-email:" + auth._hash(email), 3, 3600):
-            return JSONResponse({"error": "too many sign-in requests, try later"}, status_code=429,
-                                headers={"Cache-Control": "no-store"})
+        email = auth.canonical_email(body.get("email") if isinstance(body, dict) else None)
+    except ValueError:
+        return generic
+    if not auth.allow_rate("auth-email:" + auth._hash(email), 3, 3600):
+        return JSONResponse({"error": "too many sign-in requests, try later"}, status_code=429,
+                            headers={"Cache-Control": "no-store"})
+    try:
         raw = auth.create_magic_link(email)
         auth.send_magic_link(email, raw, str(request.base_url))
-    except ValueError:
-        return JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
-                            headers={"Cache-Control": "no-store"})
-    except Exception:
-        LOG.exception("magic-link delivery failed")
-        return JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
-                            headers={"Cache-Control": "no-store"})
-    return JSONResponse({"ok": True, "message": "If the account details are valid, a sign-in link was sent."},
-                        headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        # Same generic answer to the client. The log names only the failure
+        # class: SMTP exception text can carry the recipient address, and a
+        # traceback can carry the link, so neither is logged.
+        LOG.warning("magic-link delivery failed: %s", auth.delivery_failure_class(exc))
+    return generic
 
 
 @app.post("/api/auth/consume")
@@ -1451,11 +1458,34 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
-def client_ip(request: Request) -> str:
-    """The visitor's IP, not the proxy's.
+# client_ip() returns this when a trusted proxy failed to supply a usable
+# client address in the one configured header. Everyone in that state shares
+# one (strict) bucket: degraded, but never an identity the client chose.
+UNATTRIBUTED_CLIENT = "unattributed-via-proxy"
+_PROXY_WARNED: set[str] = set()
 
-    Forwarded identity is accepted only from explicitly configured trusted
-    proxy CIDRs. Otherwise all forwarding headers are treated as attacker input.
+
+def _proxy_warn_once(kind: str, msg: str) -> None:
+    if kind not in _PROXY_WARNED:
+        _PROXY_WARNED.add(kind)
+        LOG.warning(msg)
+
+
+def client_ip(request: Request) -> str:
+    """The visitor's IP, not the proxy's. Fails closed.
+
+    Forwarded identity is honoured only when BOTH are configured:
+      FLEET_TRUSTED_PROXY_CIDRS  the exact peer address(es) of the proxy, and
+      FLEET_CLIENT_IP_HEADER     the ONE header that proxy sets authoritatively
+                                 (behind Cloudflare: cf-connecting-ip).
+    From a trusted peer, only that header is read. If it is missing, invalid
+    or repeated, the request is UNATTRIBUTED (one shared bucket); there is no
+    fallback to Fly-Client-IP or X-Forwarded-For, whose first entry a client
+    can forge through Cloudflare. A trusted CIDR list with no header
+    configured trusts nothing. Untrusted peers: every header is ignored.
+
+    Trusting a peer is only sound if nothing but the proxy can connect from
+    it; see docs/agent_access.md for the ingress checks required first.
 
     The return value is used only as an input to a salted bucket hash and is
     never logged, stored or returned in a response.
@@ -1471,19 +1501,23 @@ def client_ip(request: Request) -> str:
         is_trusted = any(ipaddress.ip_address(peer) in net for net in trusted)
     except ValueError:
         is_trusted = False
-    if is_trusted:
-        fly = (request.headers.get("fly-client-ip") or "").strip()
-        if fly:
-            try:
-                return str(ipaddress.ip_address(fly))
-            except ValueError:
-                pass
-        for candidate in (request.headers.get("x-forwarded-for") or "").split(","):
-            try:
-                return str(ipaddress.ip_address(candidate.strip()))
-            except ValueError:
-                continue
-    return peer
+    if not is_trusted:
+        return peer
+    header = os.environ.get("FLEET_CLIENT_IP_HEADER", "").strip().lower()
+    if not header:
+        _proxy_warn_once("no-header", "FLEET_TRUSTED_PROXY_CIDRS is set but "
+                         "FLEET_CLIENT_IP_HEADER is not; forwarded identity ignored")
+        return peer
+    values = request.headers.getlist(header) if hasattr(request.headers, "getlist") \
+        else [v for v in [request.headers.get(header)] if v is not None]
+    if len(values) == 1:
+        try:
+            return str(ipaddress.ip_address(values[0].strip()))
+        except ValueError:
+            pass
+    _proxy_warn_once("bad-header", "trusted proxy request without one valid "
+                     "client-IP header; using the shared unattributed bucket")
+    return UNATTRIBUTED_CLIENT
 
 
 def admin_ok(request: Request) -> bool:
@@ -1817,6 +1851,32 @@ async def api_departures(station: str, limit: int = 8) -> JSONResponse:
     reconstruction only when that API is unreachable, and says which one the
     rider is looking at via `source`, because the two deserve different trust.
     """
+    return _departure_board(station, limit, rider_risk=True)
+
+
+def _departure_board(station: str, limit: int, rider_risk: bool) -> JSONResponse:
+    """The board behind /api/departures.
+
+    rider_risk=False is the agent path: it never reads rider reports
+    (feedback.summary is not called) and attaches only AT's own unit
+    assignment, so nothing derived from rider reports is computed for it.
+    """
+    def annotate(deps: list[dict]) -> None:
+        if rider_risk:
+            journey.attach_risk(deps, data.get("trains") or [],
+                                feedback.summary(_live_trips()),
+                                data.get("assignments") or {})
+            return
+        # Empty report summary: attach_risk then only resolves the AT unit
+        # (vehicle feed, else tripupdates assignment) and the variant's real
+        # destination. The risk object is dropped; only the unit is kept.
+        journey.attach_risk(deps, data.get("trains") or [], {},
+                            data.get("assignments") or {})
+        for d in deps:
+            unit = (d.pop("risk", None) or {}).get("unit")
+            if unit:
+                d["unit"] = unit
+
     try:
         codes = _station_codes(station)
         mv, err = board.movements(codes) if codes else ([], "unknown station")
@@ -1829,9 +1889,7 @@ async def api_departures(station: str, limit: int = 8) -> JSONResponse:
 
     if mv:
         deps = board.to_departures(mv, trips, geo, limit)
-        journey.attach_risk(deps, data.get("trains") or [],
-                            feedback.summary(_live_trips()),
-                            data.get("assignments") or {})
+        annotate(deps)
         # Belt and braces: AT's live board is supposed to drop cancellations
         # already, so this should be 0. Applied anyway because "supposed to"
         # is not a guarantee, and a cancelled row is worse than a missing one.
@@ -1846,9 +1904,7 @@ async def api_departures(station: str, limit: int = 8) -> JSONResponse:
         deps = journey.departures_at(station, datetime.now(feedback.NZ), limit)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=404)
-    journey.attach_risk(deps, data.get("trains") or [],
-                        feedback.summary(_live_trips()),
-                        data.get("assignments") or {})
+    annotate(deps)
     ncanc = _mark_cancelled(deps)
     return JSONResponse({"station": station, "departures": deps,
                          "source": "timetable", "live_error": err,
@@ -2173,6 +2229,34 @@ async def sitemap_xml() -> Response:
     return Response(pages.sitemap(), media_type="application/xml")
 
 
+# ------------------------------------------------------------ agent access
+# Read-only agent API + MCP + onboarding. It reads the same cached state and
+# helpers as the routes above (no new poller); see src/agent_api.py.
+async def _agent_departures(station: str, limit: int) -> tuple[int, dict]:
+    # Same board and shared 15 s AT cache as /api/departures, minus rider risk.
+    r = _departure_board(station, limit, rider_risk=False)
+    return r.status_code, json.loads(r.body)
+
+
+async def _agent_ferry_departures(terminal: str, limit: int) -> tuple[int, dict]:
+    r = await api_ferry_departures(terminal, limit)
+    return r.status_code, json.loads(r.body)
+
+
+agent_api.register(app, agent_api.Context(
+    state=lambda: STATE,
+    departures=_agent_departures,
+    ferry_departures=_agent_ferry_departures,
+    stations=journey.stations,
+    ferry_terminals=journey.ferry_terminals,
+    alerts=api_alerts,
+    client_ip=lambda request: client_ip(request),
+    bucket=lambda ip: _bucket(ip),
+    admin_ok=lambda request: admin_ok(request),
+    revision=REVISION,
+))
+
+
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -2252,7 +2336,7 @@ accesslog.init()
 async def _access_log(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault("Referrer-Policy", "no-referrer")
-    if request.url.path.startswith(("/api/auth/", "/auth/consume")):
+    if request.url.path.startswith(("/api/auth/", "/auth/consume", "/api/agent/")):
         response.headers["Cache-Control"] = "no-store"
     accesslog.record(request, response.status_code,
                      response.headers.get("content-length", "-"))
