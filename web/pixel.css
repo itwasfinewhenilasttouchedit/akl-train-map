@@ -2192,3 +2192,34 @@ body.pixel #acride::before {
 }
 body.pixel .tc-acts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 body.pixel .tc-acts .btn { width: 100%; min-height: 44px; margin: 0; }
+
+/* --- 12. the live cards ------------------------------------------------------------
+   (Ferry route lanes are recoloured for daylight water in drawFerryGeo():
+   the map renders on a canvas, out of CSS's reach.)
+   THE LIVE CARDS. Tapping a train or a ferry opens a Leaflet popup that
+   carries the same facts as before, now in the set card's language: a title
+   in the round pixel face, the unit or vessel as a NUMBER PLATE (ferries get
+   a sky plate so a vessel name never reads as a train set), dim labels, and
+   body text at a readable 13px instead of the browser's <small>. */
+body.pixel .leaflet-popup-content { margin: 12px 14px; min-width: 200px; }
+body.pixel .pop { font-size: 13px; line-height: 1.55; color: var(--e-sumi); }
+body.pixel .pop > b:first-child {
+  font-family: 'Pixelify Sans', monospace; font-weight: 700; font-size: 17px; color: var(--e-ao);
+}
+body.pixel .pop small { font-size: 13px; }
+body.pixel .pop small.dim { color: var(--e-muted); }
+body.pixel .pop .unit {
+  display: inline-block; vertical-align: 2px; margin-left: 4px;
+  font-family: 'Press Start 2P', monospace; font-size: 8px; line-height: 1;
+  padding: 4px 5px 5px; border: 0;
+  background: var(--e-ao); color: #ffffff;
+  box-shadow: inset 0 -2px 0 var(--e-copper);
+}
+body.pixel .ferrypop .unit { background: var(--d-sky); color: var(--e-ao); box-shadow: inset 0 0 0 1px var(--e-ao), inset 0 -2px 0 var(--e-copper); }
+body.pixel .pop .ferryeta { color: var(--e-matsu); }
+body.pixel .pop .ferrytail { color: var(--e-muted); }
+body.pixel .pop .oostag {
+  font-family: 'Press Start 2P', monospace; font-size: 7px; padding: 4px 5px;
+  background: #e6eef6; color: #3e5a78; border: 1px dashed #9db3c9;
+}
+body.pixel .pop .ride-popup { margin-top: 8px; width: 100%; min-height: 44px; }
