@@ -3838,6 +3838,17 @@ async function loadBoard() {
       : '/api/departures?station=' + encodeURIComponent(BOARD) + '&limit=8';
     const d = await (await fetch(url)).json();
     if (d.error) { msg.className = 'msg bad'; msg.textContent = d.error; return; }
+    // A ferry board the server cannot verify for today (no calendar for this
+    // date, e.g. the baked timetable has expired) comes back with NO rows and
+    // schedule_status 'unavailable'. Say why rather than "nothing scheduled".
+    if (BOARD_KIND === 'ferry' && d.schedule_status === 'unavailable') {
+      BOARD_DEPS = [];
+      msg.className = 'msg bad';
+      msg.textContent = (d.schedule_note || 'Sailing times cannot be confirmed for today.')
+        + ' Check with the operator or Auckland Transport before you travel.';
+      res.innerHTML = '';
+      return;
+    }
     // Say which board this is. AT's own feed carries real expected times and
     // real platforms; our timetable reconstruction does not, and conflating
     // them would be the dishonest option.

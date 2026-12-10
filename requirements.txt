@@ -1,3 +1,6 @@
 fastapi
 httpx
 uvicorn[standard]
+# Pacific/Auckland rules for zoneinfo (ferry service dates, NZST/NZDT), so
+# they never depend on the base image shipping system zoneinfo.
+tzdata

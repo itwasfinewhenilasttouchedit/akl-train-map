@@ -27,7 +27,7 @@ def _fixture():
     routes = {"101": {"route_id": "101", "route_short_name": "DEV",
                       "route_long_name": "Devonport Ferry"}}
     ferry_trips = [{"trip_id": "T1", "route_id": "101", "direction_id": "0",
-                    "shape_id": "SH1"}]
+                    "shape_id": "SH1", "service_id": "S1"}]
     stops_all = {
         "P1": stop("P1", "9670", "Devonport Pier 1", -36.8302, 174.7937, parent="TERM1"),
         "P2": stop("P2", "9672", "Devonport Pier 2", -36.8303, 174.7938, parent="TERM1"),
@@ -50,6 +50,23 @@ def _fixture():
         {"shape_id": "SH1", "shape_pt_sequence": "6", "shape_pt_lat": "-36.8005", "shape_pt_lon": "174.8000"},
     ]
     return routes, ferry_trips, stop_times, stops_all, shapes_rows
+
+
+# Every day of 2026: the board only lists trips whose service runs that date.
+CALENDAR = [{"service_id": "S1", "monday": "1", "tuesday": "1", "wednesday": "1",
+             "thursday": "1", "friday": "1", "saturday": "1", "sunday": "1",
+             "start_date": "20260101", "end_date": "20261231"}]
+
+
+def _geo_with_calendar():
+    routes, ferry_trips, stop_times, stops_all, shapes_rows = _fixture()
+    return build_static.build_ferry_geo(routes, ferry_trips, stop_times, stops_all,
+                                        shapes_rows, calendar=CALENDAR, calendar_dates=[])
+
+
+def _fg(geo):
+    return {"terminals": geo["terminals"], "stops": geo["stops"], "trips": geo["trips"],
+            "service_dates": geo["service_dates"], "calendar_window": geo["calendar_window"]}
 
 
 def test_parent_terminal_and_pier_grouping():
@@ -81,11 +98,10 @@ def test_ferry_departures_include_pier_and_dont_drop_a_trip_with_a_past_call():
     once still upcoming. The upcoming call must still be found -- a trip is
     not a departure board row only once, in its first chronological call.
     """
-    routes, ferry_trips, stop_times, stops_all, shapes_rows = _fixture()
-    geo = build_static.build_ferry_geo(routes, ferry_trips, stop_times, stops_all, shapes_rows)
+    geo = _geo_with_calendar()
 
     old_fg = journey._FG
-    journey._FG = {"terminals": geo["terminals"], "stops": geo["stops"], "trips": geo["trips"]}
+    journey._FG = _fg(geo)
     try:
         now = datetime(2026, 1, 10, 8, 6, 0)          # 08:06 -> secs_now = 29160
         deps = journey.ferry_departures_at("96701", now)
@@ -111,12 +127,11 @@ def test_ferry_departures_match_live_vessel_fields():
     code paths that must never drift apart on how they name a route or a
     destination for the same trip.
     """
-    routes, ferry_trips, stop_times, stops_all, shapes_rows = _fixture()
-    geo = build_static.build_ferry_geo(routes, ferry_trips, stop_times, stops_all, shapes_rows)
+    geo = _geo_with_calendar()
 
     old_fg = journey._FG
     old_routes, old_trips, old_ids = live.FERRY_ROUTES, live.FERRY_TRIPS, live.FERRY_ROUTE_IDS
-    journey._FG = {"terminals": geo["terminals"], "stops": geo["stops"], "trips": geo["trips"]}
+    journey._FG = _fg(geo)
     try:
         now = datetime(2026, 1, 10, 8, 6, 0)
         dep = journey.ferry_departures_at("96701", now)[0]

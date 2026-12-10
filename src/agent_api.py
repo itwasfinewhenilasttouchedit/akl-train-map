@@ -306,7 +306,12 @@ async def ferry_departures(ctx: Context, terminal: str, limit=8) -> tuple[int, d
         r = _pick(dep, _DEP_FIELDS)
         r["vessel_tracked_live"] = bool(r.pop("live", False))
         rows.append(r)
-    return 200, {"data": {"terminal": body.get("terminal"), "departures": rows}, "meta": meta(
+    # The board's verdict travels with the rows: "unavailable" means the baked
+    # calendar cannot confirm which sailings run (rows are withheld), never
+    # "nothing is running" (review t_35579c71).
+    return 200, {"data": {"terminal": body.get("terminal"), "departures": rows,
+                          "schedule_status": body.get("schedule_status") or "ok",
+                          "schedule_note": body.get("schedule_note")}, "meta": meta(
         "scheduled", "gtfs-timetable",
         "Scheduled sailings from the baked GTFS timetable. AT has no live ferry departure "
         "board; vessel_tracked_live=true only means a vessel is currently reporting GPS "

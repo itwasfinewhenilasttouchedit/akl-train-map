@@ -150,9 +150,13 @@ async def fetch(key: str, rail_routes: set[str], rail_stop_ids: set[str],
     now = time.time()
     if feed_client.enabled():
         data, age, stale = await feed_client.get("alerts")
-        out = dict(data or {"now": [], "upcoming": []})
+        out: dict = dict(data or {"now": [], "upcoming": []})
         out["feed_age_s"] = round(age, 1)
         out["stale"] = bool(stale)
+        if data is None:
+            # The feed answered but holds no alerts snapshot: that is "unknown",
+            # not "no alerts" (review t_35579c71).
+            out["error"] = "alerts snapshot unavailable"
         return out
     if _cache[1] is not None and now - _cache[0] < CACHE_TTL_S:
         return _cache[1]

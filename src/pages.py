@@ -202,27 +202,71 @@ def _nearby(lat: float, lon: float, places: list[dict], limit: int = 3) -> list[
     return out[:limit]
 
 
+def _boardable_on(route: str, piers: set[str], day_iso: str) -> tuple[list[int], list[str]] | None:
+    """Boardable departure minutes on one route from these piers on one date.
+
+    Same rule as the departure board (journey.ferry_board): only trips whose
+    GTFS service runs that date, never a trip's last call, never a
+    drop-off-only (pickup_type 1) call. Returns (minutes, later pier codes),
+    or None when the build carries no ferry calendar to decide with.
+    """
+    g = journey._ferry_geo()
+    sdates = g.get("service_dates")
+    if sdates is None:
+        return None
+    running = {s for s, ds in sdates.items() if day_iso in ds}
+    times: list[int] = []
+    later: list[str] = []
+    for tr in g["trips"].values():
+        if tr.get("route") != route or tr.get("service") not in running:
+            continue
+        calls = tr.get("calls") or []
+        nopick = set(tr.get("nopick") or [])
+        for i, (pier, t) in enumerate(calls[:-1]):
+            if pier in piers and i not in nopick:
+                times.append(t // 60)
+                for p, _t in calls[i + 1:]:
+                    if p not in later:
+                        later.append(p)
+    return times, later
+
+
 def _terminal_sailings(code: str) -> tuple[list[dict], list[tuple[str, str]]]:
     """Scheduled sailings FROM one terminal, per route and day group.
 
-    Derived from the baked timetable (output/timetables.json), never typed in:
-    a row counts as a departure from this terminal when the trip has a time
-    here AND calls somewhere after it (so the last stop of a trip, an arrival,
-    is not counted as a sailing from here). `dests` is every later stop those
-    sailings call at, as (code, timetable name) -- not just the last one,
-    because a loop (Downtown -> Bayswater -> Birkenhead -> Downtown) would
-    otherwise "go to" the terminal it left. Returns (per-route summaries,
-    [(code, name)] of terminals that sail INTO this one), the latter so a
-    terminal the timetable only lists as a destination can say so rather than
-    look empty.
+    Never typed in. With a ferry calendar in the build (the normal case), a
+    group's figures are the BOARDABLE departures from here on the group's own
+    representative date (`date` in timetables.json, a date that ran that
+    group's usual timetable), decided exactly as the departure board decides
+    them: the trip runs that date, the call is not the trip's last, and it is
+    not drop-off only. So the summary can never advertise a sailing the board
+    would refuse, e.g. a Waiheke ferry that only sets down at Devonport
+    (review t_35579c71). Without a calendar it falls back to the timetable
+    grid: a time here with a later stop in the same row.
+
+    `dests` is every later stop those sailings call at, as (code, timetable
+    name) -- not just the last one, because a loop (Downtown -> Bayswater ->
+    Birkenhead -> Downtown) would otherwise "go to" the terminal it left.
+    Returns (per-route summaries, [(code, name)] of terminals that sail INTO
+    this one), the latter so a terminal the timetable only lists as a
+    destination can say so rather than look empty.
     """
     out: list[dict] = []
     arrivals_from: list[tuple[str, str]] = []
-    for _rc, e in tt.ferry_routes():
+    fg = journey._ferry_geo()
+    term = (fg.get("terminals") or {}).get(code) or {}
+    piers = set(term.get("piers") or [code])
+    pier_term = {p: c for c, t in (fg.get("terminals") or {}).items() for p in (t.get("piers") or [c])}
+    for rc, e in tt.ferry_routes():
+        slot_name: dict[str, str] = {}
+        for d in e.get("dirs") or []:
+            for s, n in zip(d.get("slots") or [], d.get("names") or []):
+                slot_name.setdefault(s, n)
         groups = []
         for gi, g in enumerate(e.get("groups") or []):
             times: list[int] = []
             dests: list[tuple[str, str]] = []
+            exact = _boardable_on(rc, piers, g["date"]) if g.get("date") else None
             for d in e.get("dirs") or []:
                 slots = d.get("slots") or []
                 names = d.get("names") or []
@@ -234,24 +278,36 @@ def _terminal_sailings(code: str) -> tuple[list[dict], list[tuple[str, str]]]:
                             continue
                         later = [j for j in range(i + 1, len(r)) if r[j] is not None]
                         earlier = [j for j in range(0, i) if r[j] is not None]
-                        if later:
+                        if later and exact is None:
                             times.append(r[i])
                             for j in later:
                                 k = (slots[j] if j < len(slots) else "",
                                      names[j] if j < len(names) else "")
                                 if k[0] and k[0] != code and k not in dests:
                                     dests.append(k)
-                        elif earlier:
+                        elif not later and earlier:
                             fn = names[earlier[0]] if earlier[0] < len(names) else ""
                             fc = slots[earlier[0]] if earlier[0] < len(slots) else ""
                             if fn and (fc, fn) not in arrivals_from:
                                 arrivals_from.append((fc, fn))
+            if exact is not None:
+                times = exact[0]
+                for p in exact[1]:
+                    tc = pier_term.get(p, p)
+                    k = (tc, slot_name.get(tc) or tt_short_name(fg, tc))
+                    if tc != code and k not in dests:
+                        dests.append(k)
             if times:
                 groups.append({"g": g, "n": len(times), "first": min(times),
                                "last": max(times), "dests": dests})
         if groups:
             out.append({"route": e, "groups": groups})
     return out, arrivals_from
+
+
+def tt_short_name(fg: dict, tcode: str) -> str:
+    t = (fg.get("terminals") or {}).get(tcode) or {}
+    return terminal_names(t.get("name") or tcode)[1]
 
 
 def _routes_at(station: str) -> list[str]:
@@ -649,16 +705,22 @@ def _delay_text(d: dict) -> str | None:
     return f"about {abs(diff)} min {word} (scheduled {d.get('scheduled')})"
 
 
-def _departure_html(departures: list[dict] | None, source: str) -> list[str]:
+def _departure_html(departures: list[dict] | None, source: str,
+                    cancellations_checked: bool = True) -> list[str]:
     rows = ['  <h2>Next departures</h2>']
     if source == "at-live":
         rows.append('  <p class="sub">Showing the next services (live departures from Auckland '
-                    'Transport). Where AT is tracking the train, the expected time is shown with '
-                    'how late or early it is against the timetable; other rows are the '
-                    'scheduled time.</p>')
+                    'Transport). Where AT is tracking the train, the expected time is shown, with '
+                    'how late or early it is when AT gives a scheduled time to compare; other '
+                    'rows are the scheduled time.</p>')
     else:
         rows.append('  <p class="sub">Showing the next services (scheduled departures from the '
-                    'timetable). Live times were not available, so these do not show delays.</p>')
+                    'timetable). Live times were not available, so these do not show delays. '
+                    + ('Cancellations and skipped stops AT has published are marked.'
+                       if cancellations_checked else
+                       '<strong>AT&rsquo;s cancellation data could not be checked just now</strong>, '
+                       'so a listed train may have been cancelled.')
+                    + '</p>')
     if not departures:
         rows.append('  <p>No upcoming departures are available right now.</p>')
         return rows
@@ -672,10 +734,24 @@ def _departure_html(departures: list[dict] | None, source: str) -> list[str]:
         if d.get("platform"): bits.append(f'<span class="dp">platform {_esc(str(d["platform"]))}</span>')
         if d.get("cancelled"):
             bits.append('<span class="dx">cancelled by AT</span>')
-        elif source == "at-live":
-            dl = _delay_text(d)
-            bits.append(f'<span class="dy">{_esc(dl)}</span>' if dl
-                        else '<span class="dy">scheduled time, not tracked</span>')
+        else:
+            if source == "at-live":
+                dl = _delay_text(d)
+                if dl:
+                    bits.append(f'<span class="dy">expected, {_esc(dl)}</span>')
+                elif d.get("live"):
+                    # board.to_departures() set live=True: `dep` IS AT's
+                    # expected time for a tracked train. AT gave no scheduled
+                    # time to compare with, so say expected, not "scheduled"
+                    # (review t_35579c71), and claim no delay either way.
+                    bits.append('<span class="dy">expected time, tracked by AT '
+                                '(no scheduled time given to compare)</span>')
+                else:
+                    bits.append('<span class="dy">scheduled time, not tracked</span>')
+            skipped = [str(s) for s in (d.get("skipped_stops") or []) if s]
+            if skipped:
+                bits.append('<span class="dx">AT says it will not stop at '
+                            + _esc(", ".join(skipped)) + '</span>')
         rows.append('    <li><strong>' + ' · '.join(bits) + '</strong></li>')
     rows.append('  </ul>')
     return rows
@@ -696,6 +772,11 @@ def _alerts_html(alerts: dict | None, station: str, routes: list[str]) -> list[s
         out.append('  <p class="sub">Auckland Transport service alerts could not be loaded '
                    'just now. The <a href="/">live map</a> shows them when available.</p>')
         return out
+    # Current = a fresh read with no error. A stale or errored payload is the
+    # last copy we managed to get: its alerts may have ended and new ones may
+    # be missing, so it can never support "no alerts right now"
+    # (review t_35579c71).
+    current = not alerts.get("stale") and not alerts.get("error")
 
     def hit(a: dict) -> bool:
         if station in (a.get("stations") or []):
@@ -706,8 +787,15 @@ def _alerts_html(alerts: dict | None, station: str, routes: list[str]) -> list[s
     now = [a for a in (alerts.get("now") or []) if isinstance(a, dict) and hit(a)]
     up = [a for a in (alerts.get("upcoming") or []) if isinstance(a, dict) and hit(a)][:2]
     if not now and not up:
-        out.append('  <p class="ok">No Auckland Transport service alerts for this station or '
-                   'its lines right now.</p>')
+        if current:
+            out.append('  <p class="ok">No Auckland Transport service alerts for this station or '
+                       'its lines right now.</p>')
+        else:
+            out.append('  <p class="sub">Auckland Transport service alerts could not be '
+                       'confirmed as current just now (the last copy this site has is out of '
+                       'date and lists none for this station or its lines). The '
+                       '<a href="/">live map</a> shows them when available.</p>')
+            return out
     else:
         out.append('  <ul class="alerts">')
         for a, label in [(x, "In force") for x in now] + [(x, "Coming up") for x in up]:
@@ -720,7 +808,8 @@ def _alerts_html(alerts: dict | None, station: str, routes: list[str]) -> list[s
                        + (f'<br>{_esc(desc)}' if desc else '') + '</li>')
         out.append('  </ul>')
     out.append('  <p class="sub">From Auckland Transport&rsquo;s service alerts feed'
-               + (' (may be out of date)' if alerts.get("stale") else '')
+               + ('' if current else ' (<strong>an out-of-date copy</strong>: these may have '
+                  'ended, and newer alerts may be missing)')
                + '. Rider reports are separate and listed below.</p>')
     return out
 
@@ -753,9 +842,12 @@ _OMIT = object()
 
 
 def station_page(station: dict, summary: dict, couples: dict, departures: list[dict] | None = None,
-                 departure_source: str = "timetable", alerts=_OMIT) -> str:
+                 departure_source: str = "timetable", alerts=_OMIT,
+                 cancellations_checked: bool = True) -> str:
     """`alerts` is the /api/alerts payload, None when it could not be read
-    (rendered as "could not be loaded"), or omitted to leave the section out."""
+    (rendered as "could not be loaded"), or omitted to leave the section out.
+    `cancellations_checked` False makes a timetable board say AT's
+    cancellation data could not be checked."""
     name = station["name"]
     slug = station_slug(name)
     routes = _routes_at(name)
@@ -775,7 +867,7 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
                 'showing delays, and otherwise from the timetable.</p>')
     body.append('    <a class="mapcta" href="/?station=' + _esc(slug) + '">Open live departures</a>')
     body.append('  </div>')
-    body.extend(_departure_html(departures, departure_source))
+    body.extend(_departure_html(departures, departure_source, cancellations_checked))
     if alerts is not _OMIT:
         body.extend(_alerts_html(alerts if isinstance(alerts, dict) else None, name, routes))
 
@@ -860,7 +952,7 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
     )
 
 
-def _ferry_departure_html(departures: list[dict] | None) -> list[str]:
+def _ferry_departure_html(departures: list[dict] | None, board: dict | None = None) -> list[str]:
     """Same shape as _departure_html(), minus the live/timetable distinction.
 
     Ferries have no AT-live serviceinfo coverage measured yet (board.py's
@@ -868,11 +960,22 @@ def _ferry_departure_html(departures: list[dict] | None) -> list[str]:
     answers with the timetable fallback), so the board is labelled
     unconditionally as the published timetable rather than carrying a claim
     this code has not verified.
+
+    `board` is journey.ferry_board()'s result. When it is "unavailable" the
+    timetable cannot confirm which sailings run today, so NO rows are shown
+    and the page says why -- the same verdict the JSON API and the map get.
     """
     rows = ['  <h2>Next departures</h2>']
-    rows.append('  <p class="sub">Showing the next sailings from the published timetable.</p>')
+    if board and board.get("status") == "unavailable":
+        rows.append('  <p class="warn">' + _esc(board.get("note") or "")
+                    + ' So no sailing times are shown here. Check with the '
+                    'operator or Auckland Transport before you travel; the '
+                    '<a href="/">live map</a> shows vessels that are actually running.</p>')
+        return rows
+    rows.append('  <p class="sub">Showing the next sailings from the published timetable '
+                'for today&rsquo;s service.</p>')
     if not departures:
-        rows.append('  <p>No upcoming sailings are available right now.</p>')
+        rows.append('  <p>No sailings are scheduled to leave here in the next two hours.</p>')
         return rows
     rows.append('  <ul class="cols">')
     for d in departures[:6]:
@@ -902,9 +1005,9 @@ def _sailings_html(sailings: list[dict], terms_by_code: dict, stale: bool) -> li
     if stale:
         out.append(_stale_html())
         return out
-    out.append('  <p class="sub">Counted from the published timetable for a typical week. '
-               'Public holidays and special dates can differ; each route&rsquo;s timetable '
-               'page lists them.</p>')
+    out.append('  <p class="sub">Sailings you can board here, counted from the published '
+               'timetable on a typical day of each kind. Public holidays and special dates can '
+               'differ; each route&rsquo;s timetable page lists them.</p>')
     for s in sailings:
         e = s["route"]
         agency = e.get("agency") or ""
@@ -927,7 +1030,11 @@ def _sailings_html(sailings: list[dict], terms_by_code: dict, stale: bool) -> li
     return out
 
 
-def terminal_page(terminal: dict, departures: list[dict] | None = None) -> str:
+def terminal_page(terminal: dict, departures: list[dict] | None = None,
+                  board: dict | None = None) -> str:
+    """`board` is the journey.ferry_board() result the rows came from. Its
+    captured time decides "today" for the whole page, so the board and the
+    timetable/expiry notes can never disagree about the date."""
     name = terminal["name"]
     slug = terminal_slug(name)
     code = terminal.get("code")
@@ -935,7 +1042,11 @@ def terminal_page(terminal: dict, departures: list[dict] | None = None) -> str:
     n_piers = len(terminal.get("piers") or [])
     terms_by_code = {t["code"]: t for t in ferry_terminals()}
     sailings, arrivals_from = _terminal_sailings(code) if tt.data() else ([], [])
-    stale = bool(tt.data()) and tt.is_stale(_today())
+    today = _today()
+    if board and board.get("now"):
+        from datetime import datetime as _dt
+        today = _dt.fromisoformat(board["now"]).date()
+    stale = bool(tt.data()) and tt.is_stale(today)
 
     # Facts for the intro and the description, all from the timetable.
     agencies: list[str] = []
@@ -972,23 +1083,10 @@ def terminal_page(terminal: dict, departures: list[dict] | None = None) -> str:
                 'Transport timetable.</p>'))
     body.append('    <a class="mapcta" href="/?ferry=' + _esc(slug) + '">Open the live map</a>')
     body.append('  </div>')
-    body.extend(_ferry_departure_html(departures))
-    # Days the baked timetable cannot resolve to one of its day groups: the
-    # board above (journey.ferry_departures_at) cannot tell which sailings
-    # run on them, so it lists every scheduled variant. Say so.
-    today_iso = _today().isoformat()
-    odd = []
-    for _c, e in tt.ferry_routes():
-        if not any(code in d.get("slots", []) for d in e.get("dirs") or []):
-            continue
-        same = next((s for iso, s in e.get("exceptions") or [] if iso == today_iso), None)
-        if same is not None and same != "none" and tt.group_index(e, same) is None:
-            odd.append(e)
-    if odd and departures:
-        body.append('  <p class="warn">Today is not on the usual timetable for '
-                    + ", ".join(f'<a href="{_esc(ferry_url(e))}">{_esc(e["name"])}</a>' for e in odd)
-                    + ', so the list above may include sailings that are not running today. '
-                    'Check with the operator or Auckland Transport before you travel.</p>')
+    body.extend(_ferry_departure_html(departures, board))
+    # No "today is unusual" caveat is needed any more: the board decides each
+    # trip from its exact GTFS service dates, and when it cannot it shows no
+    # rows at all (journey.ferry_board).
 
     if sailings:
         body.extend(_sailings_html(sailings, terms_by_code, stale))
@@ -1156,8 +1254,9 @@ LINE_OF_ROUTE = {r: slug for slug, m in LINES.items() for r in m["routes"]}
 
 
 def _today():
-    from datetime import datetime
-    return datetime.now(live.NZ).date()
+    # Auckland civil date, daylight saving included (journey.AKL), not the
+    # fixed UTC+13 of live.NZ, which is an hour fast all winter.
+    return journey.akl_now().date()
 
 
 def _disp(name: str) -> str:

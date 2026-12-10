@@ -81,9 +81,86 @@ def ferry_sanity_check(terminals: dict, ferry_routes: dict) -> list[str]:
     return problems
 
 
+def ferry_service_dates(service_ids: set[str], calendar: list[dict],
+                        calendar_dates: list[dict], feed_info: dict | None = None
+                        ) -> tuple[dict[str, list[str]], list[str] | None]:
+    """Exact running dates per ferry service_id, and the window they cover.
+
+    Straight GTFS semantics: calendar.txt weekday flags between start_date and
+    end_date, then calendar_dates.txt exception_type 1 adds / 2 removes that
+    date. Returns ({service_id: [ISO dates]}, [first ISO, last ISO]) where the
+    window is feed_info's feed_start/end_date when present, else the span of
+    the calendar rows. Outside the window nothing is known, and the board says
+    so instead of guessing (journey.ferry_board).
+
+    WHY this is baked rather than derived from timetables.json: the timetable
+    grids are per-route SUMMARIES (a modal week plus named exceptions, some of
+    them "other"), not per-trip calendars, so they cannot decide whether one
+    particular trip runs on one particular date (review t_35579c71).
+    """
+    from datetime import date as _date, timedelta as _td
+
+    def ymd(s: str) -> _date | None:
+        s = (s or "").strip()
+        try:
+            return _date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+        except Exception:
+            return None
+
+    cal = {c["service_id"]: c for c in calendar if c.get("service_id") in service_ids}
+    exc: dict[str, dict[_date, str]] = defaultdict(dict)
+    for r in calendar_dates:
+        sid = r.get("service_id")
+        d = ymd(r.get("date", ""))
+        if sid in service_ids and d:
+            exc[sid][d] = (r.get("exception_type") or "").strip()
+    info = feed_info or {}
+    lo = ymd(info.get("feed_start_date", ""))
+    hi = ymd(info.get("feed_end_date", ""))
+    spans = [ymd(c.get("start_date", "")) for c in cal.values()] + \
+        [d for e in exc.values() for d in e]
+    ends = [ymd(c.get("end_date", "")) for c in cal.values()] + \
+        [d for e in exc.values() for d in e]
+    lo = lo or min((d for d in spans if d), default=None)
+    hi = hi or max((d for d in ends if d), default=None)
+    if not lo or not hi or hi < lo:
+        return {}, None
+    days = ("monday", "tuesday", "wednesday", "thursday", "friday",
+            "saturday", "sunday")
+    out: dict[str, list[str]] = {}
+    for sid in sorted(service_ids):
+        c = cal.get(sid) or {}
+        s0, s1 = ymd(c.get("start_date", "")), ymd(c.get("end_date", ""))
+        run = []
+        d = lo
+        while d <= hi:
+            e = exc.get(sid, {}).get(d)
+            if e == "1":
+                on = True
+            elif e == "2":
+                on = False
+            else:
+                on = bool(s0 and s1 and s0 <= d <= s1 and c.get(days[d.weekday()]) == "1")
+            if on:
+                run.append(d.isoformat())
+            d += _td(days=1)
+        out[sid] = run
+    return out, [lo.isoformat(), hi.isoformat()]
+
+
 def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
-                    stops_all: dict, shapes_rows) -> dict:
+                    stops_all: dict, shapes_rows, calendar: list[dict] | None = None,
+                    calendar_dates: list[dict] | None = None,
+                    feed_info: dict | None = None) -> dict:
     """Ferry terminals, piers, per-trip schedules and route shapes.
+
+    Each trip also carries its GTFS `service` id and `nopick` (indices into
+    `calls` where stop_times.pickup_type is 1: drop-off only, nobody may board
+    there). With `calendar`/`calendar_dates`, the payload carries
+    `service_dates` and `calendar_window` (see ferry_service_dates), which the
+    departure board needs to list only sailings that actually run that day.
+    Without them those keys are absent and the board reports itself
+    unavailable rather than guess.
 
     `ferry_trips` is trips.txt rows already filtered to ferry route_ids.
     `stop_times_rows` and `shapes_rows` are the FULL stop_times.txt/shapes.txt
@@ -107,6 +184,7 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
     trip_route = {t["trip_id"]: t["route_id"] for t in ferry_trips}
     trip_dir = {t["trip_id"]: t.get("direction_id", "0") for t in ferry_trips}
     trip_shape = {t["trip_id"]: t.get("shape_id") or "" for t in ferry_trips}
+    trip_service = {t["trip_id"]: t.get("service_id") or "" for t in ferry_trips}
 
     def hms(s: str) -> int | None:
         try:
@@ -115,7 +193,7 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
         except Exception:
             return None
 
-    trip_times: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
+    trip_times: dict[str, list[tuple[int, str, int, str]]] = defaultdict(list)
     pier_ids: set[str] = set()
     for st in stop_times_rows:
         tid = st["trip_id"]
@@ -124,7 +202,8 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
         pier_ids.add(st["stop_id"])
         t = hms(st.get("departure_time") or st.get("arrival_time") or "")
         if t is not None:
-            trip_times[tid].append((int(st["stop_sequence"]), st["stop_id"], t))
+            trip_times[tid].append((int(st["stop_sequence"]), st["stop_id"], t,
+                                    (st.get("pickup_type") or "").strip()))
 
     pier_code: dict[str, str] = {}      # stop_id -> stop_code
     terminals: dict[str, dict] = {}
@@ -158,8 +237,8 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
 
     trips_rt: dict[str, dict] = {}
     for tid in ferry_trip_ids:
-        seq = sorted(trip_times.get(tid, []))
-        calls = [[pier_code[sid], secs] for _, sid, secs in seq if sid in pier_code]
+        seq = [x for x in sorted(trip_times.get(tid, [])) if x[1] in pier_code]
+        calls = [[pier_code[sid], secs] for _, sid, secs, _p in seq]
         if not calls:
             continue
         rid = trip_route.get(tid, "")
@@ -171,7 +250,11 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
             "shape": trip_shape.get(tid) or "",
             "dest": stops.get(calls[-1][0], {}).get("name") or "",
             "calls": calls,
+            "service": trip_service.get(tid, ""),
         }
+        nopick = [i for i, x in enumerate(seq) if x[3] == "1"]
+        if nopick:
+            trips_rt[tid]["nopick"] = nopick
 
     ferry_shape_ids = {sh for sh in trip_shape.values() if sh}
     pts: dict[str, list[tuple[int, float, float]]] = defaultdict(list)
@@ -206,9 +289,17 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
     # the pier stop_code ("9702") that `stops`/`trips` are keyed by, so a
     # ferry trip update can be placed on its trip (live.index_ferry_updates).
     # Same role as rail's top-level `stop_ids`. Server copy only.
-    return {"terminals": terminals, "stops": stops, "parent_code": parent_code,
-            "routes": route_meta, "trips": trips_rt, "shapes": shapes,
-            "rep_shape": rep, "stop_ids": pier_code}
+    out = {"terminals": terminals, "stops": stops, "parent_code": parent_code,
+           "routes": route_meta, "trips": trips_rt, "shapes": shapes,
+           "rep_shape": rep, "stop_ids": pier_code}
+    if calendar is not None or calendar_dates is not None:
+        sdates, window = ferry_service_dates(
+            {tr["service"] for tr in trips_rt.values() if tr.get("service")},
+            calendar or [], calendar_dates or [], feed_info)
+        if window:
+            out["service_dates"] = sdates
+            out["calendar_window"] = window
+    return out
 
 
 def sanity_check(route_meta: dict, web_stops: dict) -> list[str]:
@@ -551,8 +642,21 @@ def main() -> None:
     # depend on that exact shape. This block feeds journey.py's ferry
     # departures board instead, same relationship rail's trips_rt has to
     # journey.departures_at().
+    try:
+        ferry_cal = list(rows("calendar.txt"))
+    except KeyError:
+        ferry_cal = []
+    try:
+        ferry_cal_dates = list(rows("calendar_dates.txt"))
+    except KeyError:
+        ferry_cal_dates = []
+    try:
+        ferry_info = next(iter(rows("feed_info.txt")), {})
+    except KeyError:
+        ferry_info = {}
     ferry_geo = build_ferry_geo(routes, ferry_trips, rows("stop_times.txt"),
-                               stops_all, rows("shapes.txt"))
+                               stops_all, rows("shapes.txt"), calendar=ferry_cal,
+                               calendar_dates=ferry_cal_dates, feed_info=ferry_info)
     ferry_problems = ferry_sanity_check(ferry_geo["terminals"], ferry_geo["routes"])
     if ferry_problems:
         ferry_version = feed_version(z) or "unknown"

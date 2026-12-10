@@ -14,7 +14,7 @@ import re
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 _tmp = tempfile.mkdtemp(prefix="test_discovery_")
 os.environ["FEEDBACK_DB"] = os.path.join(_tmp, "feedback.db")
@@ -31,6 +31,7 @@ import journey  # noqa: E402
 import timetables as tt  # noqa: E402
 
 NZ = timezone(timedelta(hours=13))
+AKL = journey.AKL
 
 
 def ld_blocks(html_text):
@@ -97,31 +98,6 @@ class TestTerminalPages(unittest.TestCase):
             self.assertIn("scheduled times from Auckland Transport", text)
         self.assertEqual(len(h1s), len(self.terms))      # no duplicate headings
 
-    def test_sailing_summary_matches_the_timetable_grid(self):
-        # Every count/first/last on the summary must be recomputable from the
-        # same route grid, counting only rows that leave this terminal.
-        checked = 0
-        for t in self.terms:
-            sailings, _arr = pages._terminal_sailings(t["code"])
-            for s in sailings:
-                e = s["route"]
-                for g in s["groups"]:
-                    gi = tt.group_index(e, g["g"]["slug"])
-                    times = []
-                    for d in e["dirs"]:
-                        for i, code in enumerate(d["slots"]):
-                            if code != t["code"]:
-                                continue
-                            for r in tt.rows(d, gi):
-                                if r[i] is not None and any(x is not None for x in r[i + 1:]):
-                                    times.append(r[i])
-                    self.assertEqual(g["n"], len(times), (t["name"], e["name"], g["g"]["slug"]))
-                    self.assertEqual((g["first"], g["last"]), (min(times), max(times)))
-                    # A loop back to this terminal is not a destination.
-                    self.assertNotIn(t["code"], [c for c, _n in g["dests"]])
-                    checked += 1
-        self.assertGreater(checked, 20)
-
     def test_arrival_only_terminal_says_so_and_shows_no_summary(self):
         only_arr = [t for t in self.terms
                     if not pages._terminal_sailings(t["code"])[0]
@@ -133,15 +109,18 @@ class TestTerminalPages(unittest.TestCase):
 
     def test_stale_timetable_hides_summary_times(self):
         t = next(t for t in self.terms if pages._terminal_sailings(t["code"])[0])
-        orig = pages._today
+        # The page takes "today" from the board's captured Auckland clock
+        # (journey.akl_now), so the board and the expiry note share one date.
+        orig = journey.akl_now
         end = tt.parse(tt.data()["feed_end"])
         win = tt.parse((tt.data().get("window") or [None, None])[-1] or "")
         last = max(x for x in (end, win) if x)
-        pages._today = lambda: last + timedelta(days=1)
+        journey.akl_now = lambda: datetime.combine(last + timedelta(days=1),
+                                                   datetime.min.time(), AKL) + timedelta(hours=9)
         try:
             text = self.page(t)
         finally:
-            pages._today = orig
+            journey.akl_now = orig
         self.assertIn("may be out of date", text)
         self.assertNotIn('<table class="sum">', text)
 
@@ -168,93 +147,383 @@ class TestTerminalPages(unittest.TestCase):
             self.assertIn(f'href="/station/{pages.station_slug(s)}"', text)
 
 
-class TestFerryDayFilter(unittest.TestCase):
-    """Synthetic timetable + geometry: exact, independent of AT's feed."""
+class TestFerryBoard(unittest.TestCase):
+    """Synthetic GTFS rows through build_static.build_ferry_geo() and
+    journey.ferry_board(): exact, independent of AT's feed. One test per
+    finding in review t_35579c71 (see each docstring)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import build_static
+        stops = {}
+
+        def st(sid, code, name, parent=""):
+            stops[sid] = {"stop_id": sid, "stop_code": code, "stop_name": name,
+                          "stop_lat": "-36.8", "stop_lon": "174.8", "parent_station": parent}
+        st("TA", "A", "Ferry Terminal - Aport")
+        st("TB", "B", "Ferry Terminal - Bport")
+        st("TC", "C", "Ferry Terminal - Cport")
+        st("a1", "a1", "Aport Pier 1", "TA")
+        st("a2", "a2", "Aport Pier 2", "TA")
+        st("b1", "b1", "Bport Pier 1", "TB")
+        st("c1", "c1", "Cport Pier 1", "TC")
+        routes = {"R1": {"route_id": "R1", "route_short_name": "TST"},
+                  "R2": {"route_id": "R2", "route_short_name": "LOOP"},
+                  "R3": {"route_id": "R3", "route_short_name": "WAI"}}
+        trips, times = [], []
+
+        def trip(tid, rid, sid, *calls):
+            trips.append({"trip_id": tid, "route_id": rid, "service_id": sid,
+                          "direction_id": "0", "shape_id": ""})
+            for n, c in enumerate(calls, 1):
+                stop_id, t = c[0], c[1]
+                times.append({"trip_id": tid, "stop_id": stop_id, "stop_sequence": str(n),
+                              "departure_time": t, "arrival_time": t,
+                              "pickup_type": c[2] if len(c) > 2 else "0"})
+        trip("T_WK", "R1", "WK", ("a1", "10:00:00"), ("b1", "10:10:00"))
+        trip("T_WK2", "R1", "WK", ("a1", "10:00:00"), ("b1", "10:10:00"))
+        trip("T_WKV", "R1", "WKV", ("a1", "10:00:00"), ("b1", "10:10:00"))
+        trip("T_FRI", "R1", "FRI", ("a1", "10:40:00"), ("b1", "10:50:00"))
+        # Waiheke-style: only sets down at Aport (pickup_type 1).
+        trip("T_DROP", "R3", "WK", ("c1", "10:20:00"), ("a2", "10:30:00", "1"), ("b1", "10:45:00"))
+        # Hobsonville-style loop: boards at Aport twice.
+        trip("T_LOOP", "R2", "WK", ("a1", "06:15:00"), ("c1", "06:20:00"), ("a2", "06:25:00"),
+             ("b1", "06:40:00"))
+        trip("T_NIGHT", "R3", "DAILY", ("b1", "24:10:00"), ("a1", "24:30:00"), ("c1", "24:50:00"))
+        trip("T_LATE", "R3", "DAILY", ("a1", "23:45:00"), ("c1", "23:55:00"))
+        trip("T_EARLY", "R3", "DAILY", ("a1", "00:20:00"), ("c1", "00:40:00"))
+        trip("T_DST", "R3", "DAILY", ("a1", "08:00:00"), ("c1", "08:10:00"))
+
+        def cal(sid, days, start, end):
+            r = {"service_id": sid, "start_date": start, "end_date": end}
+            for i, d in enumerate(("monday", "tuesday", "wednesday", "thursday", "friday",
+                                   "saturday", "sunday")):
+                r[d] = "1" if i in days else "0"
+            return r
+        calendar = [cal("WK", [0, 1, 2, 3], "20261201", "20270131"),
+                    cal("WKV", [0, 1, 2, 3], "20261201", "20261209"),
+                    cal("FRI", [4], "20261201", "20270131"),
+                    cal("DAILY", range(7), "20261201", "20270630")]
+        calendar_dates = [{"service_id": "WK", "date": "20261224", "exception_type": "2"},
+                          {"service_id": "FRI", "date": "20261222", "exception_type": "1"}]
+        cls.geo = build_static.build_ferry_geo(
+            routes, trips, times, stops, [], calendar=calendar, calendar_dates=calendar_dates,
+            feed_info={"feed_start_date": "20261201", "feed_end_date": "20270630"})
 
     def setUp(self):
-        self.tdir = tempfile.mkdtemp(prefix="tt_")
-        doc = {"version": "t", "feed_start": "2026-12-01", "feed_end": "2027-01-31",
-               "built": "2026-12-01", "window": ["2026-12-01", "2027-01-31"], "rail": {},
-               "ferry": {"TST": {
-                   "name": "Aport – Bport", "slug": "aport-bport", "agency": "Op",
-                   "groups": [{"days": [0, 1, 2, 3], "label": "Mon–Thu", "slug": "mon-thu",
-                               "long": "Mon to Thu"},
-                              {"days": [4], "label": "Friday", "slug": "friday",
-                               "long": "Friday"}],
-                   "exceptions": [["2026-12-24", "none"], ["2026-12-23", "friday"],
-                                  ["2026-12-22", "other"]],
-                   "minor_variants": False,
-                   "dirs": [{"slots": ["A", "B"], "names": ["Aport", "Bport"],
-                             "profiles": [[0, 10]],
-                             "trips": [[600, 0, 1], [640, 0, 2]],
-                             "from": "Aport", "to": "Bport", "slug": "a-b", "id": "0"}]}}}
-        p = os.path.join(self.tdir, "timetables.json")
-        with open(p, "w") as f:
-            json.dump(doc, f)
-        self.old_env = os.environ.get("TIMETABLES_JSON")
-        os.environ["TIMETABLES_JSON"] = p
-        tt.reset()
         self.old_fg = journey._FG
-        trips = {"T1": {"route": "TST", "dest": "Bport", "calls": [["a1", 36000], ["b1", 36600]]},
-                 "T3": {"route": "TST", "dest": "Bport", "calls": [["a1", 36000], ["b1", 36600]]},
-                 "T2": {"route": "TST", "dest": "Bport", "calls": [["a1", 38400], ["b1", 39000]]},
-                 "U1": {"route": "ZZZ", "dest": "Bport", "calls": [["a1", 37200], ["b1", 37800]]}}
-        journey._FG = {"terminals": {"A": {"name": "Aport", "lat": 0, "lon": 0, "piers": ["a1"]}},
-                       "stops": {"a1": {"name": "Aport 1"}, "b1": {"name": "Bport 1"}},
-                       "trips": trips}
+        journey._FG = {k: self.geo[k] for k in ("terminals", "stops", "trips",
+                                                 "service_dates", "calendar_window")}
 
     def tearDown(self):
         journey._FG = self.old_fg
-        if self.old_env is None:
-            os.environ.pop("TIMETABLES_JSON", None)
-        else:
-            os.environ["TIMETABLES_JSON"] = self.old_env
-        tt.reset()
 
-    def deps(self, y, m, d, hh=9):
-        return journey.ferry_departures_at("A", datetime(y, m, d, hh, 0, tzinfo=NZ), 12)
+    def board(self, *a, tz=None):
+        y, m, d, hh, mm = a
+        return journey.ferry_board("A", datetime(y, m, d, hh, mm, tzinfo=tz or AKL), 12)
 
-    def times(self, deps):
-        return [(x["dep"], x["route"]) for x in deps]
+    def rows(self, b):
+        return [(r["dep"], r["route"], sorted(r["trip_ids"])) for r in b["departures"]]
 
-    def test_weekday_groups(self):
-        # Thu: the 10:00 sailing only (+ unknown route, unfiltered).
-        self.assertEqual(self.times(self.deps(2026, 12, 10)), [("10:00", "TST"), ("10:20", "ZZZ")])
-        # Fri: the 10:40 sailing only -- NOT the Mon-Thu 10:00.
-        self.assertEqual(self.times(self.deps(2026, 12, 11)), [("10:20", "ZZZ"), ("10:40", "TST")])
-        # Sat: no group runs TST on Saturdays.
-        self.assertEqual(self.times(self.deps(2026, 12, 12)), [("10:20", "ZZZ")])
+    def test_build_bakes_exact_service_dates_and_pickup(self):
+        g = self.geo
+        self.assertEqual(g["calendar_window"], ["2026-12-01", "2027-06-30"])
+        self.assertIn("2026-12-22", g["service_dates"]["FRI"])        # added date
+        self.assertNotIn("2026-12-24", g["service_dates"]["WK"])      # removed date
+        self.assertNotIn("2026-12-10", g["service_dates"]["WKV"])     # after end_date
+        self.assertEqual(g["trips"]["T_DROP"]["nopick"], [1])
+        self.assertNotIn("nopick", g["trips"]["T_WK"])
 
-    def test_exceptions(self):
-        self.assertEqual(self.times(self.deps(2026, 12, 23)), [("10:20", "ZZZ"), ("10:40", "TST")])
-        self.assertEqual(self.times(self.deps(2026, 12, 24)), [("10:20", "ZZZ")])
-        # 'other' = cannot tell: keep every variant rather than guess.
-        self.assertEqual(self.times(self.deps(2026, 12, 22)),
-                         [("10:00", "TST"), ("10:20", "ZZZ"), ("10:40", "TST")])
+    def test_drop_off_only_call_is_never_a_departure(self):
+        """Finding 1: Devonport listed a Waiheke ferry that only sets down there."""
+        rows = self.rows(self.board(2026, 12, 10, 9, 30))
+        self.assertNotIn("WAI", [r[1] for r in rows])
+        # Its boardable call elsewhere is still a departure.
+        cb = journey.ferry_board("C", datetime(2026, 12, 10, 10, 0, tzinfo=AKL), 12)
+        self.assertIn(("10:20", "WAI", ["T_DROP"]), self.rows(cb))
 
-    def test_outside_feed_is_unfiltered(self):
-        self.assertEqual(self.times(self.deps(2027, 3, 4)),
-                         [("10:00", "TST"), ("10:20", "ZZZ"), ("10:40", "TST")])
+    def test_loop_boards_twice(self):
+        """Finding 1: Hobsonville's 06:25 second call of the 06:15 loop was dropped."""
+        rows = [r for r in self.rows(self.board(2026, 12, 10, 6, 0)) if r[1] == "LOOP"]
+        self.assertEqual(rows, [("06:15", "LOOP", ["T_LOOP"]), ("06:25", "LOOP", ["T_LOOP"])])
 
-    def test_same_sailing_variants_collapse_keeping_ids(self):
-        rows = self.deps(2026, 12, 10)
-        ten = [r for r in rows if r["dep"] == "10:00"]
-        self.assertEqual(len(ten), 1)
-        self.assertEqual(sorted(ten[0]["trip_ids"]), ["T1", "T3"])
-        # A live vessel on the second variant still marks the row live.
+    def test_only_running_trip_ids_are_kept(self):
+        """Finding 1: Pine Harbour 08:00 carried a non-running variant id."""
+        self.assertEqual(self.rows(self.board(2026, 12, 10, 9, 30))[0],
+                         ("10:00", "TST", ["T_WK", "T_WK2"]))
+        # The day before, the variant really runs, so it is merged in.
+        self.assertEqual(self.rows(self.board(2026, 12, 9, 9, 30))[0],
+                         ("10:00", "TST", ["T_WK", "T_WK2", "T_WKV"]))
+
+    def test_live_vessel_only_marks_a_verified_trip(self):
+        row = self.board(2026, 12, 10, 9, 30)["departures"][0]
         old = server.STATE.get("data")
-        server.STATE["data"] = {"ferries": [{"trip_id": "T3"}]}
         try:
-            server._mark_ferry_live(ten)
+            server.STATE["data"] = {"ferries": [{"trip_id": "T_WKV"}]}    # not running today
+            server._mark_ferry_live([row])
+            self.assertFalse(row.get("live"))
+            server.STATE["data"] = {"ferries": [{"trip_id": "T_WK2"}]}
+            server._mark_ferry_live([row])
         finally:
             server.STATE["data"] = old
-        self.assertTrue(ten[0].get("live"))
-        self.assertEqual(ten[0]["trip_id"], "T3")
+        self.assertTrue(row["live"])
+        self.assertEqual(row["trip_id"], "T_WK2")
 
-    def test_no_timetable_is_unfiltered(self):
-        os.environ["TIMETABLES_JSON"] = os.path.join(self.tdir, "missing.json")
-        tt.reset()
-        self.assertEqual(len(self.deps(2026, 12, 12)), 3)
+    def test_weekdays_and_calendar_exceptions_are_exact(self):
+        """Finding 2: exception dates (incl. 'other') used to be unfiltered."""
+        def tst(*a):
+            return [r[0] for r in self.rows(self.board(*a)) if r[1] == "TST"]
+        self.assertEqual(tst(2026, 12, 10, 9, 30), ["10:00"])            # Thu
+        self.assertEqual(tst(2026, 12, 11, 9, 30), ["10:40"])            # Fri
+        self.assertEqual(tst(2026, 12, 12, 9, 30), [])                   # Sat
+        self.assertEqual(tst(2026, 12, 22, 9, 30), ["10:00", "10:40"])   # Tue + added FRI
+        self.assertEqual(tst(2026, 12, 24, 9, 30), [])                   # Thu, WK removed
+
+    def test_previous_service_day_after_midnight(self):
+        """Finding 3: Thursday's 24:30 sailing vanished at midnight."""
+        b = self.board(2026, 12, 11, 0, 10)
+        self.assertEqual([(r["dep"], r["trip_id"], r["service_date"]) for r in b["departures"]],
+                         [("00:20", "T_EARLY", "2026-12-11"), ("00:30", "T_NIGHT", "2026-12-10")])
+        self.assertEqual(b["service_dates"], ["2026-12-10", "2026-12-11"])
+        self.assertEqual(b["departures"][1]["mins_away"], 20)
+        # Before midnight the window reaches into tomorrow's service day too.
+        b = self.board(2026, 12, 10, 23, 30)
+        self.assertEqual([(r["dep"], r["trip_id"], r["service_date"]) for r in b["departures"]],
+                         [("23:45", "T_LATE", "2026-12-10"), ("00:20", "T_EARLY", "2026-12-11"),
+                          ("00:30", "T_NIGHT", "2026-12-10")])
+
+    def test_winter_time_uses_the_auckland_date(self):
+        """Finding 3: 2027-06-04 11:30Z is Fri 23:30 NZST, not Sat 00:30."""
+        b = journey.ferry_board("A", datetime(2027, 6, 4, 11, 30, tzinfo=timezone.utc), 12)
+        self.assertTrue(b["now"].startswith("2027-06-04T23:30:00+12:00"), b["now"])
+        self.assertEqual([(r["dep"], r["service_date"]) for r in b["departures"]],
+                         [("23:45", "2027-06-04"), ("00:20", "2027-06-05"), ("00:30", "2027-06-04")])
+        self.assertTrue(journey.AKL_EXACT)
+        self.assertEqual(datetime(2027, 6, 4, 11, 30, tzinfo=timezone.utc).astimezone(journey.AKL)
+                         .utcoffset(), timedelta(hours=12))
+
+    def test_daylight_saving_change_day(self):
+        # NZDT ends 03:00 -> 02:00 on Sun 4 Apr 2027. GTFS 08:00 is 08:00 NZST.
+        b = self.board(2027, 4, 4, 7, 50)
+        r = next(x for x in b["departures"] if x["trip_id"] == "T_DST")
+        self.assertEqual((r["dep"], r["mins_away"]), ("08:00", 10))
+        self.assertTrue(r["departs_at"].endswith("+12:00"))
+
+    def test_outside_calendar_is_unavailable_with_no_rows(self):
+        """Finding 2: expired/unsupported dates must not show unverified rows."""
+        for a in ((2027, 7, 1, 9, 0), (2026, 11, 30, 9, 0), (2027, 6, 30, 23, 30)):
+            b = self.board(*a)
+            self.assertEqual((b["status"], b["reason"], b["departures"]),
+                             ("unavailable", "outside-calendar", []), a)
+            self.assertTrue(b["note"])
+        self.assertEqual(self.board(2027, 6, 30, 9, 0)["status"], "ok")
+
+    def test_build_without_calendar_is_unavailable(self):
+        journey._FG = {k: self.geo[k] for k in ("terminals", "stops", "trips")}
+        b = self.board(2026, 12, 10, 9, 30)
+        self.assertEqual((b["status"], b["reason"], b["departures"]),
+                         ("unavailable", "no-calendar", []))
+        self.assertEqual(journey.ferry_departures_at("A", datetime(2026, 12, 10, 9, 30, tzinfo=AKL)), [])
+
+    def test_unavailable_html_shows_reason_and_no_rows(self):
+        b = self.board(2027, 7, 1, 9, 0)
+        html_ = "\n".join(pages._ferry_departure_html([{"dep": "10:00", "dest": "X"}], b))
+        self.assertIn('class="warn"', html_)
+        self.assertIn("does not cover today", html_)
+        self.assertNotIn("10:00", html_)
+        ok = "\n".join(pages._ferry_departure_html([], self.board(2026, 12, 12, 21, 0)))
+        self.assertIn("No sailings are scheduled to leave here in the next two hours", ok)
+
+
+class TestFerryBoardConsumers(unittest.TestCase):
+    """The HTML page, the JSON API and the map all get the same verdict from
+    one captured clock (real baked build; dates relative to its calendar)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = TestClient(server.app)
+        fg = journey._ferry_geo()
+        if not fg.get("calendar_window"):
+            raise unittest.SkipTest("baked ferry_geo has no calendar: run build_static")
+        cls.lo, cls.hi = (date.fromisoformat(x) for x in fg["calendar_window"])
+        cls.term = next(t for t in pages.ferry_terminals() if t["name"] == "Ferry Terminal - Downtown")
+
+    def at(self, when):
+        orig = journey.akl_now
+        journey.akl_now = lambda: when
+        return orig
+
+    def test_expired_calendar_is_unavailable_everywhere(self):
+        when = datetime.combine(self.hi + timedelta(days=1), datetime.min.time(), AKL) + timedelta(hours=9)
+        orig = self.at(when)
+        try:
+            api = self.c.get("/api/ferry/departures", params={"terminal": self.term["code"]}).json()
+            page = self.c.get("/terminal/" + pages.terminal_slug(self.term["name"])).text
+        finally:
+            journey.akl_now = orig
+        self.assertEqual((api["schedule_status"], api["schedule_reason"], api["departures"]),
+                         ("unavailable", "outside-calendar", []))
+        self.assertTrue(api["as_of"].startswith(when.date().isoformat()))
+        sec = re.search(r"<h2>Next departures</h2>(.*?)<h2>", page, re.S).group(1)
+        self.assertIn("does not cover today", sec)
+        self.assertNotRegex(visible(sec), r"\b\d\d:\d\d\b")
+        self.assertIn("may be out of date", page)          # same date drives the summary
+        self.assertNotIn('<table class="sum">', page)
+
+    def test_in_calendar_is_ok_everywhere(self):
+        d = self.lo + timedelta(days=1)
+        when = datetime.combine(d, datetime.min.time(), AKL) + timedelta(hours=9)
+        orig = self.at(when)
+        try:
+            api = self.c.get("/api/ferry/departures", params={"terminal": self.term["code"]}).json()
+            page = self.c.get("/terminal/" + pages.terminal_slug(self.term["name"])).text
+        finally:
+            journey.akl_now = orig
+        self.assertEqual(api["schedule_status"], "ok")
+        self.assertIsNone(api["schedule_note"])
+        self.assertTrue(all(r["service_date"] in api["service_dates"] for r in api["departures"]))
+        self.assertNotIn("does not cover today", page)
+        for r in api["departures"][:6]:
+            self.assertIn(r["dep"], page)
+
+    def test_agent_api_carries_the_verdict(self):
+        import agent_api
+        when = datetime.combine(self.hi + timedelta(days=1), datetime.min.time(), AKL) + timedelta(hours=9)
+        orig = self.at(when)
+        try:
+            ctx = agent_api.Context(
+                state=lambda: {}, departures=None, ferry_departures=server._agent_ferry_departures,
+                stations=list, ferry_terminals=list, alerts=None, client_ip=None, bucket=None,
+                admin_ok=None, revision="t")
+            code, body = asyncio.run(agent_api.ferry_departures(ctx, self.term["code"], 8))
+        finally:
+            journey.akl_now = orig
+        self.assertEqual(code, 200)
+        self.assertEqual((body["data"]["schedule_status"], body["data"]["departures"]),
+                         ("unavailable", []))
+        self.assertIn("does not cover today", body["data"]["schedule_note"])
+
+    def test_map_handles_unavailable_board(self):
+        js = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web",
+                               "index.html")).read()
+        self.assertIn("d.schedule_status === 'unavailable'", js)
+        self.assertIn("d.schedule_note", js)
+
+
+def _raw_gtfs():
+    """Raw GTFS rows from output/gtfs.zip (CI downloads it in build_static)."""
+    import csv
+    import io
+    import zipfile
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "output", "gtfs.zip")
+    if not os.path.exists(p):
+        return None
+    z = zipfile.ZipFile(p)
+
+    def rows(n):
+        with z.open(n + ".txt") as f:
+            yield from csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+    return rows
+
+
+class TestFerryBoardAgainstRawGtfs(unittest.TestCase):
+    """Recompute expected boards straight from raw GTFS text (no baked file,
+    no journey helper) and compare row keys AND trip ids."""
+
+    @classmethod
+    def setUpClass(cls):
+        rows = _raw_gtfs()
+        if rows is None or not journey._ferry_geo().get("calendar_window"):
+            raise unittest.SkipTest("output/gtfs.zip or ferry calendar missing")
+        ymd = lambda s: date(int(s[:4]), int(s[4:6]), int(s[6:8]))  # noqa: E731
+        info = next(rows("feed_info"))
+        cls.f0, cls.f1 = ymd(info["feed_start_date"]), ymd(info["feed_end_date"])
+        routes = {r["route_id"]: r["route_short_name"] for r in rows("routes") if r["route_type"] == "4"}
+        trips = {r["trip_id"]: r for r in rows("trips") if r["route_id"] in routes}
+        stops = {r["stop_id"]: r for r in rows("stops")}
+        cal = {r["service_id"]: r for r in rows("calendar")}
+        exc = {(r["service_id"], ymd(r["date"])): r["exception_type"] for r in rows("calendar_dates")}
+        days = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+        def active(sid, d):
+            e = exc.get((sid, d))
+            if e is not None:
+                return e == "1"
+            c = cal.get(sid)
+            return bool(c and ymd(c["start_date"]) <= d <= ymd(c["end_date"])
+                        and c[days[d.weekday()]] == "1")
+        cls.active = staticmethod(active)
+        bytrip = {}
+        for r in rows("stop_times"):
+            if r["trip_id"] in trips:
+                bytrip.setdefault(r["trip_id"], []).append(r)
+        cls.cand = {}
+        for t, calls in bytrip.items():
+            calls.sort(key=lambda x: int(x["stop_sequence"]))
+            dest = stops[calls[-1]["stop_id"]]["stop_name"]
+            for r in calls[:-1]:
+                if r.get("pickup_type") == "1":
+                    continue
+                p = stops[r["stop_id"]]
+                par = stops.get(p.get("parent_station") or "", p)
+                h, m, s = map(int, r["departure_time"].split(":"))
+                cls.cand.setdefault(par["stop_code"], []).append(
+                    (h * 3600 + m * 60 + s, routes[trips[t]["route_id"]], p["stop_code"], t,
+                     dest, trips[t]["service_id"]))
+
+    def expected(self, term, now):
+        want = {}
+        for k in (-1, 0, 1):
+            d = now.date() + timedelta(days=k)
+            o = datetime(d.year, d.month, d.day, 12, tzinfo=AKL).astimezone(timezone.utc) - timedelta(hours=12)
+            for s, rt, pier, t, dest, sid in self.cand.get(term, []):
+                at = o + timedelta(seconds=s)
+                if -60 <= (at - now).total_seconds() <= 7200 and self.active(sid, d):
+                    want.setdefault((at.astimezone(AKL).isoformat(), rt, pier, dest), set()).add(t)
+        return want
+
+    def test_boards_match_raw_gtfs(self):
+        checked = rows_seen = 0
+        # Fixed relative to the feed (not the wall clock): every other day of
+        # its first two weeks, at times either side of midnight and in the day.
+        d0 = self.f0 + timedelta(days=1)
+        dates = [d0 + timedelta(days=i) for i in range(0, 15, 2) if d0 + timedelta(days=i) < self.f1]
+        for d in dates:
+            for hh, mm in ((0, 10), (6, 0), (9, 0), (17, 0), (21, 0), (23, 50)):
+                now = datetime(d.year, d.month, d.day, hh, mm, tzinfo=AKL)
+                for term in journey._ferry_geo()["terminals"]:
+                    b = journey.ferry_board(term, now, 12)
+                    self.assertEqual(b["status"], "ok", (term, now))
+                    want = self.expected(term, now)
+                    got = {(r["departs_at"], r["route"], r["stop_code"], r["dest"]): set(r["trip_ids"])
+                           for r in b["departures"]}
+                    keys = sorted(want)
+                    if len(keys) > 12:          # cap: compare strictly before the 12th instant
+                        cut = keys[11][0]
+                        want = {k: v for k, v in want.items() if k[0] < cut}
+                        got = {k: v for k, v in got.items() if k[0] < cut}
+                    self.assertEqual(got, want, (term, now.isoformat()))
+                    checked += 1
+                    rows_seen += len(got)
+        self.assertGreater(checked, 300)
+        self.assertGreater(rows_seen, 500)
+
+    def test_terminal_summary_counts_only_boardable_running_calls(self):
+        """Finding 1: the advertised per-day summary must match boardable calls."""
+        checked = 0
+        for t in pages.ferry_terminals():
+            sailings, _arr = pages._terminal_sailings(t["code"])
+            for s in sailings:
+                rc = next(c for c, e in tt.ferry_routes() if e is s["route"])
+                for g in s["groups"]:
+                    d = date.fromisoformat(g["g"]["date"])
+                    raw = sorted(sec // 60 for sec, rt, _p, _t, _d, sid in self.cand.get(t["code"], [])
+                                 if rt == rc and self.active(sid, d))
+                    self.assertEqual((g["n"], g["first"], g["last"]),
+                                     (len(raw), raw[0], raw[-1]), (t["name"], rc, g["g"]["slug"]))
+                    self.assertNotIn(t["code"], [c for c, _n in g["dests"]])
+                    checked += 1
+        self.assertGreater(checked, 20)
 
 
 class TestStationDelaysAlertsReports(unittest.TestCase):
@@ -282,16 +551,56 @@ class TestStationDelaysAlertsReports(unittest.TestCase):
         deps = [{"dep": "08:05", "scheduled": "08:02", "live": True, "dest": "Pukekohe", "route": "S-C"},
                 {"dep": "08:10", "scheduled": "08:10", "live": False, "dest": "Britomart", "route": "S-C"}]
         live_html = "\n".join(pages._departure_html(deps, "at-live"))
-        self.assertIn("about 3 min late (scheduled 08:02)", live_html)
+        self.assertIn("expected, about 3 min late (scheduled 08:02)", live_html)
         self.assertIn("scheduled time, not tracked", live_html)
         tt_html = "\n".join(pages._departure_html(
             [{"dep": "08:10", "dest": "Swanson", "route": "E-W", "cancelled": True},
              {"dep": "08:20", "dest": "Swanson", "route": "E-W"}], "timetable"))
         self.assertIn("cancelled by AT", tt_html)
         self.assertIn("do not show delays", tt_html)
+        self.assertIn("Cancellations and skipped stops AT has published are marked", tt_html)
         # Negative: a timetable board never claims lateness or tracking.
         self.assertNotIn(" late", tt_html)
         self.assertNotIn("not tracked", tt_html)
+        self.assertNotIn("expected", tt_html)
+
+    def test_tracked_row_without_scheduled_time_is_expected_not_scheduled(self):
+        """Review t_35579c71 finding 4: board.to_departures() marks a monitored
+        row with an expected but no scheduled time live=True; it must read as
+        AT's expected time, never 'scheduled time, not tracked'."""
+        import board
+        exp = (datetime.now(timezone.utc) + timedelta(minutes=5))
+        mv = {"expectedDepartureTime": exp.isoformat(), "monitored": True,
+              "destinationDisplay": "Fixture", "route_short_name": "E-W"}
+        rows = board.to_departures([mv], [], {}, 6)
+        self.assertTrue(rows and rows[0].get("live"), rows)
+        self.assertFalse(rows[0].get("scheduled"))
+        html_ = "\n".join(pages._departure_html(rows, "at-live"))
+        out = visible(html_[html_.index('<ul class="deps">'):])
+        self.assertIn("expected time, tracked by AT", out)
+        self.assertNotIn("scheduled time, not tracked", out)
+        self.assertNotRegex(out, r"\b(late|early)\b")
+
+    def test_timetable_fallback_shows_skips_and_unchecked_cancellations(self):
+        rows = [{"dep": "08:20", "dest": "Swanson", "route": "E-W",
+                 "skipped_stops": ["Mount Albert", "Avondale"]}]
+        out = visible("\n".join(pages._departure_html(rows, "timetable", cancellations_checked=False)))
+        self.assertIn("AT says it will not stop at Mount Albert, Avondale", out)
+        self.assertIn("cancellation data could not be checked", out)
+        self.assertNotIn("are marked", out)
+        old = server.STATE.get("data")
+        try:
+            server.STATE["data"] = None
+            self.assertFalse(server._cancellations_checked())
+            server.STATE["data"] = {"cancellations": {}, "ts": int(datetime.now().timestamp())}
+            self.assertTrue(server._cancellations_checked())
+            server.STATE["data"] = {"cancellations": {}, "ts": int(datetime.now().timestamp()),
+                                    "stale": True}
+            self.assertFalse(server._cancellations_checked())
+            server.STATE["data"] = {"cancellations": {}, "ts": 1}
+            self.assertFalse(server._cancellations_checked())
+        finally:
+            server.STATE["data"] = old
 
     def test_alerts_matching_and_escaping(self):
         payload = {"now": [
@@ -316,6 +625,35 @@ class TestStationDelaysAlertsReports(unittest.TestCase):
         self.assertIn("No Auckland Transport service alerts", none)
         for bad in (None, {"now": [], "upcoming": [], "error": "no api key"}):
             self.assertIn("could not be loaded", "\n".join(pages._alerts_html(bad, "Newmarket", ["S-C"])))
+
+    def test_stale_or_missing_alerts_never_say_no_alerts(self):
+        """Review t_35579c71 finding 4: an out-of-date or absent snapshot is
+        not evidence that there are no alerts."""
+        stale_empty = visible("\n".join(pages._alerts_html(
+            {"now": [], "upcoming": [], "stale": True, "error": None}, "Newmarket", ["S-C"])))
+        self.assertNotIn("No Auckland Transport service alerts", stale_empty)
+        self.assertIn("could not be confirmed as current", stale_empty)
+        stale_hit = visible("\n".join(pages._alerts_html(
+            {"now": [{"header": "Lift out", "stations": ["Newmarket"]}], "upcoming": [],
+             "stale": True}, "Newmarket", ["S-C"])))
+        self.assertIn("Lift out", stale_hit)
+        self.assertIn("an out-of-date copy", stale_hit)
+        # The internal feed answering with no alerts snapshot is an error, so
+        # the station page says "could not be loaded", not "no alerts".
+        import alerts as alerts_mod
+
+        async def no_snapshot(_path):
+            return None, 999, True
+        orig_en, orig_get = alerts_mod.feed_client.enabled, alerts_mod.feed_client.get
+        alerts_mod.feed_client.enabled, alerts_mod.feed_client.get = (lambda: True), no_snapshot
+        try:
+            p = asyncio.run(alerts_mod.fetch("", set(), set()))
+        finally:
+            alerts_mod.feed_client.enabled, alerts_mod.feed_client.get = orig_en, orig_get
+        self.assertEqual(p["error"], "alerts snapshot unavailable")
+        out = visible("\n".join(pages._alerts_html(p, "Newmarket", ["S-C"])))
+        self.assertIn("could not be loaded", out)
+        self.assertNotIn("No Auckland Transport service alerts", out)
 
     def test_station_route_alerts_timeout_and_payload(self):
         orig, orig_to = server.api_alerts, server.STATION_ALERTS_TIMEOUT_S
