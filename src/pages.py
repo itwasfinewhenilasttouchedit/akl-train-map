@@ -952,7 +952,8 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
     )
 
 
-def _ferry_departure_html(departures: list[dict] | None, board: dict | None = None) -> list[str]:
+def _ferry_departure_html(departures: list[dict] | None, board: dict | None = None,
+                          vessel_positions: str | None = None) -> list[str]:
     """Same shape as _departure_html(), minus the live/timetable distinction.
 
     Ferries have no AT-live serviceinfo coverage measured yet (board.py's
@@ -964,6 +965,10 @@ def _ferry_departure_html(departures: list[dict] | None, board: dict | None = No
     `board` is journey.ferry_board()'s result. When it is "unavailable" the
     timetable cannot confirm which sailings run today, so NO rows are shown
     and the page says why -- the same verdict the JSON API and the map get.
+
+    `vessel_positions` "stale": live vessel positions are out of date, so no
+    row is marked "live vessel" and the page says so rather than implying no
+    vessel is reporting (review t_e1046cd2 finding 3).
     """
     rows = ['  <h2>Next departures</h2>']
     if board and board.get("status") == "unavailable":
@@ -973,7 +978,10 @@ def _ferry_departure_html(departures: list[dict] | None, board: dict | None = No
                     '<a href="/">live map</a> shows vessels that are actually running.</p>')
         return rows
     rows.append('  <p class="sub">Showing the next sailings from the published timetable '
-                'for today&rsquo;s service.</p>')
+                'for today&rsquo;s service.'
+                + (' Live vessel positions are out of date right now, so no sailing is '
+                   'marked as a live vessel.' if vessel_positions == "stale" else '')
+                + '</p>')
     if not departures:
         rows.append('  <p>No sailings are scheduled to leave here in the next two hours.</p>')
         return rows
@@ -1031,10 +1039,11 @@ def _sailings_html(sailings: list[dict], terms_by_code: dict, stale: bool) -> li
 
 
 def terminal_page(terminal: dict, departures: list[dict] | None = None,
-                  board: dict | None = None) -> str:
+                  board: dict | None = None, vessel_positions: str | None = None) -> str:
     """`board` is the journey.ferry_board() result the rows came from. Its
     captured time decides "today" for the whole page, so the board and the
-    timetable/expiry notes can never disagree about the date."""
+    timetable/expiry notes can never disagree about the date.
+    `vessel_positions` is server._mark_ferry_live()'s status for the same rows."""
     name = terminal["name"]
     slug = terminal_slug(name)
     code = terminal.get("code")
@@ -1083,7 +1092,7 @@ def terminal_page(terminal: dict, departures: list[dict] | None = None,
                 'Transport timetable.</p>'))
     body.append('    <a class="mapcta" href="/?ferry=' + _esc(slug) + '">Open the live map</a>')
     body.append('  </div>')
-    body.extend(_ferry_departure_html(departures, board))
+    body.extend(_ferry_departure_html(departures, board, vessel_positions))
     # No "today is unusual" caveat is needed any more: the board decides each
     # trip from its exact GTFS service dates, and when it cannot it shows no
     # rows at all (journey.ferry_board).

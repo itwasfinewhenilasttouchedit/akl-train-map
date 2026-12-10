@@ -3860,15 +3860,31 @@ async function loadBoard() {
       // measured \u2014 see /api/ferry/departures and pages._ferry_departure_html.
       msg.className = 'msg';
       msg.innerHTML = '<span class="muted">Published timetable \u2014 AT has '
-                    + 'no live board for ferry terminals.</span>';
+                    + 'no live board for ferry terminals.'
+                    // Out-of-date vessel positions: no row is marked live,
+                    // and that is not evidence no vessel is running.
+                    + (d.vessel_positions === 'stale'
+                       ? ' Live vessel positions are out of date right now.' : '')
+                    + '</span>';
     } else if (d.live_error) {
       msg.className = 'msg';
       msg.innerHTML = '<span class="muted">Timetable only \u2014 AT\u2019s live board '
-                    + 'is unavailable right now. Times may not reflect delays.</span>';
+                    + 'is unavailable right now. Times may not reflect delays.'
+                    // Stale/missing cancellation list: nothing is marked
+                    // cancelled, so say a listed train may be (same as the
+                    // station page and the agent API).
+                    + (d.cancellations_checked === false
+                       ? ' AT\u2019s cancellation data could not be checked, so a listed '
+                         + 'train may have been cancelled.' : '')
+                    + '</span>';
     } else {
       msg.className = 'msg';
       msg.innerHTML = '<span class="muted">Timetable \u2014 no live services '
-                    + 'running at this station right now.</span>';
+                    + 'running at this station right now.'
+                    + (d.cancellations_checked === false
+                       ? ' AT\u2019s cancellation data could not be checked, so a listed '
+                         + 'train may have been cancelled.' : '')
+                    + '</span>';
     }
     if (!d.departures || !d.departures.length) {
       res.innerHTML = '<div class="muted">Nothing scheduled in the next couple of hours.</div>';

@@ -156,9 +156,25 @@ def _iso(ts: float | int | None) -> str | None:
     return datetime.fromtimestamp(int(ts), timezone.utc).isoformat()
 
 
-def _schedule_meta() -> dict:
+def _auckland_date(iso: str | None = None) -> date:
+    """The Auckland civil date of `iso` (a board's captured clock), else of
+    now. Never the host's date.today(): on a UTC host that is a day behind
+    Auckland for 12-13 hours a day (review t_e1046cd2 finding 4)."""
+    import journey
+    if iso:
+        try:
+            return datetime.fromisoformat(iso).astimezone(journey.AKL).date()
+        except (TypeError, ValueError):
+            pass
+    return journey.akl_now().date()
+
+
+def _schedule_meta(as_of: str | None = None) -> dict:
+    """GTFS freshness for the Auckland date of `as_of` -- pass the board's own
+    captured clock so this metadata and the board's verdict describe the
+    same instant."""
     d = timetables.data()
-    stale = timetables.is_stale(date.today()) if d else None
+    stale = timetables.is_stale(_auckland_date(as_of)) if d else None
     return {"gtfs_feed_version": d.get("version") or None,
             "gtfs_valid_from": d.get("feed_start") or None,
             "gtfs_valid_to": d.get("feed_end") or None,
@@ -287,11 +303,17 @@ async def departures(ctx: Context, station: str, limit=8) -> tuple[int, dict]:
                  "even if AT supplied an untracked estimate.",
                  cache_max_age_s=15)
     else:
+        checked = body.get("cancellations_checked") is True
         m = meta("scheduled", "gtfs-timetable",
                  "AT's live board was unavailable (or returned nothing), so these are "
-                 "scheduled times from the baked GTFS timetable, with AT cancellations "
-                 "applied where known. Not live, whatever any row says.",
-                 live_board_error=body.get("live_error"), **_schedule_meta())
+                 "scheduled times from the baked GTFS timetable. "
+                 + ("AT cancellations from a current snapshot are applied. "
+                    if checked else
+                    "AT's cancellation data is missing or out of date, so NO row is marked "
+                    "cancelled and any listed service may have been cancelled. ")
+                 + "Not live, whatever any row says.",
+                 live_board_error=body.get("live_error"), cancellations_checked=checked,
+                 **_schedule_meta(body.get("as_of")))
     return 200, {"data": {"station": body.get("station"), "departures": rows}, "meta": m}
 
 
@@ -311,12 +333,14 @@ async def ferry_departures(ctx: Context, terminal: str, limit=8) -> tuple[int, d
     # "nothing is running" (review t_35579c71).
     return 200, {"data": {"terminal": body.get("terminal"), "departures": rows,
                           "schedule_status": body.get("schedule_status") or "ok",
-                          "schedule_note": body.get("schedule_note")}, "meta": meta(
+                          "schedule_note": body.get("schedule_note"),
+                          "vessel_positions": body.get("vessel_positions")}, "meta": meta(
         "scheduled", "gtfs-timetable",
         "Scheduled sailings from the baked GTFS timetable. AT has no live ferry departure "
         "board; vessel_tracked_live=true only means a vessel is currently reporting GPS "
-        "on that exact trip, not that the time is a live prediction.",
-        **_schedule_meta())}
+        "on that exact trip, not that the time is a live prediction. vessel_positions "
+        "'stale' means live positions are out of date, so no row is marked tracked.",
+        **_schedule_meta(body.get("as_of")))}
 
 
 async def alerts(ctx: Context) -> tuple[int, dict]:

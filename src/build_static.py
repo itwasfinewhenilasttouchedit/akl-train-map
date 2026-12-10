@@ -81,17 +81,45 @@ def ferry_sanity_check(terminals: dict, ferry_routes: dict) -> list[str]:
     return problems
 
 
+_CAL_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday",
+             "saturday", "sunday")
+
+
+def _gtfs_ymd(s):
+    """Strict GTFS YYYYMMDD -> date, else None (never a guessed date)."""
+    from datetime import date as _date
+    s = (s or "").strip() if isinstance(s, str) else ""
+    if not re.fullmatch(r"\d{8}", s):
+        return None
+    try:
+        return _date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    except ValueError:
+        return None
+
+
 def ferry_service_dates(service_ids: set[str], calendar: list[dict],
                         calendar_dates: list[dict], feed_info: dict | None = None
-                        ) -> tuple[dict[str, list[str]], list[str] | None]:
-    """Exact running dates per ferry service_id, and the window they cover.
+                        ) -> tuple[dict[str, list[str]], list[str] | None, list[str]]:
+    """Exact running dates per ferry service_id, the window they cover, and
+    the service_ids whose calendar could NOT be verified.
 
     Straight GTFS semantics: calendar.txt weekday flags between start_date and
     end_date, then calendar_dates.txt exception_type 1 adds / 2 removes that
-    date. Returns ({service_id: [ISO dates]}, [first ISO, last ISO]) where the
-    window is feed_info's feed_start/end_date when present, else the span of
-    the calendar rows. Outside the window nothing is known, and the board says
-    so instead of guessing (journey.ferry_board).
+    date. Returns ({service_id: [ISO dates]}, [first ISO, last ISO], unknown)
+    where the window is feed_info's feed_start/end_date when present, else the
+    span of the calendar rows. Outside the window nothing is known, and the
+    board says so instead of guessing (journey.ferry_board).
+
+    `unknown` (review t_e1046cd2 finding 1): a service with NO row in either
+    file, or with a malformed row (bad date, weekday flag not 0/1, unknown
+    exception_type, conflicting duplicates), or with removals but no base
+    calendar.txt row, has no evidence either way. It
+    is never given an empty date list -- that would read as "does not run",
+    i.e. a missing or broken calendar would masquerade as no service. The
+    board reports such a sailing as unverifiable instead. When NO service has
+    evidence (both files missing/empty), there is no window at all and the
+    board says the build has no calendar, even if feed_info has dates.
+    A calendar_dates-only feed (valid GTFS) is fully supported.
 
     WHY this is baked rather than derived from timetables.json: the timetable
     grids are per-route SUMMARIES (a modal week plus named exceptions, some of
@@ -99,36 +127,57 @@ def ferry_service_dates(service_ids: set[str], calendar: list[dict],
     particular trip runs on one particular date (review t_35579c71).
     """
     from datetime import date as _date, timedelta as _td
+    ymd = _gtfs_ymd
 
-    def ymd(s: str) -> _date | None:
-        s = (s or "").strip()
-        try:
-            return _date(int(s[:4]), int(s[4:6]), int(s[6:8]))
-        except Exception:
-            return None
-
-    cal = {c["service_id"]: c for c in calendar if c.get("service_id") in service_ids}
+    bad: set[str] = set()
+    cal: dict[str, dict] = {}
+    for c in calendar:
+        sid = c.get("service_id")
+        if sid not in service_ids:
+            continue
+        s0, s1 = ymd(c.get("start_date")), ymd(c.get("end_date"))
+        flags = [(c.get(d) or "").strip() if isinstance(c.get(d), str) else None
+                 for d in _CAL_DAYS]
+        if (not s0 or not s1 or s1 < s0 or any(f not in ("0", "1") for f in flags)
+                or sid in cal):
+            bad.add(sid)          # malformed, or two rows for one service
+            continue
+        cal[sid] = c
     exc: dict[str, dict[_date, str]] = defaultdict(dict)
     for r in calendar_dates:
         sid = r.get("service_id")
-        d = ymd(r.get("date", ""))
-        if sid in service_ids and d:
-            exc[sid][d] = (r.get("exception_type") or "").strip()
+        if sid not in service_ids:
+            continue
+        d = ymd(r.get("date"))
+        e = (r.get("exception_type") or "").strip() if isinstance(r.get("exception_type"), str) else ""
+        if not d or e not in ("1", "2") or exc[sid].get(d, e) != e:
+            bad.add(sid)
+            continue
+        exc[sid][d] = e
+    known = {sid for sid in service_ids if (sid in cal or exc.get(sid)) and sid not in bad}
+    # A removal (exception_type 2) only means something against a base
+    # calendar.txt row. A service with removals but no calendar row has lost
+    # its base calendar (calendar.txt missing or its row dropped), so its
+    # normal days are unknown -- NOT "runs only on its added dates".
+    known -= {sid for sid in known if sid not in cal and "2" in exc.get(sid, {}).values()}
+    unknown = sorted(set(service_ids) - known)
+    if not known:
+        return {}, None, unknown
     info = feed_info or {}
-    lo = ymd(info.get("feed_start_date", ""))
-    hi = ymd(info.get("feed_end_date", ""))
-    spans = [ymd(c.get("start_date", "")) for c in cal.values()] + \
-        [d for e in exc.values() for d in e]
-    ends = [ymd(c.get("end_date", "")) for c in cal.values()] + \
-        [d for e in exc.values() for d in e]
-    lo = lo or min((d for d in spans if d), default=None)
-    hi = hi or max((d for d in ends if d), default=None)
+    lo = ymd(info.get("feed_start_date"))
+    hi = ymd(info.get("feed_end_date"))
+    spans = [ymd(cal[s].get("start_date")) for s in known if s in cal] + \
+        [d for s in known for d in exc.get(s, {})]
+    ends = [ymd(cal[s].get("end_date")) for s in known if s in cal] + \
+        [d for s in known for d in exc.get(s, {})]
+    if not (lo and hi):
+        lo = min((d for d in spans if d), default=None)
+        hi = max((d for d in ends if d), default=None)
     if not lo or not hi or hi < lo:
-        return {}, None
-    days = ("monday", "tuesday", "wednesday", "thursday", "friday",
-            "saturday", "sunday")
+        return {}, None, unknown
+    days = _CAL_DAYS
     out: dict[str, list[str]] = {}
-    for sid in sorted(service_ids):
+    for sid in sorted(known):
         c = cal.get(sid) or {}
         s0, s1 = ymd(c.get("start_date", "")), ymd(c.get("end_date", ""))
         run = []
@@ -140,12 +189,29 @@ def ferry_service_dates(service_ids: set[str], calendar: list[dict],
             elif e == "2":
                 on = False
             else:
-                on = bool(s0 and s1 and s0 <= d <= s1 and c.get(days[d.weekday()]) == "1")
+                on = bool(s0 and s1 and s0 <= d <= s1
+                          and (c.get(days[d.weekday()]) or "").strip() == "1")
             if on:
                 run.append(d.isoformat())
             d += _td(days=1)
         out[sid] = run
-    return out, [lo.isoformat(), hi.isoformat()]
+    return out, [lo.isoformat(), hi.isoformat()], unknown
+
+
+def read_ferry_calendar(rows) -> tuple[list[dict] | None, list[dict] | None, dict]:
+    """(calendar rows, calendar_dates rows, feed_info row) for the ferry bake.
+
+    `rows(name)` iterates one GTFS file's dict rows and raises KeyError when
+    the zip has no such file. A MISSING calendar file comes back as None, not
+    [] (review t_e1046cd2 finding 1), so build_ferry_geo can tell "no
+    calendar evidence" from "a calendar that says no service"."""
+    def read(name):
+        try:
+            return list(rows(name))
+        except KeyError:
+            return None
+    info = read("feed_info.txt")
+    return read("calendar.txt"), read("calendar_dates.txt"), (info[0] if info else {})
 
 
 def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
@@ -293,12 +359,20 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
            "routes": route_meta, "trips": trips_rt, "shapes": shapes,
            "rep_shape": rep, "stop_ids": pier_code}
     if calendar is not None or calendar_dates is not None:
-        sdates, window = ferry_service_dates(
-            {tr["service"] for tr in trips_rt.values() if tr.get("service")},
+        # Every trip's service, INCLUDING a blank one: a trip with no
+        # service_id has no calendar evidence and must be reported as
+        # unverifiable, not silently treated as never running.
+        sdates, window, unknown = ferry_service_dates(
+            {tr.get("service") or "" for tr in trips_rt.values()},
             calendar or [], calendar_dates or [], feed_info)
         if window:
             out["service_dates"] = sdates
             out["calendar_window"] = window
+            # Always present alongside the window: its presence marks a bake
+            # that tracks unverifiable services (journey.ferry_board refuses
+            # a calendar without it, e.g. a last-good file from an older
+            # build that gave such services an empty, "never runs", list).
+            out["service_unknown"] = unknown
     return out
 
 
@@ -642,18 +716,11 @@ def main() -> None:
     # depend on that exact shape. This block feeds journey.py's ferry
     # departures board instead, same relationship rail's trips_rt has to
     # journey.departures_at().
-    try:
-        ferry_cal = list(rows("calendar.txt"))
-    except KeyError:
-        ferry_cal = []
-    try:
-        ferry_cal_dates = list(rows("calendar_dates.txt"))
-    except KeyError:
-        ferry_cal_dates = []
-    try:
-        ferry_info = next(iter(rows("feed_info.txt")), {})
-    except KeyError:
-        ferry_info = {}
+    # A MISSING file is None, not []: build_ferry_geo must be able to tell
+    # "no calendar evidence" from "a calendar that says no service"
+    # (review t_e1046cd2 finding 1). Both missing -> no calendar keys baked
+    # -> every board says "no calendar", never "nothing scheduled".
+    ferry_cal, ferry_cal_dates, ferry_info = read_ferry_calendar(rows)
     ferry_geo = build_ferry_geo(routes, ferry_trips, rows("stop_times.txt"),
                                stops_all, rows("shapes.txt"), calendar=ferry_cal,
                                calendar_dates=ferry_cal_dates, feed_info=ferry_info)

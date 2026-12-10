@@ -310,6 +310,8 @@ def _ferry_geo() -> dict:
         if "service_dates" in live.FERRY_GEO:
             _FG["service_dates"] = live.FERRY_GEO.get("service_dates") or {}
             _FG["calendar_window"] = live.FERRY_GEO.get("calendar_window")
+            if "service_unknown" in live.FERRY_GEO:
+                _FG["service_unknown"] = live.FERRY_GEO.get("service_unknown") or []
     return _FG
 
 
@@ -357,6 +359,9 @@ FERRY_UNAVAILABLE_NOTE = {
                     "cannot tell which sailings run today."),
     "outside-calendar": ("The published ferry timetable this site was built from does not "
                          "cover today, so it cannot tell which sailings run."),
+    "calendar-incomplete": ("The published ferry timetable this site was built from is "
+                            "missing or has unreadable service-calendar data for a sailing "
+                            "from here, so it cannot tell which sailings run today."),
     "clock": "Auckland time zone data is missing on the server, so today's sailings cannot be checked.",
     "unknown-terminal": "Unknown ferry terminal.",
 }
@@ -376,7 +381,10 @@ def ferry_board(code: str, now: datetime, limit: int = 8) -> dict:
     When any service date the window needs is outside the baked calendar, or
     the build has no calendar at all, status is "unavailable" and departures
     is EMPTY: an unverified sailing is never presented as today's schedule
-    (review t_35579c71). Every consumer (HTML page, JSON API, map) gets the
+    (review t_35579c71). Likewise when a sailing from here in the window
+    belongs to a service whose calendar is missing or malformed
+    ("calendar-incomplete", review t_e1046cd2): a broken calendar never reads
+    as "nothing scheduled". Every consumer (HTML page, JSON API, map) gets the
     same verdict from this one function.
 
     `now` is converted to Auckland time; a naive `now` is taken as Auckland
@@ -400,22 +408,33 @@ def ferry_board(code: str, now: datetime, limit: int = 8) -> dict:
         return unavailable("clock")
     sdates = g.get("service_dates")
     window = g.get("calendar_window")
-    if sdates is None or not window:
+    unknown = g.get("service_unknown")
+    if sdates is None or not window or unknown is None:
         return unavailable("no-calendar")
+    unknown = set(unknown)
     now_u = now.astimezone(timezone.utc)      # all arithmetic on the UTC timeline
     trips = g["trips"]
-    max_s = max((c[1] for tr in trips.values() for c in (tr.get("calls") or [])), default=0)
-    # Service days whose trips can still have a call in [now - grace, now + window].
-    days = []
-    back = max(0, max_s // 86400)
-    for k in range(back, -1, -1):
-        d = today - timedelta(days=k)
-        if service_day_origin(d) + timedelta(seconds=max_s) >= now_u - timedelta(seconds=FERRY_GRACE_S):
-            days.append(d)
-    # The window can also reach past midnight into tomorrow's service day.
-    end = (now_u + timedelta(seconds=FERRY_WINDOW_S)).astimezone(AKL)
-    if end.date() > today:
-        days.append(today + timedelta(days=1))
+    all_s = [c[1] for tr in trips.values() for c in (tr.get("calls") or [])]
+    min_s, max_s = min(all_s, default=0), max(all_s, default=0)
+    # Service days the window needs, as the UNION of two rules:
+    #  - absolute overlap: every day whose span [origin + min_s, origin + max_s]
+    #    overlaps [now - grace, now + window] on the UTC timeline. On a
+    #    spring-forward eve the next service day's 00:15 is 23:15 the previous
+    #    civil day, inside a window that never reaches midnight (review
+    #    t_e1046cd2 finding 2), so the civil date alone loses it;
+    #  - every civil date the window touches: outside the baked feed even the
+    #    set of trips is unknown, so such a date must be covered by the
+    #    calendar before "nothing scheduled" can be said about it.
+    lo_u = now_u - timedelta(seconds=FERRY_GRACE_S)
+    hi_u = now_u + timedelta(seconds=FERRY_WINDOW_S)
+    back = max(0, max_s // 86400) + 1
+    need = {today, hi_u.astimezone(AKL).date()}
+    for k in range(-back, 3):
+        d = today + timedelta(days=k)
+        o = service_day_origin(d)
+        if o + timedelta(seconds=min_s) <= hi_u and o + timedelta(seconds=max_s) >= lo_u:
+            need.add(d)
+    days = sorted(need)
     res["service_dates"] = [d.isoformat() for d in days]
     lo, hi = window[0], window[1]
     if any(not (lo <= d.isoformat() <= hi) for d in days):
@@ -428,7 +447,9 @@ def ferry_board(code: str, now: datetime, limit: int = 8) -> dict:
         origin = service_day_origin(d)
         live_services = running[d]
         for tid, tr in trips.items():
-            if tr.get("service") not in live_services:
+            svc = tr.get("service") or ""
+            unverified = svc in unknown
+            if svc not in live_services and not unverified:
                 continue
             calls = tr.get("calls") or []
             nopick = set(tr.get("nopick") or [])
@@ -439,6 +460,11 @@ def ferry_board(code: str, now: datetime, limit: int = 8) -> dict:
                 delta = (at_u - now_u).total_seconds()
                 if delta < -FERRY_GRACE_S or delta > FERRY_WINDOW_S:
                     continue
+                if unverified:
+                    # A sailing from here in this window whose calendar is
+                    # missing or malformed: whether it runs is unknown, so
+                    # neither listing it nor leaving it out is honest.
+                    return unavailable("calendar-incomplete")
                 at = at_u.astimezone(AKL)
                 out.append((at_u, {
                     "trip_id": tid,

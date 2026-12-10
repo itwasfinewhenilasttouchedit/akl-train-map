@@ -66,7 +66,8 @@ def _geo_with_calendar():
 
 def _fg(geo):
     return {"terminals": geo["terminals"], "stops": geo["stops"], "trips": geo["trips"],
-            "service_dates": geo["service_dates"], "calendar_window": geo["calendar_window"]}
+            "service_dates": geo["service_dates"], "calendar_window": geo["calendar_window"],
+            "service_unknown": geo["service_unknown"]}
 
 
 def test_parent_terminal_and_pier_grouping():
