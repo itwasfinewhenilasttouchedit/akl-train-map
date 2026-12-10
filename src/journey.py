@@ -302,13 +302,69 @@ def ferry_terminal_by_code(code: str) -> dict | None:
             "piers": t.get("piers") or [code]}
 
 
+def _ferry_day_times(route: str, code: str, day) -> set[int] | None:
+    """Scheduled departure minutes from terminal `code` on route `route`
+    for service date `day`, from the baked timetable; None = cannot tell.
+
+    WHY: ferry_geo's trips carry no service calendar, so without this the
+    board listed every GTFS trip of the day-of-week mix -- measured on live
+    Thu 10 Dec 2026, Half Moon Bay showed 22:25 (service Friday-3) and 23:45
+    (Saturday-1) as the next sailings, while the Mon-Thu timetable's last
+    sailing is 20:55. timetables.json already derived which trips run on
+    which days (day groups + exception dates), so it decides here.
+
+    "Cannot tell" (no timetable, unknown route, a date outside the feed, an
+    exception to a timetable that is not one of the day groups) keeps the old
+    behaviour rather than hiding sailings on a guess.
+    """
+    try:
+        import timetables as tt
+    except Exception:  # noqa: BLE001
+        return None
+    data = tt.data()
+    hit = tt.ferry_by_code(route or "") if data else None
+    if not hit:
+        return None
+    e = hit[1]
+    start, end = tt.parse(data.get("feed_start") or ""), tt.parse(data.get("feed_end") or "")
+    if not start or not end or not (start <= day <= end):
+        return None
+    groups = e.get("groups") or []
+    iso = day.isoformat()
+    gi = None
+    for d_iso, same in e.get("exceptions") or []:
+        if d_iso == iso:
+            if same == "none":
+                return set()
+            gi = tt.group_index(e, same)
+            if gi is None:
+                return None
+            break
+    if gi is None:
+        gi = next((i for i, g in enumerate(groups) if day.weekday() in g.get("days", [])), None)
+        if gi is None:
+            return set()            # the timetable runs no sailings on this weekday
+    out: set[int] = set()
+    for d in e.get("dirs") or []:
+        idx = [i for i, s in enumerate(d.get("slots") or []) if s == code]
+        for r in tt.rows(d, gi):
+            for i in idx:
+                # Departures only: a time here with no later stop is an
+                # arrival, and matching against arrivals let a different
+                # day's sailing through (measured: Waiheke, Mondays).
+                if (i < len(r) and r[i] is not None
+                        and any(x is not None for x in r[i + 1:])):
+                    out.add(r[i])
+    return out
+
+
 def ferry_departures_at(code: str, now: datetime, limit: int = 8) -> list[dict]:
     """Next scheduled sailings from one ferry terminal, both directions.
 
-    Built from the baked ferry timetable, same shape as departures_at() above
-    but without a trip_ids/dests dedupe pass: unlike rail, a ferry trip is not
-    split across weekday/weekend GTFS calendar variants that collide on one
-    board row, so there is nothing here to collapse.
+    Built from the baked ferry timetable, same shape as departures_at() above.
+    Trips that do not run on today's service day are dropped (see
+    _ferry_day_times), and same-minute calendar variants of one sailing are
+    collapsed into one row (see below).
     """
     g = _ferry_geo()
     term = g["terminals"].get(code)
@@ -316,6 +372,7 @@ def ferry_departures_at(code: str, now: datetime, limit: int = 8) -> list[dict]:
         raise ValueError(f"unknown ferry terminal: {code}")
     piers = set(term.get("piers") or [code])
     secs = _secs_now(now)
+    day_times: dict[str, set[int] | None] = {}
     out: list[dict] = []
     for tid, tr in g["trips"].items():
         calls = tr.get("calls") or []
@@ -332,8 +389,15 @@ def ferry_departures_at(code: str, now: datetime, limit: int = 8) -> list[dict]:
                 continue
             if t > secs + 7200:
                 break
+            rt = tr.get("route") or ""
+            if rt not in day_times:
+                day_times[rt] = _ferry_day_times(rt, code, now.date())
+            allowed = day_times[rt]
+            if allowed is not None and (t // 60) not in allowed:
+                break               # not on today's timetable for this route
             out.append({
                 "trip_id": tid,
+                "trip_ids": [tid],
                 "dep": _fmt(t),
                 "dep_s": t,
                 "mins_away": max(0, round((t - secs) / 60)),
@@ -343,8 +407,21 @@ def ferry_departures_at(code: str, now: datetime, limit: int = 8) -> list[dict]:
                 "stop_code": pier_code,
             })
             break
-    out.sort(key=lambda d: d["dep_s"])
-    return out[:max(1, min(limit, 12))]
+    out.sort(key=lambda d: (d["dep_s"], d["trip_id"]))
+    # One row per sailing: the same route leaving the same pier at the same
+    # minute on today's timetable is one boat, even when GTFS carries it as
+    # two calendar variants (measured: ~5% of rows over 7-16 Dec). The other
+    # trip ids are kept so a live vessel on either variant still marks it.
+    seen: dict[tuple, dict] = {}
+    uniq: list[dict] = []
+    for d in out:
+        k = (d["dep_s"], d["route"], d["stop_code"])
+        if k in seen:
+            seen[k]["trip_ids"].append(d["trip_id"])
+            continue
+        seen[k] = d
+        uniq.append(d)
+    return uniq[:max(1, min(limit, 12))]
 
 
 def attach_risk(dep_list: list[dict], trains: list[dict], units: dict,

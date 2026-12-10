@@ -1923,8 +1923,11 @@ def _mark_ferry_live(deps: list[dict]) -> None:
     ferries = (STATE.get("data") or {}).get("ferries") or []
     live_trip_ids = {str(f.get("trip_id")) for f in ferries if f.get("trip_id")}
     for dep in deps:
-        if str(dep.get("trip_id") or "") in live_trip_ids:
+        ids = [str(x) for x in (dep.get("trip_ids") or [])] or [str(dep.get("trip_id") or "")]
+        hit = next((i for i in ids if i in live_trip_ids), None)
+        if hit:
             dep["live"] = True
+            dep["trip_id"] = hit     # the variant the vessel is actually on
 
 
 def _ferry_terminal_code(terminal: str) -> str | None:
@@ -2105,18 +2108,41 @@ async def robots_txt() -> Response:
 # live map warns is worse than no page at all.
 
 async def _station_departures(name: str) -> tuple[list[dict], str]:
-    """Use the same AT board/timetable fallback as /api/departures."""
+    """Use the same AT board/timetable fallback as /api/departures.
+
+    Cancellations are flagged the same way /api/departures flags them, so a
+    timetable-fallback page cannot list a train AT has already cancelled as
+    if it were running.
+    """
     try:
         codes = _station_codes(name)
         mv, _err = board.movements(codes) if codes else ([], "unknown station")
     except Exception:
         mv = []
     if mv:
-        return board.to_departures(mv, list(live.GEO.get("trips") or {}), live.GEO, 6), "at-live"
+        deps = board.to_departures(mv, list(live.GEO.get("trips") or {}), live.GEO, 6)
+        _mark_cancelled(deps)
+        return deps, "at-live"
     try:
-        return journey.departures_at(name, datetime.now(feedback.NZ), 6), "timetable"
+        deps = journey.departures_at(name, datetime.now(feedback.NZ), 6)
     except Exception:
         return [], "timetable"
+    _mark_cancelled(deps)
+    return deps, "timetable"
+
+
+# A crawlable page must not hang on a side channel: alerts get a short budget
+# and the page says "could not be loaded" rather than waiting. The read is
+# the same cached path as /api/alerts (akl-feed snapshot in production, else
+# alerts.fetch()'s 300 s cache shared with the archive loop) -- no new poller.
+STATION_ALERTS_TIMEOUT_S = 2.0
+
+
+async def _station_alerts() -> dict | None:
+    try:
+        return await asyncio.wait_for(api_alerts(), STATION_ALERTS_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - alerts must never break a station page
+        return None
 
 
 @app.get("/station/{slug}")
@@ -2133,7 +2159,8 @@ async def station_page(slug: str) -> Response:
                         media_type="text/plain")
     deps, dep_source = await _station_departures(st["name"])
     body = pages.station_page(st, feedback.summary(_live_trips()), _consist_map(),
-                              departures=deps, departure_source=dep_source)
+                              departures=deps, departure_source=dep_source,
+                              alerts=await _station_alerts())
     headers = {"Cache-Control": "max-age=60, must-revalidate"}
     return Response(body, media_type="text/html; charset=utf-8",
                     headers=headers)
