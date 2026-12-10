@@ -68,6 +68,104 @@ def open_board(pg):
         return False
 
 
+# Every board row with its painted heights. `skip` marks ONLY a row carrying
+# a skipped-stops note (a `.muted` line spanning the grid, taller by design).
+# The no-set dash is also `.muted` (class "muted noset"), but it is part of an
+# ordinary row and must be measured like one: filtering on any `.muted` made
+# an all-unassigned board look empty to these checks (review t_8cd0d630).
+ROWS_JS = """() => [...document.querySelectorAll('#stres .brow')]
+    .map(r => {
+        const t = r.querySelector('.btime'), s = r.querySelector('.bsched');
+        return { h: Math.round(r.getBoundingClientRect().height),
+                 th: t ? Math.round(t.getBoundingClientRect().height) : 0,
+                 sh: s ? Math.round(s.getBoundingClientRect().height) : 0,
+                 noset: !!r.querySelector('.noset'),
+                 chip: !!r.querySelector('.setlink'),
+                 skip: !!r.querySelector('.muted:not(.noset)') };
+    })"""
+
+
+def _dep(i, risk, **extra):
+    """One /api/departures row, the shape server.py's board sends."""
+    row = {"dep": f"09:{10 + 4 * i:02d}", "scheduled": f"09:{10 + 4 * i:02d}",
+           "route": "E-W", "dest": "Swanson", "platform": "1",
+           "mins_away": 3 + 4 * i, "eta_s": (3 + 4 * i) * 60,
+           "trip_id": f"fixture-{i}", "live": True, "risk": risk}
+    row.update(extra)
+    return row
+
+
+_UNSET = {"state": "unknown"}
+# Two deliberate boards. "unset" is what a late-night board looks like (no
+# row has a set, every set cell is the muted dash); "assigned" mixes every
+# set-cell state the board draws. Both carry one late-running row (a
+# scheduled time in its own cell) and one skipped-stops row, the one row
+# shape that is allowed to be taller.
+BOARD_FIXTURES = {
+    "unset": [_dep(0, _UNSET), _dep(1, _UNSET), _dep(2, _UNSET, dep="09:20"),
+              _dep(3, _UNSET), _dep(4, _UNSET, skipped_stops=["Parnell"]),
+              _dep(5, _UNSET), _dep(6, _UNSET), _dep(7, _UNSET)],
+    "assigned": [_dep(0, {"state": "known", "level": "low", "set_no": 101}),
+                 _dep(1, {"state": "known", "level": "medium", "set_no": 102}),
+                 _dep(2, {"state": "known", "level": "high", "set_no": 103}, dep="09:20"),
+                 _dep(3, {"state": "no-data", "set_no": 104}),
+                 _dep(4, {"state": "no-data", "set_no": 105}, skipped_stops=["Parnell"]),
+                 _dep(5, _UNSET), _dep(6, _UNSET), _dep(7, {"state": "no-data", "set_no": 108})],
+}
+
+
+def fixture_board_checks(browser, base, out, vp_name, vp, variant, deps):
+    """Open the real board with `deps` served as Waitemata's departures and
+    check the row-layout promises on them. Deterministic: nothing here
+    depends on what AT is running."""
+    tag = f"{vp_name}/{variant}"
+    payload = {"station": "Waitemata", "source": "at-live", "warming": False,
+               "departures": deps}
+    ctx = browser.new_context(**vp)
+    ctx.route("**/api/departures?**",
+              lambda r: r.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps(payload)))
+    pg = ctx.new_page()
+    errs = []
+    pg.on("pageerror", lambda e: errs.append(str(e)))
+    pg.goto(base, wait_until="networkidle", timeout=90000)
+    pg.wait_for_timeout(1500)
+    got = open_board(pg)
+    check(f"[{tag}] fixture board opened", got)
+    if not got:
+        ctx.close()
+        return
+    pg.wait_for_timeout(500)
+    rows = pg.evaluate(ROWS_JS)
+    n_skip = sum(1 for d in deps if d.get("skipped_stops"))
+    n_unset = sum(1 for d in deps if d["risk"].get("state") not in ("known", "no-data"))
+    check(f"[{tag}] every fixture row rendered", len(rows) == len(deps),
+          f"{len(rows)} of {len(deps)}")
+    plain = [r for r in rows if not r["skip"]]
+    check(f"[{tag}] only the skipped-stops row is excluded from layout checks",
+          len(plain) == len(deps) - n_skip, f"{len(plain)} plain of {len(rows)}")
+    check(f"[{tag}] no-set rows are measured, not skipped",
+          sum(1 for r in plain if r["noset"]) == n_unset - sum(
+              1 for d in deps if d.get("skipped_stops") and
+              d["risk"].get("state") not in ("known", "no-data")),
+          f"{sum(1 for r in plain if r['noset'])} no-set plain rows")
+    if variant == "assigned":
+        check(f"[{tag}] set chips rendered", sum(1 for r in rows if r["chip"]) ==
+              len(deps) - n_unset, f"{sum(1 for r in rows if r['chip'])} chips")
+    if plain:
+        hs = [r["h"] for r in plain]
+        check(f"[{tag}] plain rows stay compact (<= 52px)", max(hs) <= 52, str(hs))
+        wrapped = [r for r in plain if r["th"] > 26 or r["sh"] > 26]
+        check(f"[{tag}] no time cell wrapped to a second line", not wrapped,
+              f"th {[r['th'] for r in plain]} sh {[r['sh'] for r in plain]}")
+        # The no-set dash exists to keep the row rhythm: a row without a set
+        # must be the same height as its neighbours.
+        check(f"[{tag}] plain rows share one height", max(hs) - min(hs) <= 1, str(hs))
+    pg.screenshot(path=f"{out}/px_fixture_{vp_name}_{variant}.png")
+    check(f"[{tag}] no page errors", not errs, str(errs[:2]))
+    ctx.close()
+
+
 def open_menu(pg):
     """Open the menu, which is where the pixel toggle now lives.
 
@@ -237,14 +335,15 @@ def main():
 
             # Times must stay on one line -- the whole point of the earlier
             # row redesign, which this restyle must not regress.
-            rows = pg.evaluate("""() => [...document.querySelectorAll('#stres .brow')]
-                .map(r => {
-                    const t = r.querySelector('.btime'), s = r.querySelector('.bsched');
-                    return { h: Math.round(r.getBoundingClientRect().height),
-                             th: t ? Math.round(t.getBoundingClientRect().height) : 0,
-                             sh: s ? Math.round(s.getBoundingClientRect().height) : 0,
-                             skip: !!r.querySelector('.muted') };
-                })""")
+            # LIVE integration check: rows are whatever AT is running now.
+            # Only a skipped-stops note (a deliberately taller row) is
+            # excluded. The no-set dash is `.muted.noset` and must NOT be
+            # excluded: it is meant to keep the row the same height, and
+            # excluding it made this check fail whenever no live row had a
+            # set assigned (late at night; review t_8cd0d630 finding 3).
+            # The deterministic version of these checks, independent of what
+            # is running, is section 7 below.
+            rows = pg.evaluate(ROWS_JS)
             plain = [r for r in rows if not r["skip"]]
             check("board rendered plain rows", len(plain) > 0, f"{len(rows)} rows")
             if plain:
@@ -539,14 +638,27 @@ def main():
             }""")
             check("desktop board shows the full heading row",
                   "MIN" in (head or ""), repr(head))
-            rows = dp.evaluate("""() => [...document.querySelectorAll('#stres .brow')]
-                .filter(r => !r.querySelector('.muted'))
-                .map(r => Math.round(r.getBoundingClientRect().height))""")
+            rows = dp.evaluate(ROWS_JS)
+            rows = [r["h"] for r in rows if not r["skip"]]
             check("desktop plain rows stay compact",
                   rows and max(rows) <= 52, str(rows[:8]))
             dp.screenshot(path=f"{out}/px_desktop_board.png")
         dp.screenshot(path=f"{out}/px_desktop.png")
         check("no desktop page errors", not derrs, str(derrs[:2]))
+
+        # ================================================================
+        print("== 7. board layout on fixed departures (deterministic) ==")
+        # Sections 3 and 6 test the LIVE board, so what they see depends on
+        # what AT is running at that moment: late at night every Waitemata
+        # row has no set (the muted dash), at peak most have one. The layout
+        # promises below must hold for BOTH, so they are checked here on
+        # deliberate fixture rows served in place of /api/departures, at
+        # both viewports, whatever the time of the run (review t_8cd0d630
+        # finding 3). Only that one endpoint is replaced; the page, CSS,
+        # fonts and board code are the real ones from the server under test.
+        for vp_name, vp in (("phone", PHONE), ("desktop", DESKTOP)):
+            for variant, payload in BOARD_FIXTURES.items():
+                fixture_board_checks(b, base, out, vp_name, vp, variant, payload)
 
         b.close()
 

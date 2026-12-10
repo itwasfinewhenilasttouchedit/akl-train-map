@@ -1967,7 +1967,15 @@ def _ferry_live_snapshot() -> tuple[str, dict[str, dict]]:
         if not tid:
             continue
         fix = f.get("fix_age_s")
-        if isinstance(fix, (int, float)) and snap_age + fix > FERRY_LIVE_FRESH_S:
+        # The fix's OWN age must be known (review t_8cd0d630 finding 2). A
+        # fresh snapshot does not prove a fix inside it is fresh: a vessel
+        # position with no vehicle timestamp (live.ferry_positions gives
+        # fix_age_s=None) could be any age, so it never marks a sailing
+        # live. A small negative age (fix clock slightly ahead of ours) is
+        # tolerated, a large one is not a trustworthy observation time.
+        if (not isinstance(fix, (int, float)) or isinstance(fix, bool)
+                or not math.isfinite(fix) or fix < -60
+                or snap_age + fix > FERRY_LIVE_FRESH_S):
             continue
         fresh[str(tid)] = f
     return "current", fresh

@@ -2307,7 +2307,9 @@ function ferryPopup(f) {
   }
   const tail = [f.speed_kmh != null ? `${esc(f.speed_kmh)} km/h` : '',
                 occ ? esc(occ) : '',
-                f.fix_age_s != null ? `fix ${esc(f.fix_age_s)}s ago` : 'live position']
+                // No vehicle timestamp: the fix could be any age, so it is
+                // never called "live" (review t_8cd0d630 finding 2).
+                f.fix_age_s != null ? `fix ${esc(f.fix_age_s)}s ago` : 'fix time unknown']
                .filter(Boolean).join(' &middot; ');
   parts.push(`<small class="ferrytail">${tail}</small></div>`);
   return parts.join('\n    ');

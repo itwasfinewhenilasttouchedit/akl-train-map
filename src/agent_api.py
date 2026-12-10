@@ -338,8 +338,10 @@ async def ferry_departures(ctx: Context, terminal: str, limit=8) -> tuple[int, d
         "scheduled", "gtfs-timetable",
         "Scheduled sailings from the baked GTFS timetable. AT has no live ferry departure "
         "board; vessel_tracked_live=true only means a vessel is currently reporting GPS "
-        "on that exact trip, not that the time is a live prediction. vessel_positions "
-        "'stale' means live positions are out of date, so no row is marked tracked.",
+        "on that exact trip with a timestamped fix recent enough to trust (a fix with no "
+        "observation time never counts), not that the time is a live prediction. "
+        "vessel_positions 'stale' means live positions are out of date, so no row is "
+        "marked tracked.",
         **_schedule_meta(body.get("as_of")))}
 
 

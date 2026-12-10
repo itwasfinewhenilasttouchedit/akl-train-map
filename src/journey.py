@@ -312,6 +312,10 @@ def _ferry_geo() -> dict:
             _FG["calendar_window"] = live.FERRY_GEO.get("calendar_window")
             if "service_unknown" in live.FERRY_GEO:
                 _FG["service_unknown"] = live.FERRY_GEO.get("service_unknown") or []
+        # A present but structurally unreadable calendar file (build_static
+        # .ferry_calendar_problems): the board must say so, never guess.
+        if live.FERRY_GEO.get("calendar_problems"):
+            _FG["calendar_problems"] = list(live.FERRY_GEO["calendar_problems"])
     return _FG
 
 
@@ -362,6 +366,9 @@ FERRY_UNAVAILABLE_NOTE = {
     "calendar-incomplete": ("The published ferry timetable this site was built from is "
                             "missing or has unreadable service-calendar data for a sailing "
                             "from here, so it cannot tell which sailings run today."),
+    "calendar-invalid": ("The ferry service calendar in the published timetable this site "
+                         "was built from could not be read, so it cannot tell which "
+                         "sailings run today."),
     "clock": "Auckland time zone data is missing on the server, so today's sailings cannot be checked.",
     "unknown-terminal": "Unknown ferry terminal.",
 }
@@ -406,6 +413,10 @@ def ferry_board(code: str, now: datetime, limit: int = 8) -> dict:
 
     if not AKL_EXACT:
         return unavailable("clock")
+    if g.get("calendar_problems"):
+        # Checked before the calendar keys: a structurally broken file is
+        # never "no calendar" nor a partial calendar (review t_8cd0d630).
+        return unavailable("calendar-invalid")
     sdates = g.get("service_dates")
     window = g.get("calendar_window")
     unknown = g.get("service_unknown")

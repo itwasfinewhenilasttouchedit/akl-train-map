@@ -97,6 +97,63 @@ def _gtfs_ymd(s):
         return None
 
 
+_CAL_COLUMNS = {
+    "calendar.txt": ("service_id",) + _CAL_DAYS + ("start_date", "end_date"),
+    "calendar_dates.txt": ("service_id", "date", "exception_type"),
+}
+
+
+def ferry_calendar_problems(calendar: list[dict] | None,
+                            calendar_dates: list[dict] | None) -> list[str]:
+    """Structural problems in a PRESENT calendar file that make its rows
+    unattributable, so no service's dates can be trusted (review t_8cd0d630
+    finding 1).
+
+    A row-level fault that still names its service (a bad date, an unknown
+    exception_type) only taints that one service -- ferry_service_dates()
+    handles it. These are different: a required column that is missing
+    (renamed header, short row), a blank service_id, or a row with MORE
+    fields than the header (columns shifted) mean the file cannot say WHICH
+    service a row belongs to. Skipping such rows would silently drop
+    exceptions -- a holiday removal or an added sailing -- from whichever
+    services they belonged to, and every board would still report "ok".
+    Measured on the real AT feed with only the calendar_dates.txt service_id
+    header renamed: four Downtown rows changed at 06:00 on 2 Dec 2026, with
+    two valid sailings missing and two non-running ones listed.
+
+    An ABSENT file (None) is not a problem here: GTFS allows either file
+    alone, and both-missing is handled by ferry_service_dates() as "no
+    calendar". An empty file (header only) is a valid empty calendar.
+    Rows are csv.DictReader dicts: a missing column reads as a missing key or
+    None, an extra field lands under the key None.
+    """
+    problems = []
+    for name, rows in (("calendar.txt", calendar), ("calendar_dates.txt", calendar_dates)):
+        if rows is None:
+            continue
+        need = _CAL_COLUMNS[name]
+        bad_rows, first = 0, None
+        for i, r in enumerate(rows):
+            why = None
+            if not isinstance(r, dict):
+                why = "row is not a record"
+            else:
+                missing = [k for k in need if not isinstance(r.get(k), str)]
+                if missing:
+                    why = "missing " + ", ".join(missing)
+                elif r.get(None):
+                    why = "more fields than the header"
+                elif not r["service_id"].strip():
+                    why = "blank service_id"
+            if why:
+                bad_rows += 1
+                if first is None:
+                    first = f"row {i + 2}: {why}"     # +2: 1-based, after the header
+        if bad_rows:
+            problems.append(f"{name}: {bad_rows} unattributable row(s); first {first}")
+    return problems
+
+
 def ferry_service_dates(service_ids: set[str], calendar: list[dict],
                         calendar_dates: list[dict], feed_info: dict | None = None
                         ) -> tuple[dict[str, list[str]], list[str] | None, list[str]]:
@@ -129,6 +186,9 @@ def ferry_service_dates(service_ids: set[str], calendar: list[dict],
     from datetime import date as _date, timedelta as _td
     ymd = _gtfs_ymd
 
+    if ferry_calendar_problems(calendar, calendar_dates):
+        # Unattributable rows could belong to any service: none is known.
+        return {}, None, sorted(service_ids)
     bad: set[str] = set()
     cal: dict[str, dict] = {}
     for c in calendar:
@@ -359,6 +419,17 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
            "routes": route_meta, "trips": trips_rt, "shapes": shapes,
            "rep_shape": rep, "stop_ids": pier_code}
     if calendar is not None or calendar_dates is not None:
+        problems = ferry_calendar_problems(calendar, calendar_dates)
+        if problems:
+            # A PRESENT calendar file whose rows cannot be attributed to a
+            # service (review t_8cd0d630 finding 1). No service_dates /
+            # calendar_window are baked, and `calendar_problems` tells the
+            # board to say the calendar is unreadable -- never a board
+            # built from whichever rows happened to parse.
+            for p in problems:
+                print(f"FERRY CALENDAR INVALID: {p}", file=sys.stderr)
+            out["calendar_problems"] = problems
+            return out
         # Every trip's service, INCLUDING a blank one: a trip with no
         # service_id has no calendar evidence and must be reported as
         # unverifiable, not silently treated as never running.

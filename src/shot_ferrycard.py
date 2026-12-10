@@ -281,7 +281,8 @@ def run(br, device, skin):
     bad = [w for w in ("→", "next stop", "arrives", "arrived", "km/h", "pier",
                        "late", "early", "on time", "?", "Ferry route",
                        "undefined", "null", "NaN") if w in t]
-    check(bool(c) and t.startswith("Somewhere Lone") and "live position" in t
+    check(bool(c) and t.startswith("Somewhere Lone") and "fix time unknown" in t
+          and "live position" not in t
           and not bad, f"{tag}: sparse card omits absent lines (bad {bad})")
 
     # ---- card: HTML-ish names

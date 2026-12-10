@@ -1003,8 +1003,8 @@ def _ferry_departure_html(departures: list[dict] | None, board: dict | None = No
 
 
 TERMINAL_FOOTER = ("Sailing times on this page are scheduled times from Auckland Transport&rsquo;s "
-                   "published timetable; &ldquo;live vessel&rdquo; means a vessel is reporting its "
-                   "position for that sailing. Ferries can run early, late or not at all &mdash; "
+                   "published timetable; &ldquo;live vessel&rdquo; means a vessel is reporting a "
+                   "recent, timestamped position for that sailing. Ferries can run early, late or not at all &mdash; "
                    "the <a href=\"/\">live map</a> shows where they actually are.")
 
 
