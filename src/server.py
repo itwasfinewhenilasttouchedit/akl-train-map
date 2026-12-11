@@ -1813,7 +1813,7 @@ def _station_codes(station: str) -> list[str]:
             if journey._base(s.get("name") or "") == station]
 
 
-def _mark_cancelled(deps: list[dict]) -> int:
+def _mark_cancelled(deps: list[dict], checked: bool | None = None) -> int:
     """Flag departures AT has CANCELED or part-cancelled. Returns the count.
 
     Only matters on the TIMETABLE fallback path: AT's own live board already
@@ -1824,7 +1824,15 @@ def _mark_cancelled(deps: list[dict]) -> int:
 
     Matched on `trip_id`, which `board.to_departures()` and
     `journey.departures_at()` both attach.
+
+    Applied ONLY from a current snapshot (_cancellations_checked): a stale or
+    day-old list would print a definitive "cancelled by AT" on a trip id that
+    repeats every service day (review t_e1046cd2 finding 3). Every surface
+    then says the cancellation data could not be checked instead. Where both
+    the cancellation and the row carry a service date, they must match.
     """
+    if not (_cancellations_checked() if checked is None else checked):
+        return 0
     cancels = (STATE.get("data") or {}).get("cancellations") or {}
     if not cancels:
         return 0
@@ -1833,6 +1841,9 @@ def _mark_cancelled(deps: list[dict]) -> int:
         c = cancels.get(str(d.get("trip_id") or ""))
         if not c:
             continue
+        sd, rd = str(c.get("start_date") or ""), str(d.get("service_date") or "").replace("-", "")
+        if sd and rd and sd != rd:
+            continue          # same trip id, a different day's service
         if c.get("cancelled"):
             d["cancelled"] = True
             n += 1
@@ -1893,22 +1904,31 @@ def _departure_board(station: str, limit: int, rider_risk: bool) -> JSONResponse
         # Belt and braces: AT's live board is supposed to drop cancellations
         # already, so this should be 0. Applied anyway because "supposed to"
         # is not a guarantee, and a cancelled row is worse than a missing one.
-        _mark_cancelled(deps)
+        checked = _cancellations_checked()
+        _mark_cancelled(deps, checked)
         return JSONResponse({"station": station, "departures": deps,
                              "source": "at-live",
+                             "cancellations_checked": checked,
                              "warming": not STATE.get("fetched")})
 
     # No live board. That is either "nothing is running" (correct at 23:40) or
     # "we could not reach AT" — never conflate the two.
+    now = journey.akl_now()
     try:
-        deps = journey.departures_at(station, datetime.now(feedback.NZ), limit)
+        deps = journey.departures_at(station, now, limit)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=404)
     annotate(deps)
-    ncanc = _mark_cancelled(deps)
+    checked = _cancellations_checked()
+    ncanc = _mark_cancelled(deps, checked)
+    # `cancellations_checked` false: AT's cancellation list is missing or out
+    # of date, so no row is marked cancelled and any row may be (the map and
+    # station page say so; review t_e1046cd2 finding 3).
     return JSONResponse({"station": station, "departures": deps,
                          "source": "timetable", "live_error": err,
                          "cancelled_shown": ncanc,
+                         "cancellations_checked": checked,
+                         "as_of": now.isoformat(),
                          "warming": not STATE.get("fetched")})
 
 
@@ -1918,13 +1938,72 @@ async def api_ferry_terminals() -> dict:
     return {"terminals": journey.ferry_terminals()}
 
 
-def _mark_ferry_live(deps: list[dict]) -> None:
-    """Mark a scheduled sailing only when its exact GTFS trip has a live vessel."""
-    ferries = (STATE.get("data") or {}).get("ferries") or []
-    live_trip_ids = {str(f.get("trip_id")) for f in ferries if f.get("trip_id")}
+# How old a vessel position may be (snapshot age + the fix's own age at poll
+# time) and still mark a sailing "live vessel". Same limit live.py uses to
+# drop an old fix from the map at poll time.
+FERRY_LIVE_FRESH_S = live.MAX_FIX_AGE_S
+
+
+def _ferry_live_snapshot() -> tuple[str, dict[str, dict]]:
+    """("current" | "stale" | "unavailable", {trip_id: vessel}) from STATE.
+
+    Only fixes that are current NOW count: the snapshot must not be flagged
+    stale, must be recent, and each vessel's fix must still be within
+    FERRY_LIVE_FRESH_S once the snapshot's own age is added (review
+    t_e1046cd2 finding 3: a day-old snapshot used to mark today's sailing
+    live because GTFS trip ids repeat every service day)."""
+    d = STATE.get("data")
+    if not isinstance(d, dict) or "ferries" not in d:
+        return "unavailable", {}
+    try:
+        snap_age = time.time() - int(d.get("ts") or 0)
+    except (TypeError, ValueError):
+        return "stale", {}
+    if d.get("stale") or snap_age > FERRY_LIVE_FRESH_S or snap_age < -60:
+        return "stale", {}
+    fresh: dict[str, dict] = {}
+    for f in d.get("ferries") or []:
+        tid = f.get("trip_id")
+        if not tid:
+            continue
+        fix = f.get("fix_age_s")
+        # The fix's OWN age must be known (review t_8cd0d630 finding 2). A
+        # fresh snapshot does not prove a fix inside it is fresh: a vessel
+        # position with no vehicle timestamp (live.ferry_positions gives
+        # fix_age_s=None) could be any age, so it never marks a sailing
+        # live. A small negative age (fix clock slightly ahead of ours) is
+        # tolerated, a large one is not a trustworthy observation time.
+        if (not isinstance(fix, (int, float)) or isinstance(fix, bool)
+                or not math.isfinite(fix) or fix < -60
+                or snap_age + fix > FERRY_LIVE_FRESH_S):
+            continue
+        fresh[str(tid)] = f
+    return "current", fresh
+
+
+def _mark_ferry_live(deps: list[dict]) -> str:
+    """Mark a scheduled sailing only when one of its trip ids has a CURRENT
+    live vessel fix (on that row's service date, where the feed says which).
+    Returns the vessel-position status ("current"/"stale"/"unavailable") so
+    every surface can say when positions are out of date.
+
+    Every id on a row is a trip journey.ferry_board() verified runs on that
+    service date, so whichever one the vessel reports is a real sailing."""
+    status, vessels = _ferry_live_snapshot()
     for dep in deps:
-        if str(dep.get("trip_id") or "") in live_trip_ids:
+        ids = [str(x) for x in (dep.get("trip_ids") or [])] or [str(dep.get("trip_id") or "")]
+        want_day = str(dep.get("service_date") or "").replace("-", "")
+        for i in ids:
+            v = vessels.get(i)
+            if not v:
+                continue
+            sd = str(v.get("start_date") or "")
+            if sd and want_day and sd != want_day:
+                continue      # same trip id, another day's sailing
             dep["live"] = True
+            dep["trip_id"] = i     # the variant the vessel is actually on
+            break
+    return status
 
 
 def _ferry_terminal_code(terminal: str) -> str | None:
@@ -1955,12 +2034,24 @@ async def api_ferry_departures(terminal: str, limit: int = 8) -> JSONResponse:
         return JSONResponse({"error": f"unknown ferry terminal: {terminal}"},
                             status_code=404)
     try:
-        deps = journey.ferry_departures_at(code, datetime.now(feedback.NZ), limit)
+        b = journey.ferry_board(code, journey.akl_now(), limit)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=404)
-    _mark_ferry_live(deps)
+    deps = b["departures"]
+    vessels = _mark_ferry_live(deps)
+    # `schedule_status` is the board's own verdict: "unavailable" means the
+    # baked calendar cannot confirm which sailings run (no rows are sent),
+    # never "nothing is running". The map renders `schedule_note` then.
+    # `vessel_positions` "stale": live positions are out of date, so no row
+    # is marked live (it is NOT evidence that no vessel is running).
     return JSONResponse({"terminal": terminal, "departures": deps,
                          "source": "timetable",
+                         "schedule_status": b["status"],
+                         "schedule_reason": b["reason"],
+                         "schedule_note": b["note"],
+                         "service_dates": b["service_dates"],
+                         "as_of": b["now"],
+                         "vessel_positions": vessels,
                          "live_error": "no live board for ferry terminals"})
 
 
@@ -1994,7 +2085,7 @@ async def api_nearest(lat: float, lon: float) -> dict:
 async def api_journey(origin: str, dest: str, limit: int = 4) -> JSONResponse:
     """Direct departures origin -> dest, annotated with pee risk."""
     try:
-        res = journey.plan(origin, dest, datetime.now(feedback.NZ), limit=limit)
+        res = journey.plan(origin, dest, journey.akl_now(), limit=limit)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     journey.attach_risk(res["departures"],
@@ -2104,19 +2195,63 @@ async def robots_txt() -> Response:
 # same no-cache shell policy: a cached page claiming a train is clean while the
 # live map warns is worse than no page at all.
 
-async def _station_departures(name: str) -> tuple[list[dict], str]:
-    """Use the same AT board/timetable fallback as /api/departures."""
+async def _station_departures(name: str, checked: bool | None = None) -> tuple[list[dict], str]:
+    """Use the same AT board/timetable fallback as /api/departures.
+
+    Cancellations are flagged the same way /api/departures flags them, so a
+    timetable-fallback page cannot list a train AT has already cancelled as
+    if it were running -- and only from a current snapshot (`checked`).
+    """
     try:
         codes = _station_codes(name)
         mv, _err = board.movements(codes) if codes else ([], "unknown station")
     except Exception:
         mv = []
     if mv:
-        return board.to_departures(mv, list(live.GEO.get("trips") or {}), live.GEO, 6), "at-live"
+        deps = board.to_departures(mv, list(live.GEO.get("trips") or {}), live.GEO, 6)
+        _mark_cancelled(deps, checked)
+        return deps, "at-live"
     try:
-        return journey.departures_at(name, datetime.now(feedback.NZ), 6), "timetable"
+        deps = journey.departures_at(name, journey.akl_now(), 6)
     except Exception:
         return [], "timetable"
+    _mark_cancelled(deps, checked)
+    return deps, "timetable"
+
+
+# How old the live snapshot's cancellation list may be before the timetable
+# fallback stops saying "cancellations are marked". The poller refreshes it
+# every few seconds when healthy.
+CANCELLATIONS_FRESH_S = 300
+
+
+def _cancellations_checked() -> bool:
+    """True when STATE holds a current, non-stale cancellation list.
+
+    Without one, the timetable fallback cannot know whether a listed train is
+    cancelled, and the station page says so instead of implying the list was
+    checked (review t_35579c71)."""
+    d = STATE.get("data")
+    if not isinstance(d, dict) or "cancellations" not in d or d.get("stale"):
+        return False
+    try:
+        return time.time() - int(d.get("ts") or 0) <= CANCELLATIONS_FRESH_S
+    except (TypeError, ValueError):
+        return False
+
+
+# A crawlable page must not hang on a side channel: alerts get a short budget
+# and the page says "could not be loaded" rather than waiting. The read is
+# the same cached path as /api/alerts (akl-feed snapshot in production, else
+# alerts.fetch()'s 300 s cache shared with the archive loop) -- no new poller.
+STATION_ALERTS_TIMEOUT_S = 2.0
+
+
+async def _station_alerts() -> dict | None:
+    try:
+        return await asyncio.wait_for(api_alerts(), STATION_ALERTS_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - alerts must never break a station page
+        return None
 
 
 @app.get("/station/{slug}")
@@ -2131,9 +2266,12 @@ async def station_page(slug: str) -> Response:
     if not st:
         return Response("Unknown station.", status_code=404,
                         media_type="text/plain")
-    deps, dep_source = await _station_departures(st["name"])
+    checked = _cancellations_checked()
+    deps, dep_source = await _station_departures(st["name"], checked)
     body = pages.station_page(st, feedback.summary(_live_trips()), _consist_map(),
-                              departures=deps, departure_source=dep_source)
+                              departures=deps, departure_source=dep_source,
+                              alerts=await _station_alerts(),
+                              cancellations_checked=checked)
     headers = {"Cache-Control": "max-age=60, must-revalidate"}
     return Response(body, media_type="text/html; charset=utf-8",
                     headers=headers)
@@ -2146,11 +2284,14 @@ async def terminal_page(slug: str) -> Response:
         return Response("Unknown ferry terminal.", status_code=404,
                         media_type="text/plain")
     try:
-        deps = journey.ferry_departures_at(t["code"], datetime.now(feedback.NZ), 6)
+        board_ = journey.ferry_board(t["code"], journey.akl_now(), 6)
     except ValueError:
-        deps = []
-    _mark_ferry_live(deps)
-    body = pages.terminal_page(t, departures=deps)
+        board_ = {"status": "unavailable", "reason": "unknown-terminal",
+                  "note": journey.FERRY_UNAVAILABLE_NOTE["unknown-terminal"],
+                  "now": journey.akl_now().isoformat(), "departures": []}
+    vessels = _mark_ferry_live(board_["departures"])
+    body = pages.terminal_page(t, departures=board_["departures"], board=board_,
+                               vessel_positions=vessels)
     headers = {"Cache-Control": "max-age=60, must-revalidate"}
     return Response(body, media_type="text/html; charset=utf-8",
                     headers=headers)

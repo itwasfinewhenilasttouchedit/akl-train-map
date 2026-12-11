@@ -38,9 +38,34 @@ from __future__ import annotations
 
 import re
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 LOG = logging.getLogger("akl.journey")
+
+
+def _akl_tz():
+    """Auckland civil time, daylight saving included.
+
+    GTFS service days and the ferry board's "which date is it" decision are
+    Auckland dates, and NZ is UTC+12 in winter: the fixed UTC+13 used by
+    live.NZ/feedback.NZ puts 23:30 on a June Friday into Saturday (review
+    t_35579c71). The tzdata pip package (requirements.txt) backs this up in
+    an image without system zoneinfo; AKL_EXACT says whether it loaded.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("Pacific/Auckland"), True
+    except Exception:  # noqa: BLE001
+        LOG.warning("Pacific/Auckland zone data missing; using fixed UTC+13")
+        return timezone(timedelta(hours=13)), False
+
+
+AKL, AKL_EXACT = _akl_tz()
+
+
+def akl_now() -> datetime:
+    """The current Auckland civil time, as an aware datetime."""
+    return datetime.now(AKL)
 
 # Imported lazily in _geo() so this module can be imported by tests without
 # paying for live.py's 12 MB geometry load.
@@ -280,6 +305,17 @@ def _ferry_geo() -> dict:
         _FG = {"terminals": live.FERRY_GEO.get("terminals", {}),
                "stops": live.FERRY_GEO.get("stops", {}),
                "trips": live.FERRY_GEO.get("trips", {})}
+        # Only present in a build with calendar data (build_static
+        # .ferry_service_dates). Absent = the board cannot verify a date.
+        if "service_dates" in live.FERRY_GEO:
+            _FG["service_dates"] = live.FERRY_GEO.get("service_dates") or {}
+            _FG["calendar_window"] = live.FERRY_GEO.get("calendar_window")
+            if "service_unknown" in live.FERRY_GEO:
+                _FG["service_unknown"] = live.FERRY_GEO.get("service_unknown") or []
+        # A present but structurally unreadable calendar file (build_static
+        # .ferry_calendar_problems): the board must say so, never guess.
+        if live.FERRY_GEO.get("calendar_problems"):
+            _FG["calendar_problems"] = list(live.FERRY_GEO["calendar_problems"])
     return _FG
 
 
@@ -302,49 +338,179 @@ def ferry_terminal_by_code(code: str) -> dict | None:
             "piers": t.get("piers") or [code]}
 
 
-def ferry_departures_at(code: str, now: datetime, limit: int = 8) -> list[dict]:
-    """Next scheduled sailings from one ferry terminal, both directions.
+def service_day_origin(day) -> datetime:
+    """The instant GTFS times on service date `day` count from.
 
-    Built from the baked ferry timetable, same shape as departures_at() above
-    but without a trip_ids/dests dedupe pass: unlike rail, a ferry trip is not
-    split across weekday/weekend GTFS calendar variants that collide on one
-    board row, so there is nothing here to collapse.
+    GTFS defines a stop time as seconds after "noon minus 12h" of the service
+    day, in the agency's zone -- which is midnight except on a daylight-saving
+    change day, when it is 23:00 or 01:00. Using it puts 24:30 on Thursday's
+    service at 00:30 Friday, and keeps every time right across DST changes.
+    """
+    noon = datetime(day.year, day.month, day.day, 12, 0, tzinfo=AKL)
+    # Arithmetic in UTC: Python adds timedeltas to an aware datetime on the
+    # WALL clock (and subtracts same-zone datetimes the same way), which is
+    # an hour out across a daylight-saving change.
+    return noon.astimezone(timezone.utc) - timedelta(hours=12)
+
+
+# The board looks this far ahead (unchanged from the original board).
+FERRY_WINDOW_S = 7200
+# A sailing that left within the last minute is still shown (unchanged).
+FERRY_GRACE_S = 60
+
+FERRY_UNAVAILABLE_NOTE = {
+    "no-calendar": ("This build of the site has no service calendar for ferries, so it "
+                    "cannot tell which sailings run today."),
+    "outside-calendar": ("The published ferry timetable this site was built from does not "
+                         "cover today, so it cannot tell which sailings run."),
+    "calendar-incomplete": ("The published ferry timetable this site was built from is "
+                            "missing or has unreadable service-calendar data for a sailing "
+                            "from here, so it cannot tell which sailings run today."),
+    "calendar-invalid": ("The ferry service calendar in the published timetable this site "
+                         "was built from could not be read, so it cannot tell which "
+                         "sailings run today."),
+    "clock": "Auckland time zone data is missing on the server, so today's sailings cannot be checked.",
+    "unknown-terminal": "Unknown ferry terminal.",
+}
+
+
+def ferry_board(code: str, now: datetime, limit: int = 8) -> dict:
+    """Next scheduled sailings from one ferry terminal, with a verdict.
+
+    Returns {"status": "ok" | "unavailable", "reason", "note", "now",
+    "service_dates", "departures"}. Rows come ONLY from trips whose GTFS
+    service runs on that service date (calendar.txt + calendar_dates.txt,
+    baked exactly by build_static.ferry_service_dates), at calls where boarding
+    is allowed (not the trip's last call, not pickup_type 1 / drop-off only).
+    A loop that calls here twice gives two rows. Yesterday's service day is
+    included, so a 24:30 trip still shows at 00:10 the next morning.
+
+    When any service date the window needs is outside the baked calendar, or
+    the build has no calendar at all, status is "unavailable" and departures
+    is EMPTY: an unverified sailing is never presented as today's schedule
+    (review t_35579c71). Likewise when a sailing from here in the window
+    belongs to a service whose calendar is missing or malformed
+    ("calendar-incomplete", review t_e1046cd2): a broken calendar never reads
+    as "nothing scheduled". Every consumer (HTML page, JSON API, map) gets the
+    same verdict from this one function.
+
+    `now` is converted to Auckland time; a naive `now` is taken as Auckland
+    wall-clock time.
     """
     g = _ferry_geo()
     term = g["terminals"].get(code)
     if not term:
         raise ValueError(f"unknown ferry terminal: {code}")
+    now = now.replace(tzinfo=AKL) if now.tzinfo is None else now.astimezone(AKL)
+    today = now.date()
+    res = {"status": "ok", "reason": None, "note": None, "now": now.isoformat(),
+           "service_dates": [], "departures": []}
+
+    def unavailable(reason: str) -> dict:
+        res.update(status="unavailable", reason=reason,
+                   note=FERRY_UNAVAILABLE_NOTE[reason], departures=[])
+        return res
+
+    if not AKL_EXACT:
+        return unavailable("clock")
+    if g.get("calendar_problems"):
+        # Checked before the calendar keys: a structurally broken file is
+        # never "no calendar" nor a partial calendar (review t_8cd0d630).
+        return unavailable("calendar-invalid")
+    sdates = g.get("service_dates")
+    window = g.get("calendar_window")
+    unknown = g.get("service_unknown")
+    if sdates is None or not window or unknown is None:
+        return unavailable("no-calendar")
+    unknown = set(unknown)
+    now_u = now.astimezone(timezone.utc)      # all arithmetic on the UTC timeline
+    trips = g["trips"]
+    all_s = [c[1] for tr in trips.values() for c in (tr.get("calls") or [])]
+    min_s, max_s = min(all_s, default=0), max(all_s, default=0)
+    # Service days the window needs, as the UNION of two rules:
+    #  - absolute overlap: every day whose span [origin + min_s, origin + max_s]
+    #    overlaps [now - grace, now + window] on the UTC timeline. On a
+    #    spring-forward eve the next service day's 00:15 is 23:15 the previous
+    #    civil day, inside a window that never reaches midnight (review
+    #    t_e1046cd2 finding 2), so the civil date alone loses it;
+    #  - every civil date the window touches: outside the baked feed even the
+    #    set of trips is unknown, so such a date must be covered by the
+    #    calendar before "nothing scheduled" can be said about it.
+    lo_u = now_u - timedelta(seconds=FERRY_GRACE_S)
+    hi_u = now_u + timedelta(seconds=FERRY_WINDOW_S)
+    back = max(0, max_s // 86400) + 1
+    need = {today, hi_u.astimezone(AKL).date()}
+    for k in range(-back, 3):
+        d = today + timedelta(days=k)
+        o = service_day_origin(d)
+        if o + timedelta(seconds=min_s) <= hi_u and o + timedelta(seconds=max_s) >= lo_u:
+            need.add(d)
+    days = sorted(need)
+    res["service_dates"] = [d.isoformat() for d in days]
+    lo, hi = window[0], window[1]
+    if any(not (lo <= d.isoformat() <= hi) for d in days):
+        return unavailable("outside-calendar")
+
     piers = set(term.get("piers") or [code])
-    secs = _secs_now(now)
-    out: list[dict] = []
-    for tid, tr in g["trips"].items():
-        calls = tr.get("calls") or []
-        for i, (pier_code, t) in enumerate(calls):
-            if pier_code not in piers:
+    running = {d: {s for s, ds in sdates.items() if d.isoformat() in ds} for d in days}
+    out: list[tuple[datetime, dict]] = []
+    for d in days:
+        origin = service_day_origin(d)
+        live_services = running[d]
+        for tid, tr in trips.items():
+            svc = tr.get("service") or ""
+            unverified = svc in unknown
+            if svc not in live_services and not unverified:
                 continue
-            # The last call of a trip is an arrival, not a departure.
-            if i >= len(calls) - 1:
-                break
-            # Too early: a looping trip can call at this terminal again
-            # later, so skip this call without abandoning the trip. Too far
-            # in the future: calls only get later from here, so stop looking.
-            if t < secs - 60:
-                continue
-            if t > secs + 7200:
-                break
-            out.append({
-                "trip_id": tid,
-                "dep": _fmt(t),
-                "dep_s": t,
-                "mins_away": max(0, round((t - secs) / 60)),
-                "route": tr.get("route"),
-                "dest": tr.get("dest") or g["stops"].get(calls[-1][0], {}).get("name", ""),
-                "pier": g["stops"].get(pier_code, {}).get("name", ""),
-                "stop_code": pier_code,
-            })
-            break
-    out.sort(key=lambda d: d["dep_s"])
-    return out[:max(1, min(limit, 12))]
+            calls = tr.get("calls") or []
+            nopick = set(tr.get("nopick") or [])
+            for i, (pier_code, t) in enumerate(calls[:-1]):   # last call = arrival
+                if pier_code not in piers or i in nopick:
+                    continue
+                at_u = origin + timedelta(seconds=t)
+                delta = (at_u - now_u).total_seconds()
+                if delta < -FERRY_GRACE_S or delta > FERRY_WINDOW_S:
+                    continue
+                if unverified:
+                    # A sailing from here in this window whose calendar is
+                    # missing or malformed: whether it runs is unknown, so
+                    # neither listing it nor leaving it out is honest.
+                    return unavailable("calendar-incomplete")
+                at = at_u.astimezone(AKL)
+                out.append((at_u, {
+                    "trip_id": tid,
+                    "trip_ids": [tid],
+                    "dep": at.strftime("%H:%M"),
+                    "dep_s": t,
+                    "service_date": d.isoformat(),
+                    "departs_at": at.isoformat(),
+                    "mins_away": max(0, round(delta / 60)),
+                    "route": tr.get("route"),
+                    "dest": tr.get("dest") or g["stops"].get(calls[-1][0], {}).get("name", ""),
+                    "pier": g["stops"].get(pier_code, {}).get("name", ""),
+                    "stop_code": pier_code,
+                }))
+    out.sort(key=lambda x: (x[0], x[1]["route"] or "", x[1]["stop_code"], x[1]["trip_id"]))
+    # One row per sailing: two RUNNING trips of the same route leaving the same
+    # pier at the same instant for the same destination are one boat listed
+    # twice in GTFS. Only verified-running ids are ever merged, so whichever
+    # one a live vessel reports, it is a real trip for today.
+    seen: dict[tuple, dict] = {}
+    uniq: list[dict] = []
+    for at_u, r in out:
+        k = (at_u, r["route"], r["stop_code"], r["dest"])
+        if k in seen:
+            seen[k]["trip_ids"].append(r["trip_id"])
+            continue
+        seen[k] = r
+        uniq.append(r)
+    res["departures"] = uniq[:max(1, min(limit, 12))]
+    return res
+
+
+def ferry_departures_at(code: str, now: datetime, limit: int = 8) -> list[dict]:
+    """The rows of ferry_board(); empty when the board is unavailable."""
+    return ferry_board(code, now, limit)["departures"]
 
 
 def attach_risk(dep_list: list[dict], trains: list[dict], units: dict,

@@ -682,6 +682,12 @@ def ferry_positions(entities: list[dict], now: float | None = None,
             row["occupancy"] = int(occ)
         if tid:
             row.update(ferry_trip_progress(tid, updates.get(tid), lat, lon, now))
+        # The GTFS service date the vessel says it is running, when AT sends
+        # one: lets the terminal board match a vessel to the right day's
+        # sailing (trip ids repeat every service day).
+        sd = str(trip.get("start_date") or "").strip()
+        if len(sd) == 8 and sd.isdigit():
+            row["start_date"] = sd
         out.append(row)
     return sorted(out, key=lambda f: (f["route"], f["vessel"]))
 

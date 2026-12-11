@@ -160,6 +160,9 @@ jobs:
           python src/test_seo.py
           python src/test_timetables.py
           python src/test_station_page.py
+          # Terminal sailing summaries, station delays/alerts/cancellations,
+          # rider-report + CRL copy, and the ferry board's service-day filter.
+          python src/test_discovery_pages.py
           # Guards the access log. It handles client IP addresses and runs on
           # every request, so the gates that matter are: a bad log path must
           # degrade to disabled rather than 500 the site, and a user agent

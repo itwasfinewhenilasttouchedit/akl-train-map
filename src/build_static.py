@@ -81,9 +81,398 @@ def ferry_sanity_check(terminals: dict, ferry_routes: dict) -> list[str]:
     return problems
 
 
+_CAL_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday",
+             "saturday", "sunday")
+
+
+def _gtfs_ymd(s):
+    """Strict GTFS YYYYMMDD -> date, else None (never a guessed date)."""
+    from datetime import date as _date
+    s = (s or "").strip() if isinstance(s, str) else ""
+    if not re.fullmatch(r"\d{8}", s):
+        return None
+    try:
+        return _date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    except ValueError:
+        return None
+
+
+_CAL_COLUMNS = {
+    "calendar.txt": ("service_id",) + _CAL_DAYS + ("start_date", "end_date"),
+    "calendar_dates.txt": ("service_id", "date", "exception_type"),
+}
+
+
+class GtfsTable(list):
+    """One GTFS file's rows (csv.DictReader-shaped dicts) PLUS its header
+    exactly as written, duplicates and all, and any read error.
+
+    csv.DictReader throws the header away: a duplicated column silently
+    keeps the LAST value under one key, and a header-only file is just []
+    whatever its header said. Neither can be validated from the dicts alone
+    (review t_27f4e5d5), so calendar files are read through this instead.
+    `header` is None only when the file has no header line at all, or could
+    not be read (`error` says why)."""
+
+    def __init__(self, rows=(), header=None, error=None, lines=None,
+                 terminated=True):
+        super().__init__(rows)
+        self.header = header
+        self.error = error
+        self.lines = lines or []          # physical line of each row, for messages
+        # False when the file's last record has no line ending: together
+        # with a malformed last record that is what a truncated file looks
+        # like (ferry_calendar_problems).
+        self.terminated = terminated
+
+
+# Characters no GTFS calendar / calendar_dates / feed_info value can contain.
+# After a strict parse, any of them inside a field means the CSV framing is
+# broken: a stray quote that a later quote "closed" swallows every physical
+# record in between into one field (line breaks inside the value), and a
+# quote inside an unquoted field is accepted literally by every csv dialect.
+_CSV_FRAMING_CHARS = ("\r", "\n", '"', "\x00")
+
+
+def read_gtfs_table(text) -> GtfsTable:
+    """Parse one GTFS CSV text stream into a GtfsTable, STRICTLY.
+
+    Rows are built exactly as csv.DictReader builds them (restkey None for
+    extra fields, None for missing ones, blank lines skipped, last value wins
+    for a duplicated name), so every existing consumer sees the same dicts;
+    the header is kept alongside for validation.
+
+    The CSV grammar is enforced, not repaired (review t_40b2cbdf). Python's
+    default csv reader is permissive: an UNCLOSED quote silently consumes
+    every following physical record into one field and returns a table
+    with no error -- on the real AT feed one inserted quote dropped the
+    exceptions of other services and changed 522 ferry boards still marked
+    "ok". So:
+
+      * strict=True: an unclosed quote at end of data, or text after a
+        closing quote ('"1"x'), is a csv.Error;
+      * any header name or value containing a line break, a quote or NUL
+        is a framing error (a stray quote "closed" by a later stray quote,
+        or a literal quote inside an unquoted field) -- no calendar value
+        can legitimately contain one;
+      * undecodable bytes, and a damaged zip member (CRC / truncated
+        deflate stream), are read errors.
+
+    Any of these comes back as an EMPTY table with `error` set -- never as
+    a partial table that looks complete. Quoted fields that follow the
+    grammar ('"X","20270908","2"') are fine."""
+    import zlib
+    try:
+        data = text.read()
+        terminated = data.endswith(("\n", "\r")) or not data.strip("\r\n")
+        reader = csv.reader(io.StringIO(data, newline=""), strict=True)
+        header = next(reader, None)
+        rows, lines = [], []
+        for raw in reader:
+            if not raw:
+                continue
+            d = dict(zip(header, raw))
+            if len(raw) > len(header):
+                d[None] = raw[len(header):]
+            elif len(raw) < len(header):
+                for k in header[len(raw):]:
+                    d.setdefault(k, None)
+            rows.append(d)
+            lines.append(reader.line_num)
+            bad = [c for c in _CSV_FRAMING_CHARS if any(c in v for v in raw)]
+            if bad:
+                raise csv.Error(f"record ending on line {reader.line_num}: a field contains "
+                                f"{', '.join(repr(c) for c in bad)} (broken quoting "
+                                "swallows the records around it)")
+        bad = [c for c in _CSV_FRAMING_CHARS if any(c in v for v in (header or ()))]
+        if bad:
+            raise csv.Error(f"header contains {', '.join(repr(c) for c in bad)} "
+                            "(broken quoting)")
+    except (csv.Error, UnicodeError, ValueError, EOFError, OSError,
+            zipfile.BadZipFile, zlib.error) as exc:
+        return GtfsTable(error=f"{type(exc).__name__}: {exc}")
+    return GtfsTable(rows, header=header, lines=lines, terminated=terminated)
+
+
+def zip_table_reader(z: zipfile.ZipFile):
+    """table(name) -> GtfsTable for one file in the GTFS zip; KeyError when
+    the zip has no such file (as zipfile itself raises)."""
+    def table(name):
+        with z.open(name) as f:
+            return read_gtfs_table(io.TextIOWrapper(f, "utf-8-sig", newline=""))
+    return table
+
+
+def _cal_row_values_ok(name: str, r: dict) -> bool:
+    """Every typed field of one calendar row parses (GTFS value formats)."""
+    if name == "calendar_dates.txt":
+        return bool(_gtfs_ymd(r.get("date"))) and \
+            (r.get("exception_type") or "").strip() in ("1", "2")
+    s0, s1 = _gtfs_ymd(r.get("start_date")), _gtfs_ymd(r.get("end_date"))
+    return bool(s0 and s1 and s0 <= s1) and \
+        all((r.get(d) or "").strip() in ("0", "1") for d in _CAL_DAYS)
+
+
+def ferry_calendar_problems(calendar: list[dict] | None,
+                            calendar_dates: list[dict] | None,
+                            service_ids: set[str] | None = None) -> list[str]:
+    """Problems in a PRESENT calendar file that make it untrustworthy as a
+    whole, so no service's dates can be trusted (reviews t_8cd0d630 finding
+    1 and t_27f4e5d5). Any problem -> every ferry board says
+    unavailable / "calendar-invalid"; nothing is built from the rows that
+    happened to parse.
+
+    Checked per file, in order:
+
+    1. Readability: undecodable bytes, a damaged zip member, or ANY breach
+       of the CSV grammar under a strict parse -- an unclosed quote, text
+       after a closing quote, a line break / quote / NUL inside a field
+       (GtfsTable.error, see read_gtfs_table). A framing error can swallow
+       the records of OTHER services, so it invalidates the whole file,
+       never just the service it happens to name (review t_40b2cbdf).
+    2. Header (when the header is known, i.e. a GtfsTable): no header line
+       at all; any column name that appears more than once (csv.DictReader
+       would silently keep the LAST value -- with a second exception_type
+       column, removals became additions on 520 real windows still marked
+       "ok"); any required column missing. Checked even when the file has
+       no records: a header-only file is a valid empty calendar ONLY if its
+       header is valid (a broken header-only export dropped every exception
+       on 627 real windows still marked "ok").
+    3. Rows that cannot be attributed to a service: a required field
+       missing (short row, renamed column), a row with MORE fields than the
+       header (columns shifted), a blank service_id, or a service_id with
+       surrounding whitespace (it would silently match no trip).
+    4. With `service_ids` (the ferry services being baked): a row of some
+       OTHER service whose dates/flags/exception_type do not parse. Its
+       service_id cannot be trusted either -- that is what a header whose
+       columns are in the wrong order looks like (service_id holding dates)
+       -- so its exception may really belong to a ferry service. A
+       malformed row that DOES name a ferry service only taints that one
+       service (ferry_service_dates -> service_unknown). Without
+       `service_ids` (the timetable build), values are not checked here.
+    5. Truncation: a GtfsTable whose last record has no line ending AND
+       does not parse as a calendar row (cut mid-record) -- whatever
+       followed it is lost, so the whole file is untrustworthy.
+
+    Header names are matched exactly, as GTFS defines them: " service_id"
+    or "Service_ID" is a missing column, not a near miss. Extra unknown
+    columns (named once) are allowed, as GTFS allows them.
+
+    An ABSENT file (None) is not a problem here: GTFS allows either file
+    alone, and both-missing is handled by ferry_service_dates() as "no
+    calendar". A file with a valid header and no records is a valid empty
+    calendar. Plain lists of dicts (no header known) get checks 3-4 only.
+    """
+    problems = []
+    for name, rows in (("calendar.txt", calendar), ("calendar_dates.txt", calendar_dates)):
+        if rows is None:
+            continue
+        need = _CAL_COLUMNS[name]
+        if getattr(rows, "error", None):
+            problems.append(f"{name}: could not be read ({rows.error})")
+            continue
+        if isinstance(rows, GtfsTable):
+            header = rows.header
+            if not header:
+                problems.append(f"{name}: no header row")
+                continue
+            counts = Counter(header)
+            dup = [k for k in counts if counts[k] > 1]
+            missing = [k for k in need if k not in counts]
+            if dup or missing:
+                why = []
+                if dup:
+                    why.append("duplicate column(s) " + ", ".join(repr(k) for k in dup))
+                if missing:
+                    why.append("missing required column(s) " + ", ".join(missing))
+                problems.append(f"{name}: invalid header: " + "; ".join(why))
+                continue
+        lines = getattr(rows, "lines", None) or []
+        bad_rows, first = 0, None
+        for i, r in enumerate(rows):
+            why = None
+            if not isinstance(r, dict):
+                why = "row is not a record"
+            else:
+                missing = [k for k in need if not isinstance(r.get(k), str)]
+                sid = r.get("service_id")
+                if missing:
+                    why = "missing " + ", ".join(missing)
+                elif r.get(None):
+                    why = "more fields than the header"
+                elif not sid.strip():
+                    why = "blank service_id"
+                elif sid != sid.strip():
+                    why = "service_id has surrounding whitespace"
+                elif service_ids is not None and sid not in service_ids \
+                        and not _cal_row_values_ok(name, r):
+                    why = "malformed values in a row of no ferry service (columns out of order?)"
+            if why:
+                bad_rows += 1
+                if first is None:
+                    # Physical line when known, else 1-based after the header.
+                    first = f"row {lines[i] if i < len(lines) else i + 2}: {why}"
+        if bad_rows:
+            problems.append(f"{name}: {bad_rows} unattributable row(s); first {first}")
+        elif isinstance(rows, GtfsTable) and rows and not rows.terminated \
+                and not _cal_row_values_ok(name, rows[-1]):
+            # A malformed LAST record with no line ending is what a file
+            # cut short looks like (review t_40b2cbdf): records after it
+            # are lost, whichever service they belonged to, so this is not
+            # a fault of the one service it names.
+            problems.append(f"{name}: last record is malformed and unterminated "
+                            "(file truncated?)")
+    return problems
+
+
+def ferry_service_dates(service_ids: set[str], calendar: list[dict],
+                        calendar_dates: list[dict], feed_info: dict | None = None
+                        ) -> tuple[dict[str, list[str]], list[str] | None, list[str]]:
+    """Exact running dates per ferry service_id, the window they cover, and
+    the service_ids whose calendar could NOT be verified.
+
+    Straight GTFS semantics: calendar.txt weekday flags between start_date and
+    end_date, then calendar_dates.txt exception_type 1 adds / 2 removes that
+    date. Returns ({service_id: [ISO dates]}, [first ISO, last ISO], unknown)
+    where the window is feed_info's feed_start/end_date when present, else the
+    span of the calendar rows. Outside the window nothing is known, and the
+    board says so instead of guessing (journey.ferry_board).
+
+    `unknown` (review t_e1046cd2 finding 1): a service with NO row in either
+    file, or with a malformed row (bad date, weekday flag not 0/1, unknown
+    exception_type, conflicting duplicates), or with removals but no base
+    calendar.txt row, has no evidence either way. It
+    is never given an empty date list -- that would read as "does not run",
+    i.e. a missing or broken calendar would masquerade as no service. The
+    board reports such a sailing as unverifiable instead. When NO service has
+    evidence (both files missing/empty), there is no window at all and the
+    board says the build has no calendar, even if feed_info has dates.
+    A calendar_dates-only feed (valid GTFS) is fully supported.
+
+    WHY this is baked rather than derived from timetables.json: the timetable
+    grids are per-route SUMMARIES (a modal week plus named exceptions, some of
+    them "other"), not per-trip calendars, so they cannot decide whether one
+    particular trip runs on one particular date (review t_35579c71).
+    """
+    from datetime import date as _date, timedelta as _td
+    ymd = _gtfs_ymd
+
+    if ferry_calendar_problems(calendar, calendar_dates, set(service_ids)):
+        # Unattributable rows could belong to any service: none is known.
+        return {}, None, sorted(service_ids)
+    bad: set[str] = set()
+    cal: dict[str, dict] = {}
+    for c in calendar:
+        sid = c.get("service_id")
+        if sid not in service_ids:
+            continue
+        s0, s1 = ymd(c.get("start_date")), ymd(c.get("end_date"))
+        flags = [(c.get(d) or "").strip() if isinstance(c.get(d), str) else None
+                 for d in _CAL_DAYS]
+        if (not s0 or not s1 or s1 < s0 or any(f not in ("0", "1") for f in flags)
+                or sid in cal):
+            bad.add(sid)          # malformed, or two rows for one service
+            continue
+        cal[sid] = c
+    exc: dict[str, dict[_date, str]] = defaultdict(dict)
+    for r in calendar_dates:
+        sid = r.get("service_id")
+        if sid not in service_ids:
+            continue
+        d = ymd(r.get("date"))
+        e = (r.get("exception_type") or "").strip() if isinstance(r.get("exception_type"), str) else ""
+        if not d or e not in ("1", "2") or exc[sid].get(d, e) != e:
+            bad.add(sid)
+            continue
+        exc[sid][d] = e
+    known = {sid for sid in service_ids if (sid in cal or exc.get(sid)) and sid not in bad}
+    # A removal (exception_type 2) only means something against a base
+    # calendar.txt row. A service with removals but no calendar row has lost
+    # its base calendar (calendar.txt missing or its row dropped), so its
+    # normal days are unknown -- NOT "runs only on its added dates".
+    known -= {sid for sid in known if sid not in cal and "2" in exc.get(sid, {}).values()}
+    unknown = sorted(set(service_ids) - known)
+    if not known:
+        return {}, None, unknown
+    info = feed_info or {}
+    lo = ymd(info.get("feed_start_date"))
+    hi = ymd(info.get("feed_end_date"))
+    spans = [ymd(cal[s].get("start_date")) for s in known if s in cal] + \
+        [d for s in known for d in exc.get(s, {})]
+    ends = [ymd(cal[s].get("end_date")) for s in known if s in cal] + \
+        [d for s in known for d in exc.get(s, {})]
+    if not (lo and hi):
+        lo = min((d for d in spans if d), default=None)
+        hi = max((d for d in ends if d), default=None)
+    if not lo or not hi or hi < lo:
+        return {}, None, unknown
+    days = _CAL_DAYS
+    out: dict[str, list[str]] = {}
+    for sid in sorted(known):
+        c = cal.get(sid) or {}
+        s0, s1 = ymd(c.get("start_date", "")), ymd(c.get("end_date", ""))
+        run = []
+        d = lo
+        while d <= hi:
+            e = exc.get(sid, {}).get(d)
+            if e == "1":
+                on = True
+            elif e == "2":
+                on = False
+            else:
+                on = bool(s0 and s1 and s0 <= d <= s1
+                          and (c.get(days[d.weekday()]) or "").strip() == "1")
+            if on:
+                run.append(d.isoformat())
+            d += _td(days=1)
+        out[sid] = run
+    return out, [lo.isoformat(), hi.isoformat()], unknown
+
+
+def read_ferry_calendar(rows) -> tuple[list[dict] | None, list[dict] | None, dict]:
+    """(calendar rows, calendar_dates rows, feed_info row) for the ferry bake.
+
+    `rows(name)` returns one GTFS file's rows -- a GtfsTable (main() passes
+    zip_table_reader, so the header survives for validation: review
+    t_27f4e5d5) or any iterable of dicts -- and raises KeyError when the zip
+    has no such file. A MISSING calendar file comes back as None, not []
+    (review t_e1046cd2 finding 1), so build_ferry_geo can tell "no calendar
+    evidence" from "a calendar that says no service"."""
+    def read(name):
+        try:
+            r = rows(name)
+            return r if isinstance(r, GtfsTable) else list(r)
+        except KeyError:
+            return None
+    info = read("feed_info.txt")
+    return read("calendar.txt"), read("calendar_dates.txt"), (info[0] if info else {})
+
+
+def bake_ferry_geo(z, rows, routes: dict, ferry_trips: list[dict], stops_all: dict,
+                   shapes_rows) -> dict:
+    """main()'s ferry bake from the GTFS zip `z` (anything with zipfile's
+    open(name)). Calendar files are read through zip_table_reader so their
+    header survives to be validated (review t_27f4e5d5); everything else
+    through `rows`, as before."""
+    cal, cal_dates, info = read_ferry_calendar(zip_table_reader(z))
+    return build_ferry_geo(routes, ferry_trips, rows("stop_times.txt"), stops_all,
+                           shapes_rows, calendar=cal, calendar_dates=cal_dates,
+                           feed_info=info)
+
+
 def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
-                    stops_all: dict, shapes_rows) -> dict:
+                    stops_all: dict, shapes_rows, calendar: list[dict] | None = None,
+                    calendar_dates: list[dict] | None = None,
+                    feed_info: dict | None = None) -> dict:
     """Ferry terminals, piers, per-trip schedules and route shapes.
+
+    Each trip also carries its GTFS `service` id and `nopick` (indices into
+    `calls` where stop_times.pickup_type is 1: drop-off only, nobody may board
+    there). With `calendar`/`calendar_dates`, the payload carries
+    `service_dates` and `calendar_window` (see ferry_service_dates), which the
+    departure board needs to list only sailings that actually run that day.
+    Without them those keys are absent and the board reports itself
+    unavailable rather than guess.
 
     `ferry_trips` is trips.txt rows already filtered to ferry route_ids.
     `stop_times_rows` and `shapes_rows` are the FULL stop_times.txt/shapes.txt
@@ -107,6 +496,7 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
     trip_route = {t["trip_id"]: t["route_id"] for t in ferry_trips}
     trip_dir = {t["trip_id"]: t.get("direction_id", "0") for t in ferry_trips}
     trip_shape = {t["trip_id"]: t.get("shape_id") or "" for t in ferry_trips}
+    trip_service = {t["trip_id"]: t.get("service_id") or "" for t in ferry_trips}
 
     def hms(s: str) -> int | None:
         try:
@@ -115,7 +505,7 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
         except Exception:
             return None
 
-    trip_times: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
+    trip_times: dict[str, list[tuple[int, str, int, str]]] = defaultdict(list)
     pier_ids: set[str] = set()
     for st in stop_times_rows:
         tid = st["trip_id"]
@@ -124,7 +514,8 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
         pier_ids.add(st["stop_id"])
         t = hms(st.get("departure_time") or st.get("arrival_time") or "")
         if t is not None:
-            trip_times[tid].append((int(st["stop_sequence"]), st["stop_id"], t))
+            trip_times[tid].append((int(st["stop_sequence"]), st["stop_id"], t,
+                                    (st.get("pickup_type") or "").strip()))
 
     pier_code: dict[str, str] = {}      # stop_id -> stop_code
     terminals: dict[str, dict] = {}
@@ -158,8 +549,8 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
 
     trips_rt: dict[str, dict] = {}
     for tid in ferry_trip_ids:
-        seq = sorted(trip_times.get(tid, []))
-        calls = [[pier_code[sid], secs] for _, sid, secs in seq if sid in pier_code]
+        seq = [x for x in sorted(trip_times.get(tid, [])) if x[1] in pier_code]
+        calls = [[pier_code[sid], secs] for _, sid, secs, _p in seq]
         if not calls:
             continue
         rid = trip_route.get(tid, "")
@@ -171,7 +562,11 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
             "shape": trip_shape.get(tid) or "",
             "dest": stops.get(calls[-1][0], {}).get("name") or "",
             "calls": calls,
+            "service": trip_service.get(tid, ""),
         }
+        nopick = [i for i, x in enumerate(seq) if x[3] == "1"]
+        if nopick:
+            trips_rt[tid]["nopick"] = nopick
 
     ferry_shape_ids = {sh for sh in trip_shape.values() if sh}
     pts: dict[str, list[tuple[int, float, float]]] = defaultdict(list)
@@ -206,9 +601,37 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
     # the pier stop_code ("9702") that `stops`/`trips` are keyed by, so a
     # ferry trip update can be placed on its trip (live.index_ferry_updates).
     # Same role as rail's top-level `stop_ids`. Server copy only.
-    return {"terminals": terminals, "stops": stops, "parent_code": parent_code,
-            "routes": route_meta, "trips": trips_rt, "shapes": shapes,
-            "rep_shape": rep, "stop_ids": pier_code}
+    out = {"terminals": terminals, "stops": stops, "parent_code": parent_code,
+           "routes": route_meta, "trips": trips_rt, "shapes": shapes,
+           "rep_shape": rep, "stop_ids": pier_code}
+    if calendar is not None or calendar_dates is not None:
+        problems = ferry_calendar_problems(
+            calendar, calendar_dates, {tr.get("service") or "" for tr in trips_rt.values()})
+        if problems:
+            # A PRESENT calendar file whose rows cannot be attributed to a
+            # service (review t_8cd0d630 finding 1). No service_dates /
+            # calendar_window are baked, and `calendar_problems` tells the
+            # board to say the calendar is unreadable -- never a board
+            # built from whichever rows happened to parse.
+            for p in problems:
+                print(f"FERRY CALENDAR INVALID: {p}", file=sys.stderr)
+            out["calendar_problems"] = problems
+            return out
+        # Every trip's service, INCLUDING a blank one: a trip with no
+        # service_id has no calendar evidence and must be reported as
+        # unverifiable, not silently treated as never running.
+        sdates, window, unknown = ferry_service_dates(
+            {tr.get("service") or "" for tr in trips_rt.values()},
+            calendar or [], calendar_dates or [], feed_info)
+        if window:
+            out["service_dates"] = sdates
+            out["calendar_window"] = window
+            # Always present alongside the window: its presence marks a bake
+            # that tracks unverifiable services (journey.ferry_board refuses
+            # a calendar without it, e.g. a last-good file from an older
+            # build that gave such services an empty, "never runs", list).
+            out["service_unknown"] = unknown
+    return out
 
 
 def sanity_check(route_meta: dict, web_stops: dict) -> list[str]:
@@ -347,14 +770,20 @@ def write_timetables(z: zipfile.ZipFile, rows, routes: dict) -> None:
         info = next(iter(rows("feed_info.txt")), {})
     except KeyError:
         info = {}
+    # Calendars through zip_table_reader so their headers can be validated:
+    # a duplicated / missing column or a broken header-only file would
+    # otherwise reshape every timetable grid from the wrong service dates
+    # (review t_27f4e5d5). Such a feed keeps the last good timetables.
+    table = zip_table_reader(z)
     try:
-        cal_dates = list(rows("calendar_dates.txt"))
+        cal_dates = table("calendar_dates.txt")
     except KeyError:
         cal_dates = []
     try:
-        calendar = list(rows("calendar.txt"))
+        calendar = table("calendar.txt")
     except KeyError:
         calendar = []
+    cal_problems = ferry_calendar_problems(calendar, cal_dates)
     rids = {rid for rid, r in routes.items() if r.get("route_type") in ("2", "4")}
     trips = [t for t in rows("trips.txt") if t["route_id"] in rids]
     stops_all = {s["stop_id"]: s for s in rows("stops.txt")}
@@ -376,6 +805,7 @@ def write_timetables(z: zipfile.ZipFile, rows, routes: dict) -> None:
         import traceback
         traceback.print_exc()
         tt, problems = {}, [f"timetable build crashed: {type(exc).__name__}: {exc}"]
+    problems = [f"calendar invalid: {p}" for p in cal_problems] + problems
     if problems:
         for p in problems:
             print(f"TIMETABLE SANITY FAIL: {p}", file=sys.stderr)
@@ -551,8 +981,14 @@ def main() -> None:
     # depend on that exact shape. This block feeds journey.py's ferry
     # departures board instead, same relationship rail's trips_rt has to
     # journey.departures_at().
-    ferry_geo = build_ferry_geo(routes, ferry_trips, rows("stop_times.txt"),
-                               stops_all, rows("shapes.txt"))
+    # A MISSING file is None, not []: build_ferry_geo must be able to tell
+    # "no calendar evidence" from "a calendar that says no service"
+    # (review t_e1046cd2 finding 1). Both missing -> no calendar keys baked
+    # -> every board says "no calendar", never "nothing scheduled".
+    # Read through zip_table_reader, not rows(): the calendar header must
+    # survive to be validated (duplicate / missing columns, header-only
+    # files -- review t_27f4e5d5).
+    ferry_geo = bake_ferry_geo(z, rows, routes, ferry_trips, stops_all, rows("shapes.txt"))
     ferry_problems = ferry_sanity_check(ferry_geo["terminals"], ferry_geo["routes"])
     if ferry_problems:
         ferry_version = feed_version(z) or "unknown"
