@@ -8,6 +8,7 @@ timetable + geometry; page tests use the real baked output (CI builds it with
 build_static.py first) but assert relationships, not specific times.
 """
 import asyncio
+import io
 import json
 import os
 import re
@@ -1896,6 +1897,287 @@ class TestReviewT27f4e5d5(unittest.TestCase):
             with self.subTest(mode):
                 z, _cd = self._real_variant(p, mode)
                 self.assertFalse(run(z), mode)
+
+
+class TestReviewT40b2cbdf(unittest.TestCase):
+    """Review t_40b2cbdf of PR #51 at 0dacda7: the calendar reader used
+    Python's PERMISSIVE csv grammar. One inserted opening quote before a
+    ferry row's exception_type consumed every following physical record
+    into that one field: the other services' exceptions vanished, only the
+    named service was flagged, 522 real ferry boards changed while still
+    "ok", and timetables.json was rebuilt from the damaged file without
+    touching last-good. The class here is CSV GRAMMAR / FRAMING (quoting,
+    truncation, stray bytes), on calendar.txt and calendar_dates.txt, as
+    real file bytes through the production reader; every case must make
+    the whole file invalid. The valid controls pass on both heads."""
+
+    INFO = TestReReviewE1046cd2.INFO
+    setUp = TestReReviewE1046cd2.setUp
+    tearDown = TestReReviewE1046cd2.tearDown
+    at = TestReReviewE1046cd2.at
+    agent_ctx = TestReReviewE1046cd2.agent_ctx
+    _real_zip = TestReviewT8cd0d630._real_zip
+    SPEC = TestReviewT8cd0d630.SPEC
+    _zip = TestReviewT27f4e5d5._zip
+    _boards = TestReviewT27f4e5d5._boards
+    CD_HEAD = TestReviewT27f4e5d5.CD_HEAD
+    REM = TestReviewT27f4e5d5.REM
+    CAL_HEAD = TestReviewT27f4e5d5.CAL_HEAD
+    CAL = TestReviewT27f4e5d5.CAL
+    WED = TestReviewT27f4e5d5.WED
+
+    H = b"service_id,date,exception_type\r\n"
+    CH = b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\r\n"
+
+    def grammar_cases(self):
+        """{name: zip} -- CSV grammar faults. G and X are the ferry
+        services; X's 8 Sep removal is what a lost record would drop."""
+        H, CH = self.H, self.CH
+        cd = {
+            # The review's case: the quote opens on a ferry row and consumes
+            # the following records (here: X's removal) into one field.
+            "unclosed quote before exception_type swallows later records (review case)":
+                H + b'G,20270915,"1\r\nX,20270908,2\r\nBUS,20270910,1\r\n',
+            "unclosed quote on the last record (end of data inside quotes)":
+                H + b'X,20270908,"2\r\n',
+            "unclosed quote opening the service_id":
+                H + b'"X,20270908,2\r\nG,20270915,1\r\n',
+            "stray quote pair spanning records (strict-parse clean)":
+                H + b'G,20270915,"1\r\nX,20270908,2\r\nBUS,20270910,2"\r\n',
+            "text after a closing quote":
+                H + b'X,20270908,"2"x\r\n',
+            "literal quote inside an unquoted field":
+                H + b'X,20270908,2"\r\n',
+            "quoted value with an embedded line break":
+                H + b'X,"20270908\r\n",2\r\n',
+            "quoted value with an embedded bare CR":
+                H + b'X,"2027\r0908",2\r\n',
+            "NUL byte in a field":
+                H + b'X,20270908,2\x00\r\n',
+            "doubled quote inside a quoted field":
+                H + b'X,"2027""0908",2\r\n',
+            "header with an unclosed quote":
+                b'service_id,date,"exception_type\r\nX,20270908,2\r\n',
+            "quote inside a header name":
+                b'service_id,date,exception_type"\r\nX,20270908,2\r\n',
+            "truncated after the last comma (unterminated ferry record)":
+                H + b'G,20270915,1\r\nX,20270908,',
+            "truncated inside the date":
+                H + b'G,20270915,1\r\nX,202709',
+            "truncated inside an opened quote":
+                H + b'G,20270915,1\r\nX,20270908,"',
+            "truncated inside the exception_type of a ferry row":
+                H + b'X,20270908,2\r\nG,20270915,',
+        }
+        cal = {
+            "calendar.txt unclosed quote swallows the next service":
+                CH + b'G,1,1,1,1,1,1,1,20270901,"20271031\r\nX,1,1,1,1,1,1,1,20270901,20271031\r\n',
+            "calendar.txt stray quote pair spanning records":
+                CH + b'G,1,1,1,1,1,1,1,20270901,"20271031\r\nX,1,1,1,1,1,1,1,20270901,20271031"\r\n',
+            "calendar.txt literal quote in a weekday flag":
+                CH + b'G,1,1,1,1,1,1,1,20270901,20271031\r\nX,1,1,"1,1,1,1,1,20270901,20271031\r\n',
+            "calendar.txt truncated after the last comma":
+                CH + b'G,1,1,1,1,1,1,1,20270901,20271031\r\nX,1,1,1,1,1,1,1,20270901,',
+            "calendar.txt truncated inside end_date":
+                CH + b'G,1,1,1,1,1,1,1,20270901,20271031\r\nX,1,1,1,1,1,1,1,20270901,2027',
+        }
+        return {**{n: self._zip(cd=b) for n, b in cd.items()},
+                **{n: self._zip(cal=b) for n, b in cal.items()}}
+
+    # ---------------------------------------------------------- i1
+    def test_i1_csv_grammar_faults_invalidate_the_whole_calendar(self):
+        """Every grammar fault -> EVERY board unavailable/calendar-invalid,
+        no rows, nothing baked -- never one service flagged while records
+        of other services were silently consumed."""
+        for name, z in self.grammar_cases().items():
+            with self.subTest(name):
+                geo = _main_ferry_bake(z)
+                self.assertTrue(geo.get("calendar_problems"), name)
+                self.assertNotIn("service_dates", geo, name)
+                self.assertNotIn("calendar_window", geo, name)
+                for key, b in self._boards(geo).items():
+                    self.assertEqual((b["status"], b["reason"], b["departures"]),
+                                     ("unavailable", "calendar-invalid", []), (name, key))
+
+    def test_i1_damaged_zip_member_is_unreadable_not_partial(self):
+        """A calendar member whose bytes fail the zip CRC (a damaged or
+        truncated download) is unreadable -> calendar-invalid, and the
+        build does not crash."""
+        import zipfile
+        src = self._zip()
+        names = ["agency.txt", "routes.txt", "trips.txt", "stops.txt", "stop_times.txt",
+                 "calendar.txt", "calendar_dates.txt", "feed_info.txt"]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as out:
+            for n in names:
+                try:
+                    with src.open(n) as f:
+                        out.writestr(n, f.read())
+                except KeyError:
+                    pass
+        raw = bytearray(buf.getvalue())
+        good = bytes(raw)
+        at = raw.find(b"X,20270908,2")
+        self.assertGreater(at, 0)
+        raw[at + 2] = ord("3")                     # same length, CRC now wrong
+        z = zipfile.ZipFile(io.BytesIO(bytes(raw)))
+        geo = _main_ferry_bake(z)
+        self.assertTrue(geo.get("calendar_problems"))
+        for key, b in self._boards(geo).items():
+            self.assertEqual((b["status"], b["reason"], b["departures"]),
+                             ("unavailable", "calendar-invalid", []), key)
+        # The intact zip bytes bake normally.
+        geo = _main_ferry_bake(zipfile.ZipFile(io.BytesIO(good)))
+        self.assertNotIn("calendar_problems", geo)
+
+    def test_i1_valid_csv_grammar_shapes_stay_exact(self):
+        """Controls: grammar GTFS allows -- quoted fields (also a quoted
+        comma in a non-ferry service_id), an unterminated but complete last
+        record, LF endings with quotes, an empty quoted extra column -- still
+        give exact "ok" boards, including genuine no-service windows."""
+        H, CH = self.H, self.CH
+        cal_ok = CH + b"G,1,1,1,1,1,1,1,20270901,20271031\r\nX,1,1,1,1,1,1,1,20270901,20271031"
+        cases = {
+            "complete last record without a line ending": self._zip(cd=H + b"X,20270908,2"),
+            "every field quoted, quoted comma in a non-ferry service_id":
+                self._zip(cd=b'"service_id","date","exception_type"\r\n"X","20270908","2"\r\n'
+                             b'"BUS,1","20270908","1"\r\n'),
+            "LF endings with quoted fields":
+                self._zip(cd=b'service_id,date,exception_type\n"X",20270908,"2"\n'),
+            "empty quoted extra column":
+                self._zip(cd=b'service_id,date,exception_type,note\r\nX,20270908,2,""\r\n'),
+            "calendar.txt complete last record without a line ending": self._zip(cal=cal_ok),
+        }
+        for name, z in cases.items():
+            with self.subTest(name):
+                geo = _main_ferry_bake(z)
+                self.assertNotIn("calendar_problems", geo, name)
+                journey._FG = _fg(geo)
+                b = journey.ferry_board("A", datetime(2027, 9, 7, 9, 30, tzinfo=AKL))   # Tue
+                self.assertEqual((b["status"], [r["trip_id"] for r in b["departures"]]),
+                                 ("ok", ["TX"]), name)
+                b = journey.ferry_board("A", self.WED)                                  # removal kept
+                self.assertEqual((b["status"], b["departures"]), ("ok", []), name)
+                b = journey.ferry_board("A", datetime(2027, 9, 8, 3, 0, tzinfo=AKL))
+                self.assertEqual((b["status"], b["departures"]), ("ok", []), name)
+
+    # ---------------------------------------------------------- i2
+    def _real_variants(self, p):
+        """The review's exact one-byte corruption of the real feed, plus the
+        same class in other shapes. Only calendar_dates.txt changes."""
+        import csv
+        import zipfile
+        z = zipfile.ZipFile(p)
+        raw = z.read("calendar_dates.txt")
+        ferry = {t["service"] for t in _main_ferry_bake(_OverlayZip(z))["trips"].values()}
+        lines = raw.splitlines(keepends=True)
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+        si, ei = rows[0].index("service_id"), rows[0].index("exception_type")
+        self.assertEqual((ei, len(lines)), (len(rows[0]) - 1, len(rows)))
+        i = next(i for i, r in enumerate(rows) if i and r[si] in ferry)
+        j = next(j for j in range(len(rows) - 1, i, -1) if rows[j][si] not in ferry)
+        left, flag = lines[i].rsplit(b",", 1)
+        self.assertIn(flag.strip(), (b"1", b"2"))
+        self.assertNotIn(b'"', raw)
+
+        def put(*edits):
+            ls = list(lines)
+            for k, new in edits:
+                ls[k] = new
+            return b"".join(ls)
+        opened = left + b',"' + flag
+        body_j = lines[j].rstrip(b"\r\n")
+        out = {
+            # Review t_40b2cbdf: insert one '"' before exception_type.
+            "unclosed-quote": put((i, opened)),
+            # Closed again by a stray quote at the end of a later line, so a
+            # strict parse alone accepts it; the swallowed records end up as
+            # line breaks inside one field.
+            "quote-pair": put((i, opened), (j, body_j + b'"' + lines[j][len(body_j):])),
+            # Cut short right after that ferry row's last comma.
+            "truncated": b"".join(lines[:i]) + left + b",",
+        }
+        return z, out, i
+
+    def test_i2_real_feed_broken_quoting_fails_closed_everywhere_and_keeps_last_good(self):
+        """Real AT GTFS: the review's unclosed quote (0dacda7: 522 boards
+        changed, still "ok"; timetables rebuilt with no fallback) and the
+        same class as a quote pair and a truncation. Every terminal and
+        surface says unavailable / calendar-invalid with no rows, and
+        timetables keep the validated last-good copy byte-for-byte (or are
+        omitted when there is none)."""
+        import build_static
+        import csv
+        p = self._real_zip()
+        term = next(t for t in pages.ferry_terminals() if t["name"] == "Ferry Terminal - Downtown")
+        page = "/terminal/" + pages.terminal_slug(term["name"])
+        when = datetime(2026, 12, 2, 6, tzinfo=AKL)
+        oracle = _RawOracle(_zip_rows(p))
+        if not (oracle.f0 <= when.date() <= oracle.f1):
+            self.skipTest("review date outside this feed")
+        self.assertTrue(oracle.board(term["code"], when), "raw feed has sailings then")
+        agent_api, ctx = self.agent_ctx()
+        z, variants, _i = self._real_variants(p)
+
+        def timetables(zz, lastgood):
+            out = tempfile.mkdtemp()
+
+            def rows(name):
+                with zz.open(name) as f:
+                    yield from csv.DictReader(io.TextIOWrapper(f, "utf-8-sig"))
+            routes = {r["route_id"]: r for r in rows("routes.txt")}
+            with patch.object(build_static, "OUT", __import__("pathlib").Path(out)), \
+                    patch.dict(os.environ, {"GEO_LASTGOOD_DIR": lastgood}):
+                build_static.write_timetables(zz, rows, routes)
+            tt, fb = (os.path.join(out, n) for n in ("timetables.json", "timetables_fallback.json"))
+            res: list = [None, None]
+            if os.path.exists(tt):
+                with open(tt, "rb") as f:
+                    res[0] = f.read()
+            if os.path.exists(fb):
+                with open(fb) as f:
+                    res[1] = json.load(f)
+            return tuple(res)
+        good_tt, good_fb = timetables(_OverlayZip(z), tempfile.mkdtemp())
+        self.assertTrue(good_tt)
+        self.assertIsNone(good_fb)
+        lastgood = tempfile.mkdtemp()
+        # A last-good copy distinguishable from a fresh build of the variant.
+        lg = json.loads(good_tt)
+        lg["_lastgood_marker"] = True
+        with open(os.path.join(lastgood, "timetables.json"), "w") as f:
+            json.dump(lg, f)
+        with open(os.path.join(lastgood, "timetables.json"), "rb") as f:
+            lg_bytes = f.read()
+        for mode, data in variants.items():
+            with self.subTest(mode):
+                zz = _OverlayZip(z, {"calendar_dates.txt": data})
+                geo = _main_ferry_bake(zz)
+                self.assertTrue(geo.get("calendar_problems"), mode)
+                self.assertNotIn("service_dates", geo, mode)
+                journey._FG = _fg(geo)
+                with self.at(when):
+                    api = self.c.get("/api/ferry/departures", params={"terminal": term["code"]}).json()
+                    html_ = _section(self.c.get(page).text)
+                    _code, ag = asyncio.run(agent_api.ferry_departures(ctx, term["code"], 8))
+                self.assertEqual((api["schedule_status"], api["schedule_reason"], api["departures"]),
+                                 ("unavailable", "calendar-invalid", []), mode)
+                self.assertEqual((ag["data"]["schedule_status"], ag["data"]["departures"]),
+                                 ("unavailable", []), mode)
+                self.assertIn("no sailing times are shown", html_)
+                self.assertNotRegex(visible(html_), r"\b\d\d:\d\d\b")
+                for code in sorted(geo["terminals"]):
+                    for h in (6, 12, 18):
+                        b = journey.ferry_board(code, when.replace(hour=h))
+                        self.assertEqual((b["status"], b["reason"], b["departures"]),
+                                         ("unavailable", "calendar-invalid", []), (mode, code, h))
+                # Timetables: no cache -> omitted; validated cache -> kept exactly.
+                tt, fb = timetables(zz, tempfile.mkdtemp())
+                self.assertEqual((tt, fb), (None, None), mode)
+                tt, fb = timetables(zz, lastgood)
+                self.assertEqual(tt, lg_bytes, mode)
+                self.assertTrue(fb and fb["fallback"], mode)
+                self.assertTrue(any("calendar invalid" in q for q in fb["problems"]), (mode, fb))
 
 
 class TestSitemapStable(unittest.TestCase):

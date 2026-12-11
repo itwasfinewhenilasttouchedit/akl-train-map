@@ -114,24 +114,58 @@ class GtfsTable(list):
     `header` is None only when the file has no header line at all, or could
     not be read (`error` says why)."""
 
-    def __init__(self, rows=(), header=None, error=None, lines=None):
+    def __init__(self, rows=(), header=None, error=None, lines=None,
+                 terminated=True):
         super().__init__(rows)
         self.header = header
         self.error = error
         self.lines = lines or []          # physical line of each row, for messages
+        # False when the file's last record has no line ending: together
+        # with a malformed last record that is what a truncated file looks
+        # like (ferry_calendar_problems).
+        self.terminated = terminated
+
+
+# Characters no GTFS calendar / calendar_dates / feed_info value can contain.
+# After a strict parse, any of them inside a field means the CSV framing is
+# broken: a stray quote that a later quote "closed" swallows every physical
+# record in between into one field (line breaks inside the value), and a
+# quote inside an unquoted field is accepted literally by every csv dialect.
+_CSV_FRAMING_CHARS = ("\r", "\n", '"', "\x00")
 
 
 def read_gtfs_table(text) -> GtfsTable:
-    """Parse one GTFS CSV text stream into a GtfsTable.
+    """Parse one GTFS CSV text stream into a GtfsTable, STRICTLY.
 
     Rows are built exactly as csv.DictReader builds them (restkey None for
     extra fields, None for missing ones, blank lines skipped, last value wins
     for a duplicated name), so every existing consumer sees the same dicts;
-    the header is kept alongside for validation. A file that cannot be
-    decoded or parsed comes back empty with `error` set -- never as a
-    partial table that looks complete."""
+    the header is kept alongside for validation.
+
+    The CSV grammar is enforced, not repaired (review t_40b2cbdf). Python's
+    default csv reader is permissive: an UNCLOSED quote silently consumes
+    every following physical record into one field and returns a table
+    with no error -- on the real AT feed one inserted quote dropped the
+    exceptions of other services and changed 522 ferry boards still marked
+    "ok". So:
+
+      * strict=True: an unclosed quote at end of data, or text after a
+        closing quote ('"1"x'), is a csv.Error;
+      * any header name or value containing a line break, a quote or NUL
+        is a framing error (a stray quote "closed" by a later stray quote,
+        or a literal quote inside an unquoted field) -- no calendar value
+        can legitimately contain one;
+      * undecodable bytes, and a damaged zip member (CRC / truncated
+        deflate stream), are read errors.
+
+    Any of these comes back as an EMPTY table with `error` set -- never as
+    a partial table that looks complete. Quoted fields that follow the
+    grammar ('"X","20270908","2"') are fine."""
+    import zlib
     try:
-        reader = csv.reader(text)
+        data = text.read()
+        terminated = data.endswith(("\n", "\r")) or not data.strip("\r\n")
+        reader = csv.reader(io.StringIO(data, newline=""), strict=True)
         header = next(reader, None)
         rows, lines = [], []
         for raw in reader:
@@ -145,9 +179,19 @@ def read_gtfs_table(text) -> GtfsTable:
                     d.setdefault(k, None)
             rows.append(d)
             lines.append(reader.line_num)
-    except (csv.Error, UnicodeDecodeError, ValueError) as exc:
+            bad = [c for c in _CSV_FRAMING_CHARS if any(c in v for v in raw)]
+            if bad:
+                raise csv.Error(f"record ending on line {reader.line_num}: a field contains "
+                                f"{', '.join(repr(c) for c in bad)} (broken quoting "
+                                "swallows the records around it)")
+        bad = [c for c in _CSV_FRAMING_CHARS if any(c in v for v in (header or ()))]
+        if bad:
+            raise csv.Error(f"header contains {', '.join(repr(c) for c in bad)} "
+                            "(broken quoting)")
+    except (csv.Error, UnicodeError, ValueError, EOFError, OSError,
+            zipfile.BadZipFile, zlib.error) as exc:
         return GtfsTable(error=f"{type(exc).__name__}: {exc}")
-    return GtfsTable(rows, header=header, lines=lines)
+    return GtfsTable(rows, header=header, lines=lines, terminated=terminated)
 
 
 def zip_table_reader(z: zipfile.ZipFile):
@@ -180,7 +224,12 @@ def ferry_calendar_problems(calendar: list[dict] | None,
 
     Checked per file, in order:
 
-    1. Readability: undecodable bytes or a CSV parse error (GtfsTable.error).
+    1. Readability: undecodable bytes, a damaged zip member, or ANY breach
+       of the CSV grammar under a strict parse -- an unclosed quote, text
+       after a closing quote, a line break / quote / NUL inside a field
+       (GtfsTable.error, see read_gtfs_table). A framing error can swallow
+       the records of OTHER services, so it invalidates the whole file,
+       never just the service it happens to name (review t_40b2cbdf).
     2. Header (when the header is known, i.e. a GtfsTable): no header line
        at all; any column name that appears more than once (csv.DictReader
        would silently keep the LAST value -- with a second exception_type
@@ -201,6 +250,9 @@ def ferry_calendar_problems(calendar: list[dict] | None,
        malformed row that DOES name a ferry service only taints that one
        service (ferry_service_dates -> service_unknown). Without
        `service_ids` (the timetable build), values are not checked here.
+    5. Truncation: a GtfsTable whose last record has no line ending AND
+       does not parse as a calendar row (cut mid-record) -- whatever
+       followed it is lost, so the whole file is untrustworthy.
 
     Header names are matched exactly, as GTFS defines them: " service_id"
     or "Service_ID" is a missing column, not a near miss. Extra unknown
@@ -262,6 +314,14 @@ def ferry_calendar_problems(calendar: list[dict] | None,
                     first = f"row {lines[i] if i < len(lines) else i + 2}: {why}"
         if bad_rows:
             problems.append(f"{name}: {bad_rows} unattributable row(s); first {first}")
+        elif isinstance(rows, GtfsTable) and rows and not rows.terminated \
+                and not _cal_row_values_ok(name, rows[-1]):
+            # A malformed LAST record with no line ending is what a file
+            # cut short looks like (review t_40b2cbdf): records after it
+            # are lost, whichever service they belonged to, so this is not
+            # a fault of the one service it names.
+            problems.append(f"{name}: last record is malformed and unterminated "
+                            "(file truncated?)")
     return problems
 
 
