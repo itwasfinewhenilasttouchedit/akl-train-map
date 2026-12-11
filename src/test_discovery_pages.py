@@ -1536,6 +1536,368 @@ class TestReviewT8cd0d630(unittest.TestCase):
         self.assertNotIn("'live position'", js)
 
 
+# ---------------------------------------------------------------- t_27f4e5d5
+def _csv_bytes(lines, eol="\r\n", bom=False):
+    """GTFS file bytes from a list of rows (lists of str), via csv.writer.
+    The default "\\r\\n" is csv.writer's own -- what the review's variant
+    script wrote."""
+    import csv
+    import io
+    b = io.StringIO()
+    csv.writer(b, lineterminator=eol).writerows(lines)
+    return (b"\xef\xbb\xbf" if bom else b"") + b.getvalue().encode()
+
+
+class _OverlayZip:
+    """A GTFS zip (anything with zipfile's `open(name)`) with some members
+    replaced by exact bytes or removed -- so the bake reads real FILE BYTES
+    through its own CSV reader, without rewriting a 100 MB stop_times.txt."""
+
+    def __init__(self, base=None, replace=None, drop=()):
+        import zipfile
+        self.base = zipfile.ZipFile(base) if isinstance(base, str) else base
+        self.replace, self.drop = dict(replace or {}), set(drop)
+
+    def open(self, name, mode="r"):
+        import io
+        if name in self.drop:
+            raise KeyError(name)
+        if name in self.replace:
+            return io.BytesIO(self.replace[name])
+        if self.base is None:
+            raise KeyError(name)
+        return self.base.open(name)
+
+
+def _main_ferry_bake(z, shapes=False):
+    """build_static.main()'s ferry bake over zip `z`, at whichever head is
+    under test: bake_ferry_geo() where it exists; otherwise 8f1570d's main()
+    body verbatim (csv.DictReader rows straight into read_ferry_calendar),
+    so the old head can be replayed."""
+    import csv
+    import io
+    import build_static
+
+    def rows(name):
+        with z.open(name) as f:
+            yield from csv.DictReader(io.TextIOWrapper(f, "utf-8-sig"))
+    routes = {r["route_id"]: r for r in rows("routes.txt")}
+    fr = {rid for rid, r in routes.items() if r["route_type"] == "4"}
+    trips = [t for t in rows("trips.txt") if t["route_id"] in fr]
+    stops_all = {s["stop_id"]: s for s in rows("stops.txt")}
+    shp = rows("shapes.txt") if shapes else []
+    if hasattr(build_static, "bake_ferry_geo"):
+        return build_static.bake_ferry_geo(z, rows, routes, trips, stops_all, shp)
+    cal, cd, info = build_static.read_ferry_calendar(rows)
+    return build_static.build_ferry_geo(routes, trips, rows("stop_times.txt"), stops_all, shp,
+                                        calendar=cal, calendar_dates=cd, feed_info=info)
+
+
+def _syn_zip(spec, calendar=None, calendar_dates=None, feed_info=None, **raw):
+    """_syn_files as a zip of CSV bytes; `raw` = {"calendar_dates.txt": bytes}
+    overrides one member with exact bytes (or None to drop it)."""
+    files = _syn_files(spec, calendar=calendar, calendar_dates=calendar_dates,
+                       feed_info=feed_info)
+    out = {}
+    for name, rows in files.items():
+        header = list(rows[0]) if rows else []
+        out[name] = _csv_bytes([header] + [[r[k] for k in header] for r in rows])
+    drop = set()
+    for k, v in raw.items():
+        name = k.replace("__", ".")
+        if v is None:
+            drop.add(name)
+        else:
+            out[name] = v
+    return _OverlayZip(None, out, drop)
+
+
+class TestReviewT27f4e5d5(unittest.TestCase):
+    """Review t_27f4e5d5 of PR #51 at 8f1570d: the calendar header was lost
+    before validation (rows went through csv.DictReader), so a DUPLICATED
+    exception_type column (last value wins: removals became additions) and
+    a header-only calendar_dates.txt with a BROKEN header (read as a valid
+    empty file) both produced wrong ferry boards marked "ok". Every test
+    here goes through the production byte-level reader on real CSV bytes
+    and fails on 8f1570d (see STATE.md); the valid controls pass on both."""
+
+    INFO = TestReReviewE1046cd2.INFO
+    setUp = TestReReviewE1046cd2.setUp
+    tearDown = TestReReviewE1046cd2.tearDown
+    at = TestReReviewE1046cd2.at
+    agent_ctx = TestReReviewE1046cd2.agent_ctx
+    _real_zip = TestReviewT8cd0d630._real_zip
+
+    # G runs daily; X runs daily except a calendar_dates REMOVAL on Wed
+    # 8 Sep 2027. Board A at 09:30 that Wednesday must be "ok" and EMPTY;
+    # a lost removal shows TX (10:00) -- a confidently wrong "ok" board.
+    SPEC = TestReviewT8cd0d630.SPEC
+    CD_HEAD = ["service_id", "date", "exception_type"]
+    REM = ["X", "20270908", "2"]
+    CAL_HEAD = ["service_id", "monday", "tuesday", "wednesday", "thursday", "friday",
+                "saturday", "sunday", "start_date", "end_date"]
+    CAL = [["G"] + ["1"] * 7 + ["20270901", "20271031"],
+           ["X"] + ["1"] * 7 + ["20270901", "20271031"]]
+    WED = datetime(2027, 9, 8, 9, 30, tzinfo=AKL)
+
+    def _zip(self, cd=None, cal=None, drop=()):
+        raw = {"calendar__txt": cal if cal is not None else _csv_bytes([self.CAL_HEAD] + self.CAL),
+               "calendar_dates__txt": cd if cd is not None
+               else _csv_bytes([self.CD_HEAD, self.REM])}
+        for n in drop:
+            raw[n.replace(".", "__")] = None
+        return _syn_zip(self.SPEC, feed_info=self.INFO, **raw)
+
+    def _boards(self, geo):
+        journey._FG = _fg(geo)
+        return {(code, h, m): journey.ferry_board(code, datetime(2027, 9, 8, h, m, tzinfo=AKL))
+                for code, h, m in (("A", 7, 30), ("A", 9, 30), ("B", 12, 0), ("A", 3, 0))}
+
+    # ---------------------------------------------------------- h1
+    def test_h1_malformed_calendar_headers_and_rows_fail_closed(self):
+        """A systematic matrix of header and row faults, each as real file
+        bytes. Every one must make EVERY board unavailable/calendar-invalid
+        with no rows -- including the windows a wrong calendar would not
+        even change (03:00): an untrustworthy file proves nothing."""
+        H, R = self.CD_HEAD, self.REM
+        cal_head_dup = self.CAL_HEAD + ["monday"]
+        cd_cases = {
+            # Header faults, with records.
+            "duplicate exception_type column (review case)":
+                _csv_bytes([H + ["exception_type"], R + ["1"]]),
+            "duplicate exception_type column, same values": _csv_bytes([H + ["exception_type"], R + ["2"]]),
+            "duplicate service_id column": _csv_bytes([H + ["service_id"], R + ["G"]]),
+            "duplicate date column": _csv_bytes([H + ["date"], R + ["20270909"]]),
+            "duplicate unknown column": _csv_bytes([H + ["note", "note"], R + ["a", "b"]]),
+            "required column renamed": _csv_bytes([["service_code", "date", "exception_type"], R]),
+            "required column absent": _csv_bytes([["service_id", "date"], R[:2]]),
+            "header name padded with a space": _csv_bytes([[" service_id", "date", "exception_type"], R]),
+            "header name in the wrong case": _csv_bytes([["Service_ID", "date", "exception_type"], R]),
+            "header columns out of order vs values": _csv_bytes([["date", "service_id", "exception_type"], R]),
+            # Header-only (no records): a valid empty file ONLY if the header is valid.
+            "header-only, required column renamed (review case)":
+                _csv_bytes([["service_code", "date", "exception_type"]]),
+            "header-only, required column absent": _csv_bytes([["service_id", "date"]]),
+            "header-only, duplicate column": _csv_bytes([H + ["date"]]),
+            "header-only, wrong case": _csv_bytes([["SERVICE_ID", "DATE", "EXCEPTION_TYPE"]]),
+            "zero-byte file (no header at all)": b"",
+            "blank lines only (no header at all)": b"\r\n\r\n",
+            # Unreadable bytes.
+            "not UTF-8": _csv_bytes([H]) + b"X,2027\xff0908,2\r\n",
+            # Row faults.
+            "short row": _csv_bytes([H, R[:2]]),
+            "long row": _csv_bytes([H, R + ["1"]]),
+            "trailing comma on a row": _csv_bytes([H]) + b"X,20270908,2,\r\n",
+            "blank service_id": _csv_bytes([H, ["", "20270908", "2"]]),
+            "service_id padded with spaces": _csv_bytes([H, [" X", "20270908", "2"]]),
+            "unterminated quote swallows the rest": _csv_bytes([H]) + b'X,"20270908,2\r\nG,20270909,1\r\n',
+            "non-ferry row with an unparseable date": _csv_bytes([H, R, ["BUS", "8/9/2027", "2"]]),
+            "non-ferry row with an unknown exception_type": _csv_bytes([H, R, ["BUS", "20270908", "add"]]),
+        }
+        cal_cases = {
+            "calendar.txt duplicate weekday column":
+                _csv_bytes([cal_head_dup] + [r + ["0"] for r in self.CAL]),
+            "calendar.txt header-only with a renamed column":
+                _csv_bytes([["service_code"] + self.CAL_HEAD[1:]]),
+            "calendar.txt required column absent":
+                _csv_bytes([self.CAL_HEAD[:-1]] + [r[:-1] for r in self.CAL]),
+            "calendar.txt zero-byte": b"",
+            "calendar.txt non-ferry row with a bad weekday flag":
+                _csv_bytes([self.CAL_HEAD] + self.CAL + [["BUS"] + ["y"] * 7 + ["20270901", "20271031"]]),
+        }
+        cases = [(n, self._zip(cd=b)) for n, b in cd_cases.items()] + \
+                [(n, self._zip(cal=b)) for n, b in cal_cases.items()]
+        for name, z in cases:
+            with self.subTest(name):
+                geo = _main_ferry_bake(z)
+                self.assertTrue(geo.get("calendar_problems"), name)
+                self.assertNotIn("service_dates", geo, name)
+                self.assertNotIn("calendar_window", geo, name)
+                for key, b in self._boards(geo).items():
+                    self.assertEqual((b["status"], b["reason"], b["departures"]),
+                                     ("unavailable", "calendar-invalid", []), (name, key))
+
+    def test_h1_valid_calendar_encodings_and_shapes_stay_exact(self):
+        """The controls: valid files in every shape GTFS allows still give
+        exact "ok" boards, including genuine no-service windows."""
+        H, R = self.CD_HEAD, self.REM
+        dates_only = [H] + [[sid, (date(2027, 9, 1) + timedelta(days=i)).strftime("%Y%m%d"), "1"]
+                            for sid in ("G", "X") for i in range(61)
+                            if not (sid == "X" and i == 7)]
+        removal_kept, removal_gone = [], ["TX"]
+        cases = {
+            "canonical": (self._zip(), removal_kept),
+            "LF line endings": (self._zip(cd=_csv_bytes([H, R], eol="\n")), removal_kept),
+            "UTF-8 BOM": (self._zip(cd=_csv_bytes([H, R], bom=True),
+                                    cal=_csv_bytes([self.CAL_HEAD] + self.CAL, bom=True)), removal_kept),
+            "every field quoted": (self._zip(cd=b'"service_id","date","exception_type"\r\n'
+                                                b'"X","20270908","2"\r\n'), removal_kept),
+            "columns in another order": (self._zip(cd=_csv_bytes(
+                [["date", "exception_type", "service_id"], ["20270908", "2", "X"]])), removal_kept),
+            "extra unknown column": (self._zip(cd=_csv_bytes([H + ["note"], R + ["holiday"]])),
+                                     removal_kept),
+            "trailing blank lines": (self._zip(cd=_csv_bytes([H, R]) + b"\r\n\r\n"), removal_kept),
+            "non-ferry rows present": (self._zip(cd=_csv_bytes([H, R, ["BUS", "20270908", "1"]])),
+                                       removal_kept),
+            "header-only calendar_dates (valid empty)": (self._zip(cd=_csv_bytes([H])), removal_gone),
+            "calendar_dates.txt absent": (self._zip(drop=("calendar_dates.txt",)), removal_gone),
+            "calendar_dates only (calendar.txt absent)":
+                (self._zip(cd=_csv_bytes(dates_only), drop=("calendar.txt",)), removal_kept),
+            "calendar_dates only, calendar.txt header-only (valid empty)":
+                (self._zip(cd=_csv_bytes(dates_only), cal=_csv_bytes([self.CAL_HEAD])), removal_kept),
+        }
+        for name, (z, wed) in cases.items():
+            with self.subTest(name):
+                geo = _main_ferry_bake(z)
+                self.assertNotIn("calendar_problems", geo, name)
+                self.assertIn("service_dates", geo, name)
+                journey._FG = _fg(geo)
+                b = journey.ferry_board("A", datetime(2027, 9, 7, 9, 30, tzinfo=AKL))   # Tue
+                self.assertEqual((b["status"], [r["trip_id"] for r in b["departures"]]),
+                                 ("ok", ["TX"]), name)
+                b = journey.ferry_board("A", self.WED)
+                self.assertEqual((b["status"], [r["trip_id"] for r in b["departures"]]),
+                                 ("ok", wed), name)
+                b = journey.ferry_board("A", datetime(2027, 9, 8, 3, 0, tzinfo=AKL))
+                self.assertEqual((b["status"], b["departures"]), ("ok", []), name)
+
+    # ---------------------------------------------------------- h2
+    REAL_CASES = {
+        # The review's exact variants (its variants.py): every original
+        # header field and value kept; plus a second exception_type = 1.
+        "duplicate": (datetime(2026, 12, 8, 6, tzinfo=AKL), "521-93022-22500-1-fd47073c"),
+        # Header-only, service_id renamed, no records.
+        "empty-malformed-header": (datetime(2026, 12, 2, 6, tzinfo=AKL), None),
+    }
+
+    def _real_variant(self, p, mode):
+        import csv
+        import io
+        import zipfile
+        z = zipfile.ZipFile(p)
+        cd = list(csv.DictReader(io.StringIO(z.read("calendar_dates.txt").decode("utf-8-sig"))))
+        head = ["service_id", "date", "exception_type"]
+        if mode == "duplicate":
+            data = _csv_bytes([head + ["exception_type"]] + [[r[k] for k in head] + ["1"] for r in cd])
+        else:
+            data = _csv_bytes([["service_code", "date", "exception_type"]])
+        return _OverlayZip(z, {"calendar_dates.txt": data}), cd
+
+    def test_h2_real_feed_review_variants_fail_closed_on_every_surface(self):
+        """Real AT GTFS with the review's two broken calendar_dates.txt files:
+        8f1570d said "ok" with wrong rows (a removed 06:15 Downtown sailing
+        listed on 8 Dec; four rows wrong on 2 Dec). Now unavailable /
+        calendar-invalid on the JSON API, agent API and terminal page."""
+        p = self._real_zip()
+        term = next(t for t in pages.ferry_terminals() if t["name"] == "Ferry Terminal - Downtown")
+        page = "/terminal/" + pages.terminal_slug(term["name"])
+        oracle = _RawOracle(_zip_rows(p))
+        agent_api, ctx = self.agent_ctx()
+        for mode, (when, removed_trip) in self.REAL_CASES.items():
+            with self.subTest(mode):
+                if not (oracle.f0 <= when.date() <= oracle.f1):
+                    self.skipTest("review dates outside this feed")
+                z, cd = self._real_variant(p, mode)
+                self.assertTrue(cd, "the real feed has calendar exceptions")
+                if removed_trip:
+                    # The intact feed really removes this sailing that day.
+                    self.assertFalse(any(removed_trip in ids for ids in oracle.board(term["code"], when).values()))
+                self.assertTrue(oracle.board(term["code"], when), "raw feed has sailings then")
+                geo = _main_ferry_bake(z)
+                self.assertTrue(geo.get("calendar_problems"), mode)
+                self.assertNotIn("service_dates", geo, mode)
+                journey._FG = _fg(geo)
+                with self.at(when):
+                    api = self.c.get("/api/ferry/departures", params={"terminal": term["code"]}).json()
+                    html_ = _section(self.c.get(page).text)
+                    _code, ag = asyncio.run(agent_api.ferry_departures(ctx, term["code"], 8))
+                self.assertEqual((api["schedule_status"], api["schedule_reason"], api["departures"]),
+                                 ("unavailable", "calendar-invalid", []), mode)
+                self.assertEqual((ag["data"]["schedule_status"], ag["data"]["departures"]),
+                                 ("unavailable", []), mode)
+                self.assertIn("no sailing times are shown", html_)
+                self.assertNotRegex(visible(html_), r"\b\d\d:\d\d\b")
+                # And every other terminal/time: nothing is built from it.
+                for code in sorted(geo["terminals"]):
+                    for h in (6, 12, 18):
+                        b = journey.ferry_board(code, when.replace(hour=h))
+                        self.assertEqual((b["status"], b["reason"], b["departures"]),
+                                         ("unavailable", "calendar-invalid", []), (mode, code, h))
+
+    def test_h2_real_feed_valid_files_through_the_byte_reader_are_unchanged(self):
+        """Controls on the real feed, through the same byte-level reader:
+        the intact zip, its calendar_dates.txt rewritten with CRLF + BOM +
+        quoting, and a valid calendar_dates-only rendering all bake exactly
+        what the csv.DictReader path bakes for the intact feed."""
+        import csv
+        import io
+        import zipfile
+        p = self._real_zip()
+        ref = _fg(_bake(_zip_rows(p)))
+        self.assertNotIn("calendar_problems", ref)
+        z = zipfile.ZipFile(p)
+        cal = list(csv.DictReader(io.StringIO(z.read("calendar.txt").decode("utf-8-sig"))))
+        cd = list(csv.DictReader(io.StringIO(z.read("calendar_dates.txt").decode("utf-8-sig"))))
+        head = ["service_id", "date", "exception_type"]
+        b = io.StringIO()
+        csv.writer(b, quoting=csv.QUOTE_ALL, lineterminator="\r\n").writerows(
+            [head] + [[r[k] for k in head] for r in cd])
+        quoted = b"\xef\xbb\xbf" + b.getvalue().encode()
+        only = _dates_only(cal, cd)
+        variants = {
+            "intact zip": _OverlayZip(z),
+            "calendar_dates CRLF + BOM + quoted": _OverlayZip(z, {"calendar_dates.txt": quoted}),
+        }
+        for name, zz in variants.items():
+            with self.subTest(name):
+                self.assertEqual(_fg(_main_ferry_bake(zz)), ref, name)
+        alt = _fg(_main_ferry_bake(_OverlayZip(
+            z, {"calendar_dates.txt": _csv_bytes([head] + [[r[k] for k in head] for r in only])},
+            drop={"calendar.txt"})))
+        self.assertNotIn("calendar_problems", alt)
+        days = sorted({r["date"] for r in cd})[:20] or ["20261210"]
+        n = 0
+        for ds in days:
+            for h in (6, 13, 23):
+                when = datetime(int(ds[:4]), int(ds[4:6]), int(ds[6:]), h, tzinfo=AKL)
+                for code in sorted(ref["terminals"]):
+                    journey._FG = ref
+                    a = journey.ferry_board(code, when, 100)
+                    journey._FG = alt
+                    self.assertEqual(a, journey.ferry_board(code, when, 100), (code, when.isoformat()))
+                    n += 1
+        self.assertGreater(n, 100)
+
+    # ---------------------------------------------------------- h3
+    def test_h3_timetables_keep_last_good_on_an_untrustworthy_calendar(self):
+        """The same broken calendar_dates.txt also reshapes timetables.json's
+        exception grids. A malformed calendar now keeps the last good
+        timetables (or none), never a fresh build from the wrong dates; the
+        intact feed still builds."""
+        import build_static
+        p = self._real_zip()
+        import csv
+        import io
+
+        def run(z):
+            out, lastgood = tempfile.mkdtemp(), tempfile.mkdtemp()      # no last-good copy
+
+            def rows(name):
+                with z.open(name) as f:
+                    yield from csv.DictReader(io.TextIOWrapper(f, "utf-8-sig"))
+            routes = {r["route_id"]: r for r in rows("routes.txt")}
+            with patch.object(build_static, "OUT", __import__("pathlib").Path(out)), \
+                    patch.dict(os.environ, {"GEO_LASTGOOD_DIR": lastgood}):
+                build_static.write_timetables(z, rows, routes)
+            return os.path.exists(os.path.join(out, "timetables.json"))
+        import zipfile
+        self.assertTrue(run(_OverlayZip(zipfile.ZipFile(p))), "intact feed builds timetables")
+        for mode in self.REAL_CASES:
+            with self.subTest(mode):
+                z, _cd = self._real_variant(p, mode)
+                self.assertFalse(run(z), mode)
+
+
 class TestSitemapStable(unittest.TestCase):
     def test_same_urls_and_terminals_present(self):
         c = TestClient(server.app)
