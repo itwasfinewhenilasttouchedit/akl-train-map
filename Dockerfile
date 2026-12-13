@@ -14,11 +14,14 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # Dependencies first so code edits don't invalidate the layer.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt && python -m pip check && \
+    python -m pip uninstall -y pip && rm -rf /usr/local/lib/python3.13/ensurepip
 
 COPY src/ ./src/
 COPY web/ ./web/

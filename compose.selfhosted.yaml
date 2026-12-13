@@ -186,7 +186,10 @@ services:
   # 0.0.0.0, defaulting to loopback so a missing value fails closed. No tunnel
   # ingress rule exists for it, so it cannot reach the public hostname.
   dash-web:
-    image: nginx:1.27-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    image: akl-dash-web:local
     container_name: akl-dash-web
     restart: unless-stopped
     depends_on:
