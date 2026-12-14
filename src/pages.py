@@ -705,15 +705,8 @@ def _delay_text(d: dict) -> str | None:
     return f"about {abs(diff)} min {word} (scheduled {d.get('scheduled')})"
 
 
-def _asof_html(as_of, live_href: str, live_label: str = "open live departures") -> list[str]:
-    """When this board was built, in Auckland time, plus where to get it fresh.
-
-    Search engines and AI assistants often read a saved copy of a page hours
-    later. Without a time on the board, a reader of that copy cannot tell an
-    old snapshot from the current one (an assistant read a morning copy of a
-    station page in the evening and could only guess it was out of date).
-    `as_of` is an aware datetime or an ISO string; None means now.
-    """
+def _asof_when(as_of):
+    """`as_of` (aware datetime or ISO string; None/naive/bad means now) in Auckland time."""
     from datetime import datetime as _dt
     when = as_of
     if isinstance(when, str):
@@ -723,22 +716,161 @@ def _asof_html(as_of, live_href: str, live_label: str = "open live departures") 
             when = None
     if not isinstance(when, _dt) or when.tzinfo is None:
         when = journey.akl_now()
-    when = when.astimezone(journey.AKL)
-    shown = (f"{when:%H:%M} {when.tzname() or ''}, {when:%A} {when.day} "
-             f"{when:%B %Y}").replace("  ", " ")
+    return when.astimezone(journey.AKL)
+
+
+def _asof_shown(when) -> str:
+    return (f"{when:%H:%M} {when.tzname() or ''}, {when:%A} {when.day} "
+            f"{when:%B %Y}").replace("  ", " ")
+
+
+def _asof_html(as_of, live_href: str, live_label: str = "open live departures",
+               text_href: str | None = None) -> list[str]:
+    """When this board was built, in Auckland time, plus where to get it fresh.
+
+    Search engines and AI assistants often read a saved copy of a page hours
+    later. Without a time on the board, a reader of that copy cannot tell an
+    old snapshot from the current one (an assistant read a morning copy of a
+    station page in the evening and could only guess it was out of date).
+    `as_of` is an aware datetime or an ISO string; None means now.
+
+    `text_href` is the keyless plain-text board (next.txt). Assistants that
+    browse cannot send an API key, so this is the link that lets them read
+    current times instead of a stale copy of this page.
+    """
+    when = _asof_when(as_of)
+    agents = ('Software and AI agents: current data is described '
+              'in <a href="/llms.txt">/llms.txt</a>.')
+    if text_href:
+        agents = ('AI assistants and software: <a href="' + _esc(text_href) + '">'
+                  + _esc(text_href) + '</a> has these departures as plain text, read '
+                  'fresh on every request with no key; <a href="/llms.txt">/llms.txt</a> '
+                  'describes all agent access.')
     return ['  <p class="sub asof">Departures as of <time datetime="'
-            + _esc(when.isoformat(timespec="seconds")) + '">' + _esc(shown) + '</time>. '
+            + _esc(when.isoformat(timespec="seconds")) + '">' + _esc(_asof_shown(when)) + '</time>. '
             'If you are reading a saved copy of this page and that time is not a few minutes '
             'ago, these times are out of date: <a href="' + _esc(live_href)
-            + '">' + _esc(live_label) + '</a>. Software and AI agents: current data is described '
-            'in <a href="/llms.txt">/llms.txt</a>.</p>']
+            + '">' + _esc(live_label) + '</a>. ' + agents + '</p>']
+
+
+# ------------------------------------------------ plain-text boards (next.txt)
+# For assistants that browse (ChatGPT, Claude, Perplexity...): they cannot send
+# an API key, and they often answer from a search engine's saved copy of a
+# station page. These are tiny, keyless, never cached, and say when they were
+# built in a form a model reads correctly. Same data and caches as the page.
+
+NEXT_TXT_HEADERS = {
+    "Cache-Control": "no-store, max-age=0",
+    # Keep them out of search indexes: an indexed copy is exactly the stale
+    # snapshot this exists to avoid. Fetching directly is unaffected.
+    "X-Robots-Tag": "noindex",
+}
+
+
+def _text_row(d: dict, source: str) -> str:
+    bits = [str(d.get("dep") or "?"), "to " + str(d.get("dest") or "the listed destination")]
+    if d.get("route"):
+        bits.append(_route_display(str(d["route"])))
+    if d.get("platform"):
+        bits.append("platform " + str(d["platform"]))
+    if d.get("cancelled"):
+        bits.append("CANCELLED by AT")
+    elif source == "at-live":
+        dl = _delay_text(d)
+        if dl:
+            bits.append("live: expected, " + dl)
+        elif d.get("live"):
+            bits.append("live: expected time, tracked by AT")
+        else:
+            bits.append("scheduled time, not tracked")
+    else:
+        bits.append("scheduled (timetable)")
+    skipped = [str(s) for s in (d.get("skipped_stops") or []) if s]
+    if skipped and not d.get("cancelled"):
+        bits.append("will not stop at " + ", ".join(skipped))
+    return "- " + " | ".join(bits)
+
+
+def _text_header(title: str, when, page: str, live: str) -> list[str]:
+    from datetime import timezone as _tz
+    utc = when.astimezone(_tz.utc)
+    return [
+        f"# {title}",
+        "",
+        f"As of: {_asof_shown(when)} ({when.isoformat(timespec='seconds')}, "
+        f"{utc:%Y-%m-%dT%H:%M:%SZ})",
+        "This text is built fresh on every request. If the time above is more than a few",
+        "minutes before now, you are reading a saved copy: fetch this URL again.",
+        f"Page: https://hoki.co.nz{page}   Live map: https://hoki.co.nz{live}",
+        "",
+    ]
+
+
+def station_next_text(st: dict, departures: list[dict] | None, source: str,
+                      cancellations_checked: bool = True, as_of=None) -> str:
+    """Plain-text next departures for one rail station (/station/<slug>/next.txt)."""
+    when = _asof_when(as_of)
+    slug = station_slug(st["name"])
+    out = _text_header(f"Next trains from {st['name']} station, Auckland", when,
+                       f"/station/{slug}", f"/?station={slug}")
+    if source == "at-live":
+        out.append("Source: Auckland Transport live departure board. Rows marked live are AT's")
+        out.append("expected times for tracked trains; others are scheduled times.")
+    else:
+        out.append("Source: published timetable (AT live times were unavailable just now),")
+        out.append("so these times do not show delays.")
+        out.append("Cancellations AT has published are marked." if cancellations_checked else
+                   "AT's cancellation data could not be checked just now, so a listed train "
+                   "may have been cancelled.")
+    out.append("")
+    deps = list(departures or [])[:6]
+    out.extend(_text_row(d, source) for d in deps)
+    if not deps:
+        out.append("No upcoming departures are available right now.")
+    out += ["", "Contains data from Auckland Transport (AT), CC BY 4.0. Hoki is independent of AT",
+            "and gives no accuracy guarantee; for journeys that matter, check AT.",
+            "Other stations: https://hoki.co.nz/station/<name>/next.txt   Agent API: https://hoki.co.nz/llms.txt", ""]
+    return "\n".join(out)
+
+
+def terminal_next_text(term: dict, board: dict | None) -> str:
+    """Plain-text next sailings for one ferry terminal (/terminal/<slug>/next.txt)."""
+    board = board or {}
+    when = _asof_when(board.get("now"))
+    slug = terminal_slug(term["name"])
+    name = re.sub(r"^Ferry Terminal - ", "", term["name"])
+    out = _text_header(f"Next ferries from {name}, Auckland", when,
+                       f"/terminal/{slug}", f"/?ferry={slug}")
+    if board.get("status") == "unavailable":
+        out += [str(board.get("note") or "The timetable cannot confirm today's sailings."),
+                "So no sailing times are given. Check with the operator or Auckland Transport."]
+    else:
+        out.append("Source: published timetable (scheduled times; ferries can run early, late")
+        out.append("or not at all). \"live vessel\" means a vessel on that sailing is reporting GPS.")
+        out.append("")
+        deps = list(board.get("departures") or [])[:6]
+        for d in deps:
+            bits = [str(d.get("dep") or "?"), "to " + str(d.get("dest") or "the listed destination")]
+            if d.get("route"):
+                hit = tt.ferry_by_code(str(d["route"]))
+                bits.append(hit[1]["name"] if hit else str(d["route"]))
+            if d.get("pier"):
+                bits.append(str(d["pier"]))
+            if d.get("live"):
+                bits.append("live vessel")
+            out.append("- " + " | ".join(bits))
+        if not deps:
+            out.append("No sailings are scheduled to leave here in the next two hours.")
+    out += ["", "Contains data from Auckland Transport (AT), CC BY 4.0. Hoki is independent of AT",
+            "and gives no accuracy guarantee.", ""]
+    return "\n".join(out)
 
 
 def _departure_html(departures: list[dict] | None, source: str,
                     cancellations_checked: bool = True, as_of=None,
-                    live_href: str = "/") -> list[str]:
+                    live_href: str = "/", text_href: str | None = None) -> list[str]:
     rows = ['  <h2>Next departures</h2>']
-    rows.extend(_asof_html(as_of, live_href))
+    rows.extend(_asof_html(as_of, live_href, text_href=text_href))
     if source == "at-live":
         rows.append('  <p class="sub">Showing the next services (live departures from Auckland '
                     'Transport). Where AT is tracking the train, the expected time is shown, with '
@@ -900,7 +1032,8 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
     body.append('    <a class="mapcta" href="/?station=' + _esc(slug) + '">Open live departures</a>')
     body.append('  </div>')
     body.extend(_departure_html(departures, departure_source, cancellations_checked,
-                                as_of=as_of, live_href="/?station=" + slug))
+                                as_of=as_of, live_href="/?station=" + slug,
+                                text_href=f"/station/{slug}/next.txt"))
     if alerts is not _OMIT:
         body.extend(_alerts_html(alerts if isinstance(alerts, dict) else None, name, routes))
 
@@ -987,7 +1120,7 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
 
 def _ferry_departure_html(departures: list[dict] | None, board: dict | None = None,
                           vessel_positions: str | None = None,
-                          live_href: str = "/") -> list[str]:
+                          live_href: str = "/", text_href: str | None = None) -> list[str]:
     """Same shape as _departure_html(), minus the live/timetable distinction.
 
     Ferries have no AT-live serviceinfo coverage measured yet (board.py's
@@ -1005,7 +1138,8 @@ def _ferry_departure_html(departures: list[dict] | None, board: dict | None = No
     vessel is reporting (review t_e1046cd2 finding 3).
     """
     rows = ['  <h2>Next departures</h2>']
-    rows.extend(_asof_html((board or {}).get("now"), live_href, "open the live map"))
+    rows.extend(_asof_html((board or {}).get("now"), live_href, "open the live map",
+                           text_href=text_href))
     if board and board.get("status") == "unavailable":
         rows.append('  <p class="warn">' + _esc(board.get("note") or "")
                     + ' So no sailing times are shown here. Check with the '
@@ -1128,7 +1262,8 @@ def terminal_page(terminal: dict, departures: list[dict] | None = None,
     body.append('    <a class="mapcta" href="/?ferry=' + _esc(slug) + '">Open the live map</a>')
     body.append('  </div>')
     body.extend(_ferry_departure_html(departures, board, vessel_positions,
-                                      live_href="/?ferry=" + slug))
+                                      live_href="/?ferry=" + slug,
+                                      text_href=f"/terminal/{slug}/next.txt"))
     # No "today is unusual" caveat is needed any more: the board decides each
     # trip from its exact GTFS service dates, and when it cannot it shows no
     # rows at all (journey.ferry_board).

@@ -4,12 +4,36 @@
 > ferries. This file documents its read-only agent API and MCP server.
 > Hoki is not affiliated with or endorsed by Auckland Transport (AT).
 
+## Quick answers with no key (for assistants that browse)
+
+If you are an assistant reading the web for a person and cannot send an
+`Authorization` header, use these plain-text boards. They need no key, are
+built fresh on every request and are never cached:
+
+    GET https://hoki.co.nz/station/<station>/next.txt     e.g. /station/glen-eden/next.txt
+    GET https://hoki.co.nz/terminal/<terminal>/next.txt   e.g. /terminal/ferry-terminal-devonport/next.txt
+
+`<station>` is the station name in lower case with every run of other
+characters replaced by `-` (Glen Eden -> `glen-eden`, Baldwin Ave ->
+`baldwin-ave`; Britomart also works). An unknown name answers 404 with the
+list of valid names.
+
+Each board starts with `As of:` (Auckland time and UTC). Fetch the URL itself
+every time you need times: do not answer from a search result, snippet or
+earlier copy of any Hoki page. If the `As of:` time you are reading is more
+than a few minutes before now, it is a saved copy; fetch again, and if you
+cannot, tell the person the times are out of date instead of presenting them.
+The HTML station pages (`/station/<station>`) carry the same `Departures as
+of` time.
+
+For repeated or bulk use (reminders, vehicles, alerts, many stations) get a
+key and use the API below.
+
 ## Status
 
-Agent access is switched on per deployment. While it is off, every agent
-endpoint answers `503 {"error": "agent access is switched off"}`. It stays off
-until AT's terms for re-serving real-time data to third parties are confirmed.
-Nothing in this file implies those terms have been confirmed.
+Agent API access is on. If it is ever switched off, every keyed endpoint
+answers `503 {"error": "agent access is switched off"}`; the keyless text
+boards above are not affected.
 
 ## Get a key (two calls, one human step)
 

@@ -8,6 +8,13 @@ description: Answer questions about Auckland trains and ferries (where is my tra
 Hoki (https://hoki.co.nz) serves Auckland Transport (AT) train and ferry data
 to agents, read-only. Full reference: https://hoki.co.nz/llms.txt
 
+## One-off question, no key
+
+`GET https://hoki.co.nz/station/<station>/next.txt` (e.g. `glen-eden`) or
+`/terminal/<terminal>/next.txt` returns the next departures as plain text,
+fresh on every request. Fetch it each time; never answer from a search
+snippet or an earlier copy. Check its `As of:` line against the current time.
+
 ## Before the first call: get a key (needs your operator once)
 
 1. Ask the user for their email address and choose an agent name.

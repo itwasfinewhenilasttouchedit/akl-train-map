@@ -2260,6 +2260,121 @@ class TestDepartureAsOf(unittest.TestCase):
         self.assertIn("Departures as of 19:13 NZDT, Monday 14 December 2026", visible(r.text))
 
 
+class TestNextTxt(unittest.TestCase):
+    """Keyless plain-text boards for assistants that browse without a key.
+
+    An assistant answered from a search engine's saved copy of a station page
+    and could not use the keyed agent API, so it could only say the times
+    were old. next.txt gives it current times it can fetch directly.
+    """
+    FIXED = datetime(2026, 12, 15, 6, 33, 5, tzinfo=AKL)
+    DEPS = [
+        {"dep": "06:41", "dest": "Swanson", "route": "WEST", "platform": "2", "live": True,
+         "scheduled": "06:39"},
+        {"dep": "06:52", "dest": "Manukau", "route": "EAST", "platform": "1", "live": False},
+        {"dep": "07:02", "dest": "Swanson", "route": "WEST", "platform": "2", "cancelled": True},
+    ]
+
+    def _get(self, path, deps=None, source="at-live"):
+        async def fake(name, checked):
+            self.asked = name
+            return (self.DEPS if deps is None else deps), source
+        with patch.object(journey, "akl_now", return_value=self.FIXED), \
+                patch.object(server, "_station_departures", fake), \
+                patch.object(server, "_cancellations_checked", return_value=True):
+            return TestClient(server.app, follow_redirects=False).get(path)
+
+    def test_station_text_is_fresh_keyless_and_timestamped(self):
+        r = self._get("/station/glen-eden/next.txt")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("text/plain"))
+        self.assertIn("no-store", r.headers["cache-control"])
+        self.assertEqual(r.headers.get("x-robots-tag"), "noindex")
+        self.assertEqual(self.asked, "Glen Eden")
+        b = r.text
+        self.assertIn("# Next trains from Glen Eden station, Auckland", b)
+        self.assertIn("As of: 06:33 NZDT, Tuesday 15 December 2026 "
+                      "(2026-12-15T06:33:05+13:00, 2026-12-14T17:33:05Z)", b)
+        self.assertIn("you are reading a saved copy: fetch this URL again", b)
+        self.assertIn("https://hoki.co.nz/?station=glen-eden", b)
+        self.assertIn("- 06:41 | to Swanson", b)
+        self.assertIn("platform 2 | live: expected, about 2 min late (scheduled 06:39)", b)
+        self.assertIn("- 06:52 | to Manukau", b)
+        self.assertIn("scheduled time, not tracked", b)
+        self.assertIn("- 07:02 | to Swanson", b)
+        self.assertIn("CANCELLED by AT", b)
+        self.assertIn("Contains data from Auckland Transport", b)
+        self.assertNotRegex(b, r"</?(a|p|li|ul|span|strong|time|h[1-6])\b")  # plain text, no HTML markup
+
+    def test_timetable_fallback_never_claims_live(self):
+        r = self._get("/station/glen-eden/next.txt", source="timetable")
+        self.assertIn("Source: published timetable", r.text)
+        self.assertNotIn("live: expected", r.text)
+        self.assertIn("scheduled (timetable)", r.text)
+
+    def test_empty_board_says_so(self):
+        r = self._get("/station/glen-eden/next.txt", deps=[])
+        self.assertIn("No upcoming departures are available right now.", r.text)
+
+    def test_unknown_station_lists_valid_names(self):
+        r = self._get("/station/not-a-station/next.txt")
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("glen-eden", r.text)
+        self.assertIn("no-store", r.headers["cache-control"])
+
+    def test_alias_redirects_to_text_board(self):
+        alias, target = next(iter(pages.ALIASES.items()))
+        r = self._get(f"/station/{alias}/next.txt")
+        self.assertEqual(r.status_code, 301)
+        self.assertEqual(r.headers["location"], f"/station/{target}/next.txt")
+
+    def test_station_page_links_text_board(self):
+        async def no_alerts():
+            return None
+        with patch.object(server, "_station_alerts", no_alerts):
+            r = self._get("/station/glen-eden")
+        self.assertIn('href="/station/glen-eden/next.txt"', r.text)
+        self.assertIn('href="/llms.txt"', r.text)
+        self.assertEqual(len(re.findall(r"Departures as of", r.text)), 1)
+
+    def test_terminal_text_board(self):
+        t = pages.ferry_terminals()[0]
+        slug = pages.terminal_slug(t["name"])
+        with patch.object(journey, "akl_now", return_value=self.FIXED):
+            r = TestClient(server.app).get(f"/terminal/{slug}/next.txt")
+            page = TestClient(server.app).get(f"/terminal/{slug}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("no-store", r.headers["cache-control"])
+        self.assertIn("As of: 06:33 NZDT, Tuesday 15 December 2026", r.text)
+        self.assertIn("Next ferries from", r.text)
+        self.assertNotIn("Ferry Terminal - ", r.text.splitlines()[0])
+        self.assertIn(f'href="/terminal/{slug}/next.txt"', page.text)
+        self.assertEqual(TestClient(server.app).get("/terminal/nope/next.txt").status_code, 404)
+
+    def test_unavailable_ferry_board_gives_no_times(self):
+        t = pages.ferry_terminals()[0]
+        board = {"status": "unavailable", "note": "Calendar missing.",
+                 "now": self.FIXED.isoformat(), "departures": [{"dep": "07:00"}]}
+        out = pages.terminal_next_text(t, board)
+        self.assertIn("Calendar missing.", out)
+        self.assertNotIn("07:00", out)
+
+    def test_robots_lets_agents_reach_documented_urls(self):
+        body = TestClient(server.app).get("/robots.txt").text
+        self.assertIn("Allow: /api/agent/", body)
+        self.assertIn("Allow: /llms.txt", body)
+        self.assertIn("Disallow: /api/", body)  # the map's own API stays out
+        # Longest-match rule (RFC 9309): /api/agent/ beats /api/.
+        self.assertGreater(len("/api/agent/"), len("/api/"))
+
+    def test_llms_txt_documents_keyless_boards_and_is_not_stale(self):
+        body = TestClient(server.app).get("/llms.txt").text
+        self.assertIn("/station/<station>/next.txt", body)
+        self.assertIn("/station/glen-eden/next.txt", body)
+        self.assertIn("do not answer from a search result", body)
+        self.assertNotIn("It stays off", body)
+
+
 class TestSitemapStable(unittest.TestCase):
     def test_same_urls_and_terminals_present(self):
         c = TestClient(server.app)
