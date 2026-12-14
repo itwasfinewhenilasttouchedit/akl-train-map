@@ -1,9 +1,9 @@
-# Auckland train map, self-hosted deployment (isolated DMZ VLAN).
+# Auckland train map, self-hosted deployment (isolated network segment).
 #
 # Differs from the Fly deployment in four ways that matter:
 #
-# 1. NO CR_SECRET_URL. The gateway ACL denies this VLAN -> all internal VLANs,
-#    so the internal secret service is unreachable from here by design. The AT
+# 1. NO CR_SECRET_URL. This host's network segment has no route to internal
+#    services, so a secret service is unreachable from here by design. The AT
 #    key is injected from .env, which is written once at provisioning time and
 #    is chmod 600, never committed. See src/deploy_pull.sh.
 # 2. State lives on a host bind-mount, not a Fly volume. The order latch must
@@ -12,7 +12,7 @@
 # 3. Resource caps. This is a phone: the SoC thermally clamps to 1.04 GHz at
 #    85C and thermal-guard.service enforces that in userspace. Capping the
 #    container keeps a runaway poll loop from cooking the SoC or starving
-#    sshd -- which is the only way back in short of a USB cable.
+#    the host's own management access.
 # 4. No canonical redirect override. This host is the canonical origin, so it
 #    must serve, not redirect.
 #
@@ -67,12 +67,12 @@ services:
       # Loopback only. cloudflared runs on the host and is the single public
       # ingress (its ingress rules point at http://127.0.0.1:8731), and the
       # deployer's health check uses 127.0.0.1:8731 too. Binding to all
-      # interfaces (the old "8731:8080") also let the server VLAN, IPv6
+      # interfaces (the old "8731:8080") also let other hosts on the network, IPv6
       # link-local neighbours via docker-proxy on [::], and other containers
       # via the bridge gateway reach the app -- several of them arriving from
       # the same peer address as the tunnel (172.18.0.1), which would make
       # FLEET_TRUSTED_PROXY_CIDRS / CF-Connecting-IP forgeable. On loopback
-      # only host-local processes can reach the trusted peer. For LAN
+      # only host-local processes can reach the trusted peer. For
       # debugging use the public URL or ssh -L 8731:127.0.0.1:8731.
       - "127.0.0.1:8731:8080"
     deploy:
@@ -97,10 +97,9 @@ services:
   # GoAccess in real-time HTML mode: it tails the access log the app writes and
   # serves a self-updating dashboard over a websocket.
   #
-  # NOT PUBLIC, AND NOT PUBLISHABLE BY ACCIDENT. The port is bound to this
-  # host's DMZ address only -- NOT 0.0.0.0 -- so the dashboard is reachable
-  # exclusively from the one admin host the gateway ACL permits into this VLAN
-  # (rule 0). The Cloudflare tunnel has no ingress rule for it, so it cannot
+  # NOT PUBLIC, AND NOT PUBLISHABLE BY ACCIDENT. The port is bound to one
+  # private host address only -- NOT 0.0.0.0 -- and network policy outside
+  # this file decides who may reach it. The Cloudflare tunnel has no ingress rule for it, so it cannot
   # appear on the public hostname even by misconfiguration: there is nothing
   # for the tunnel to route.
   #
@@ -124,10 +123,10 @@ services:
       - ./data:/srv/data:ro
       - ./data/goaccess:/srv/report
     ports:
-      # ${DMZ_BIND} comes from .env (the host's own VLAN address). Deliberately
+      # ${DMZ_BIND} comes from .env (a private host address). Deliberately
       # not hardcoded: the address is site detail and this file is public.
       # Defaults to loopback, so a missing .env entry fails CLOSED -- reachable
-      # only on the phone itself, never accidentally exposed to the subnet.
+      # only on the phone itself, never accidentally exposed to the network.
       #
       # This is the WEBSOCKET port, not an HTTP port: curling it returns 400.
       # The dashboard itself is an HTML file written to ./data/goaccess, served
@@ -182,7 +181,7 @@ services:
   # to serve it. nginx:alpine read-only over the report directory is the whole
   # job -- no config, no PHP, nothing that can write.
   #
-  # Same binding discipline as above: the host's LAN address from .env, never
+  # Same binding discipline as above: a private host address from .env, never
   # 0.0.0.0, defaulting to loopback so a missing value fails closed. No tunnel
   # ingress rule exists for it, so it cannot reach the public hostname.
   dash-web:

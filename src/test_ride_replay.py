@@ -2,7 +2,7 @@
 """Replay the AMP 593 ride (2026-12-08 07:13Z) through the ride matcher.
 
 The fixture is every train the archive recorded between 07:10 and 07:20Z
-(tests/fixtures/ride_593_archive.json, pulled read-only from S21's archive.db).
+(tests/fixtures/ride_593_archive.json, pulled read-only from production's archive.db).
 A perfect phone track is synthesised from 593's OWN fixes and starts at its
 last stationary Morningside fix (feed_ts 1796713981), which is exactly the
 case that failed in production: the newest feed fix is a speed-0 platform fix

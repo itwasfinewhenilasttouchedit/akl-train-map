@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Pull-based deployer for the self-hosted instance.
 #
-# WHY PULL AND NOT PUSH: this host sits on an isolated DMZ VLAN whose gateway
-# denies all inbound from every internal VLAN and from the WAN. A CI runner
-# cannot reach it, and giving it a path in would undo the isolation that makes
-# hosting on a phone acceptable at all. Egress is allowed, so the host asks
+# WHY PULL AND NOT PUSH: this host sits on an isolated network segment that
+# accepts no inbound connections. A CI runner cannot reach it, and giving it a
+# path in would undo the isolation that makes hosting on a phone acceptable at
+# all. Egress is allowed, so the host asks
 # GitHub what the current commit is. No inbound hole, no deploy credentials on
 # the handset -- the repo is public, so the fetch needs no auth whatsoever.
 #

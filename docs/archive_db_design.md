@@ -1,6 +1,6 @@
 # Observation archive — design
 
-Status: **BUILT AND LIVE** on the S21 since 2026-11-23, approved by Matt.
+Status: **BUILT AND LIVE** on the self-hosted production host since 2026-11-23, approved by Matt.
 Measured 2026-11-23 on real feed snapshots (73 trains).
 
 ## As built
@@ -13,7 +13,7 @@ Measured 2026-11-23 on real feed snapshots (73 trains).
 - `archive.init()` on startup; `GET /api/archive` for stats,
   `GET /api/archive?unit=AMP+281` for one unit's history.
 - Enabled on the phone via `ARCHIVE_DB: /data/archive.db` in
-  `compose.s21.yaml` (bind-mount, survives container rebuilds).
+  the host's private compose override (bind-mount, survives container rebuilds).
   `ARCHIVE_DB=off` disables it. **Not enabled on Fly** — the phone is the
   archive host; adding it on Fly would duplicate rows, not add coverage.
 - `record()` never raises into the poller: a failed archive write returns 0 and
@@ -54,8 +54,6 @@ SQLite with realistic per-poll variation, then VACUUMed:
 An earlier dedupe test measured 337 B/row and was **discarded as invalid**: it
 replayed a single snapshot, so change-detection skipped 315,287 of 315,360 rows
 and fixed page overhead dominated. Do not quote that number.
-
-S21 has 209 GB free of 222 GB, 4.2 GB RAM available, 32 °C at spec time.
 
 ## Schema
 
@@ -114,7 +112,7 @@ it costs write throughput, so not by default.
 
 ## Operational posture
 
-- **Host: the S21.** The logger tolerates gaps, which is exactly the phone's
+- **Host: the self-hosted phone.** The logger tolerates gaps, which is exactly the phone's
   weakness (thermal clamp to 1.04 GHz at 85 °C, no RTC, one historic Wi-Fi
   drop). Gaps are recoverable signal here, not corruption.
 - **WAL mode**, `synchronous=NORMAL`. UFS flash has finite writes; one batched
@@ -128,7 +126,7 @@ it costs write throughput, so not by default.
 
 ## Open decision
 
-**Retention.** At 5.6 GB/year on 209 GB free, my recommendation is **keep
+**Retention.** At 5.6 GB/year against the host's free storage, my recommendation is **keep
 everything, indefinitely** — the whole point is longitudinal analysis, and
 downsampling now destroys exactly the resolution that makes coupling/uncoupling
 transitions visible. Revisit at ~50 GB. Rolling up rows older than N years into
