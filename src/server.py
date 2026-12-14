@@ -2178,7 +2178,11 @@ async def index() -> FileResponse:
 async def robots_txt() -> Response:
     # Cloudflare's managed robots.txt prepends its own content signals; this is
     # the origin part. Everything is crawlable except the admin and API.
-    body = "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n\nSitemap: https://hoki.co.nz/sitemap.xml\n"
+    # /api/agent/ is the documented agent API and must stay fetchable: an
+    # assistant whose browser honours robots.txt would otherwise refuse the
+    # very URLs /llms.txt sends it to. The map's own /api/ stays disallowed.
+    body = ("User-agent: *\nAllow: /\nAllow: /llms.txt\nAllow: /api/agent/\n"
+            "Disallow: /admin\nDisallow: /api/\n\nSitemap: https://hoki.co.nz/sitemap.xml\n")
     return Response(body, media_type="text/plain")
 
 
@@ -2277,19 +2281,59 @@ async def station_page(slug: str) -> Response:
                     headers=headers)
 
 
-@app.get("/terminal/{slug}")
-async def terminal_page(slug: str) -> Response:
-    t = pages.ferry_terminal_by_slug(slug)
-    if not t:
-        return Response("Unknown ferry terminal.", status_code=404,
-                        media_type="text/plain")
+@app.get("/station/{slug}/next.txt")
+async def station_next_txt(slug: str) -> Response:
+    """Keyless plain-text board for browsing assistants (see pages.NEXT_TXT_HEADERS).
+
+    Same departures, cancellations check and caches as /station/{slug}; no
+    alerts or feedback reads, so it is cheaper than the page it summarises.
+    """
+    want = (slug or "").strip().lower()
+    if want in pages.ALIASES:
+        return RedirectResponse(f"/station/{pages.ALIASES[want]}/next.txt", status_code=301)
+    st = pages.station_by_slug(slug)
+    if not st:
+        known = ", ".join(sorted(pages.station_slug(x["name"]) for x in pages.stations()))
+        return Response(f"Unknown station {want!r}. Known stations: {known}\n",
+                        status_code=404, media_type="text/plain; charset=utf-8",
+                        headers=dict(pages.NEXT_TXT_HEADERS))
+    checked = _cancellations_checked()
+    deps, dep_source = await _station_departures(st["name"], checked)
+    body = pages.station_next_text(st, deps, dep_source, cancellations_checked=checked)
+    return Response(body, media_type="text/plain; charset=utf-8",
+                    headers=dict(pages.NEXT_TXT_HEADERS))
+
+
+def _terminal_board(t: dict) -> tuple[dict, str | None]:
     try:
         board_ = journey.ferry_board(t["code"], journey.akl_now(), 6)
     except ValueError:
         board_ = {"status": "unavailable", "reason": "unknown-terminal",
                   "note": journey.FERRY_UNAVAILABLE_NOTE["unknown-terminal"],
                   "now": journey.akl_now().isoformat(), "departures": []}
-    vessels = _mark_ferry_live(board_["departures"])
+    return board_, _mark_ferry_live(board_["departures"])
+
+
+@app.get("/terminal/{slug}/next.txt")
+async def terminal_next_txt(slug: str) -> Response:
+    t = pages.ferry_terminal_by_slug(slug)
+    if not t:
+        known = ", ".join(sorted(pages.terminal_slug(x["name"]) for x in pages.ferry_terminals()))
+        return Response(f"Unknown ferry terminal. Known terminals: {known}\n", status_code=404,
+                        media_type="text/plain; charset=utf-8", headers=dict(pages.NEXT_TXT_HEADERS))
+    board_, _vessels = _terminal_board(t)
+    return Response(pages.terminal_next_text(t, board_),
+                    media_type="text/plain; charset=utf-8",
+                    headers=dict(pages.NEXT_TXT_HEADERS))
+
+
+@app.get("/terminal/{slug}")
+async def terminal_page(slug: str) -> Response:
+    t = pages.ferry_terminal_by_slug(slug)
+    if not t:
+        return Response("Unknown ferry terminal.", status_code=404,
+                        media_type="text/plain")
+    board_, vessels = _terminal_board(t)
     body = pages.terminal_page(t, departures=board_["departures"], board=board_,
                                vessel_positions=vessels)
     headers = {"Cache-Control": "max-age=60, must-revalidate"}

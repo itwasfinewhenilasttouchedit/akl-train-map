@@ -131,7 +131,8 @@ class TestSEO(unittest.TestCase):
                              tuple(map(int, icon["sizes"].split("x"))))
 
     def test_robots_unchanged(self):
-        expected = "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n\nSitemap: https://hoki.co.nz/sitemap.xml\n"
+        expected = ("User-agent: *\nAllow: /\nAllow: /llms.txt\nAllow: /api/agent/\n"
+                    "Disallow: /admin\nDisallow: /api/\n\nSitemap: https://hoki.co.nz/sitemap.xml\n")
         self.assertEqual(self.c.get("/robots.txt").text, expected)
 
     # ------------------------------------------------------------ timetables
