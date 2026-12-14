@@ -18,8 +18,8 @@ deploy/
 *.pem
 *.key
 
-# Local tooling with no business in a public image. cr_*.mjs are control-room
-# admin helpers: they reference internal hostnames and the master-key path.
+# Local tooling with no business in a public image. cr_*.mjs are local admin
+# helpers that reference private infrastructure.
 src/probe*.py
 src/shot*.py
 src/test_*.py

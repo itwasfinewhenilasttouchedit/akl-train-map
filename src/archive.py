@@ -1163,7 +1163,7 @@ def _epoch_for(day: str, hour: int) -> int:
 def clock_synced() -> bool:
     """Is the host clock trustworthy?
 
-    THIS MATTERS MORE THAN IT LOOKS. The S21 has no RTC and was once found 13 h
+    THIS MATTERS MORE THAN IT LOOKS. The host phone has no RTC and was once found 13 h
     out. Every row's `ts` comes from the host clock, so one timesync failure
     silently poisons the time axis of a dataset whose entire value IS the time
     axis. Recorded per poll so bad spans can be excluded later rather than

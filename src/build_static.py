@@ -32,7 +32,7 @@ ZIP = OUT / "gtfs.zip"
 GTFS_URL = "https://gtfs.at.govt.nz/gtfs.zip"
 
 # AT's 2026-12-02 GTFS dropped three rail lines; fail a collapsed map so the
-# S21 pull deploy rolls back instead of shipping it.
+# self-hosted pull deploy rolls back instead of shipping it.
 REQUIRED_LINES = ("S-C", "E-W", "O-W")
 MIN_STOPS = 80
 

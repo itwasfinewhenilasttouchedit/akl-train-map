@@ -3,7 +3,7 @@
 This is the real thing: actual GPS positions reported by the trains, with
 heading, speed, occupancy and the **unit number** (e.g. "AMP 973"). It needs a
 registered AT API key — free from https://dev-portal.at.govt.nz — supplied as
-AT_API_KEY, or pulled from the control-room key manager (see secret_key()).
+AT_API_KEY, or pulled from an external key manager (see secret_key()).
 
 One request to /realtime/legacy/vehiclelocations returns every vehicle in
 Auckland (~1500); we keep the rail ones. Each in-service entity carries a
@@ -103,7 +103,7 @@ KEY_TTL_S = 900          # re-read periodically so a rotated key is picked up
 
 
 def api_key() -> str | None:
-    """AT_API_KEY, or a key fetched from the control-room key manager.
+    """AT_API_KEY, or a key fetched from an external key manager.
 
     CR_SECRET_URL + CR_SECRET_TOKEN let the container hold only a scoped,
     revocable token instead of the API key itself. Cached for KEY_TTL_S so we
@@ -124,7 +124,7 @@ def api_key() -> str | None:
                 v = (r.json().get("value") or "").strip()
                 if v:
                     if v != _KEY_CACHE["key"]:
-                        LOG.info("AT key loaded from the control-room key manager")
+                        LOG.info("AT key loaded from an external key manager")
                     _KEY_CACHE.update(key=v, at=now)
                     return v
             LOG.warning("key manager returned %s: %s", r.status_code, r.text[:120])

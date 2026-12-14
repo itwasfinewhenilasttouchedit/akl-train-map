@@ -1,17 +1,22 @@
 # Pull-based deploy timer for the self-hosted instance.
 #
-# Install (needs root to place the unit; the deploy itself does NOT run as root):
-#   sudo cp src/akl-deploy.service src/akl-deploy.timer /etc/systemd/system/
+# Install (needs root to place the unit; the deploy itself does NOT run as root).
+# The @DEPLOY_USER@ and @REPO_DIR@ placeholders are deliberate: systemd refuses
+# to start the unit until they are filled in, so an unedited copy fails closed.
+#   sudo sed -e "s|@DEPLOY_USER@|$USER|g" -e "s|@REPO_DIR@|$PWD|g" \
+#     -e "s|@DEPLOY_HOME@|$HOME|g" src/akl-deploy.service \
+#     > /etc/systemd/system/akl-deploy.service
+#   sudo cp src/akl-deploy.timer /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now akl-deploy.timer
 #
 # A SYSTEM unit running as an unprivileged User=, not a --user unit. The
 # obvious choice is a user unit (nothing here needs root -- just the docker
-# group and a repo in $HOME), but on this handset's vendor kernel
+# group and a repo in $HOME), but on this host's vendor kernel
 # `systemctl --user` cannot start at all: user@UID.service fails with
 # "Failed to connect to bus: No medium found" and /run/user/UID is never
-# created, even with loginctl enable-linger. Restricted cgroup delegation on
-# the Samsung kernel. So: system unit, dropped privileges, same net effect.
+# created, even with loginctl enable-linger. Restricted cgroup delegation in
+# the vendor kernel. So: system unit, dropped privileges, same net effect.
 
 [Unit]
 Description=Pull origin/main and redeploy the Auckland train map if it changed
@@ -22,13 +27,13 @@ Requires=docker.service
 
 [Service]
 Type=oneshot
-User=hermes
-Group=hermes
+User=@DEPLOY_USER@
+Group=@DEPLOY_USER@
 # Docker socket access. The deploy builds images and recreates a container;
 # that is the entire privilege requirement.
 SupplementaryGroups=docker
-WorkingDirectory=/home/hermes/srv/akl-train-map
-ExecStart=/usr/bin/env bash /home/hermes/srv/akl-train-map/src/deploy_pull.sh
+WorkingDirectory=@REPO_DIR@
+ExecStart=/usr/bin/env bash @REPO_DIR@/src/deploy_pull.sh
 # A cold arm64 build with the GTFS reduction step measured 2m09s; the smoke
 # test and health wait add up to ~2m more. 15 minutes is generous headroom
 # for a thermally-clamped phone without hanging a stuck build forever.
@@ -38,7 +43,7 @@ TimeoutStartSec=900
 Restart=no
 # HOME must be set explicitly: the script defaults REPO_DIR and STATE_DIR from
 # it, and systemd does not populate it the way a login shell would.
-Environment=HOME=/home/hermes
+Environment=HOME=@DEPLOY_HOME@
 Environment=LANG=C.UTF-8
 # Deploying is build-and-restart, never a reason to compete with the running
 # site for CPU on an 8-core phone that also serves traffic.
