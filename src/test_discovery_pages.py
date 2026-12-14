@@ -46,6 +46,15 @@ def visible(html_text):
     return " ".join(re.sub(r"(?s)<[^>]+>", " ", t).split())
 
 
+def strip_asof(html_text):
+    """The board minus its one "Departures as of HH:MM" line, so a check that
+    an unavailable board shows NO departure times is not tripped by the clock
+    line itself. Fails if the line is missing or repeated."""
+    out, n = re.subn(r'<p class="sub asof">.*?</p>', "", html_text, flags=re.S)
+    assert n == 1, f"expected one as-of line, found {n}"
+    return out
+
+
 class TestTerminalNames(unittest.TestCase):
     def test_mapping(self):
         f = pages.terminal_names
@@ -373,7 +382,7 @@ class TestFerryBoardConsumers(unittest.TestCase):
         self.assertTrue(api["as_of"].startswith(when.date().isoformat()))
         sec = re.search(r"<h2>Next departures</h2>(.*?)<h2>", page, re.S).group(1)
         self.assertIn("does not cover today", sec)
-        self.assertNotRegex(visible(sec), r"\b\d\d:\d\d\b")
+        self.assertNotRegex(visible(strip_asof(sec)), r"\b\d\d:\d\d\b")
         self.assertIn("may be out of date", page)          # same date drives the summary
         self.assertNotIn('<table class="sum">', page)
 
@@ -1075,7 +1084,7 @@ class TestReReviewE1046cd2(unittest.TestCase):
                 self.assertEqual(ag["data"]["schedule_note"], api["schedule_note"])
                 self.assertIn("no sailing times are shown", html_)
                 self.assertNotIn("No sailings are scheduled", html_)
-                self.assertNotRegex(visible(html_), r"\b\d\d:\d\d\b")
+                self.assertNotRegex(visible(strip_asof(html_)), r"\b\d\d:\d\d\b")
         js = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web",
                                "index.html")).read()
         self.assertIn("d.schedule_status === 'unavailable'", js)
@@ -1456,7 +1465,7 @@ class TestReviewT8cd0d630(unittest.TestCase):
         self.assertIn("could not be read", api["schedule_note"])
         self.assertIn("no sailing times are shown", html_)
         self.assertNotIn("published timetable for today", html_)
-        self.assertNotRegex(visible(html_), r"\b\d\d:\d\d\b")
+        self.assertNotRegex(visible(strip_asof(html_)), r"\b\d\d:\d\d\b")
 
     def test_g1_real_feed_as_calendar_dates_only_gives_identical_boards(self):
         """A valid calendar_dates-only rendering of the real AT feed must bake
@@ -1817,7 +1826,7 @@ class TestReviewT27f4e5d5(unittest.TestCase):
                 self.assertEqual((ag["data"]["schedule_status"], ag["data"]["departures"]),
                                  ("unavailable", []), mode)
                 self.assertIn("no sailing times are shown", html_)
-                self.assertNotRegex(visible(html_), r"\b\d\d:\d\d\b")
+                self.assertNotRegex(visible(strip_asof(html_)), r"\b\d\d:\d\d\b")
                 # And every other terminal/time: nothing is built from it.
                 for code in sorted(geo["terminals"]):
                     for h in (6, 12, 18):
@@ -2165,7 +2174,7 @@ class TestReviewT40b2cbdf(unittest.TestCase):
                 self.assertEqual((ag["data"]["schedule_status"], ag["data"]["departures"]),
                                  ("unavailable", []), mode)
                 self.assertIn("no sailing times are shown", html_)
-                self.assertNotRegex(visible(html_), r"\b\d\d:\d\d\b")
+                self.assertNotRegex(visible(strip_asof(html_)), r"\b\d\d:\d\d\b")
                 for code in sorted(geo["terminals"]):
                     for h in (6, 12, 18):
                         b = journey.ferry_board(code, when.replace(hour=h))
@@ -2178,6 +2187,77 @@ class TestReviewT40b2cbdf(unittest.TestCase):
                 self.assertEqual(tt, lg_bytes, mode)
                 self.assertTrue(fb and fb["fallback"], mode)
                 self.assertTrue(any("calendar invalid" in q for q in fb["problems"]), (mode, fb))
+
+
+class TestDepartureAsOf(unittest.TestCase):
+    """Station and terminal boards carry the Auckland time they were built.
+
+    An AI assistant read a saved morning copy of /station/glen-eden in the
+    evening and could only guess it was stale. With a time on the board, any
+    reader of a saved copy can tell how old it is.
+    """
+
+    def test_rail_board_shows_auckland_time_from_aware_datetime(self):
+        utc = datetime(2026, 12, 14, 6, 13, 30, tzinfo=timezone.utc)  # 19:13 NZDT
+        html_ = "\n".join(pages._departure_html([], "at-live", as_of=utc,
+                                                live_href="/?station=glen-eden"))
+        self.assertIn('<time datetime="2026-12-14T19:13:30+13:00">', html_)
+        out = visible(html_)
+        self.assertIn("Departures as of 19:13 NZDT, Monday 14 December 2026", out)
+        self.assertIn('href="/?station=glen-eden"', html_)
+        self.assertIn('href="/llms.txt"', html_)
+        # Before the rows, so a truncated copy still carries the time.
+        self.assertLess(html_.index("Departures as of"), html_.index("No upcoming departures"))
+
+    def test_winter_time_is_nzst(self):
+        out = visible("\n".join(pages._departure_html(
+            [], "timetable", as_of="2027-06-04T11:30:00+00:00")))
+        self.assertIn("Departures as of 23:30 NZST, Friday 4 June 2027", out)
+
+    def test_missing_or_bad_as_of_falls_back_to_now_not_utc_or_crash(self):
+        fixed = datetime(2026, 12, 14, 19, 5, tzinfo=AKL)
+        with patch.object(journey, "akl_now", return_value=fixed):
+            for bad in (None, "not a time", "2026-12-14T08:00:00", 12345):
+                out = visible("\n".join(pages._departure_html([], "at-live", as_of=bad)))
+                self.assertIn("Departures as of 19:05 NZDT, Monday 14 December 2026", out, bad)
+
+    def test_station_page_carries_time_and_station_live_link(self):
+        st = pages.station_by_slug("glen-eden")
+        self.assertIsNotNone(st)
+        when = datetime(2026, 12, 14, 7, 40, tzinfo=AKL)
+        html_ = pages.station_page(st, {}, {}, departures=[], departure_source="at-live",
+                                   as_of=when)
+        self.assertIn("Departures as of 07:40 NZDT, Monday 14 December 2026", visible(html_))
+        self.assertIn('2026-12-14T07:40:00+13:00', html_)
+        self.assertEqual(html_.count('class="sub asof"'), 1)
+
+    def test_terminal_board_uses_its_own_clock_and_map_link(self):
+        board = {"status": "ok", "now": "2026-12-14T19:08:21.809457+13:00", "departures": []}
+        html_ = "\n".join(pages._ferry_departure_html([], board, "current",
+                                                      live_href="/?ferry=x"))
+        out = visible(html_)
+        self.assertIn("Departures as of 19:08 NZDT, Monday 14 December 2026", out)
+        self.assertIn("open the live map", out)
+        self.assertNotIn("open live departures", out)  # ferries have no live board
+        # Unavailable board still says when it was checked.
+        board_u = {"status": "unavailable", "note": "Calendar missing.", "now": board["now"]}
+        self.assertIn("Departures as of 19:08 NZDT",
+                      visible("\n".join(pages._ferry_departure_html([], board_u))))
+
+    def test_live_station_route_renders_current_time(self):
+        fixed = datetime(2026, 12, 14, 19, 13, tzinfo=AKL)
+
+        async def deps(name, checked):
+            return [], "at-live"
+
+        async def no_alerts():
+            return None
+        with patch.object(journey, "akl_now", return_value=fixed), \
+                patch.object(server, "_station_departures", deps), \
+                patch.object(server, "_station_alerts", no_alerts):
+            r = TestClient(server.app).get("/station/glen-eden")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Departures as of 19:13 NZDT, Monday 14 December 2026", visible(r.text))
 
 
 class TestSitemapStable(unittest.TestCase):

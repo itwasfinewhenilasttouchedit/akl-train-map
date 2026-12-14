@@ -705,9 +705,40 @@ def _delay_text(d: dict) -> str | None:
     return f"about {abs(diff)} min {word} (scheduled {d.get('scheduled')})"
 
 
+def _asof_html(as_of, live_href: str, live_label: str = "open live departures") -> list[str]:
+    """When this board was built, in Auckland time, plus where to get it fresh.
+
+    Search engines and AI assistants often read a saved copy of a page hours
+    later. Without a time on the board, a reader of that copy cannot tell an
+    old snapshot from the current one (an assistant read a morning copy of a
+    station page in the evening and could only guess it was out of date).
+    `as_of` is an aware datetime or an ISO string; None means now.
+    """
+    from datetime import datetime as _dt
+    when = as_of
+    if isinstance(when, str):
+        try:
+            when = _dt.fromisoformat(when)
+        except ValueError:
+            when = None
+    if not isinstance(when, _dt) or when.tzinfo is None:
+        when = journey.akl_now()
+    when = when.astimezone(journey.AKL)
+    shown = (f"{when:%H:%M} {when.tzname() or ''}, {when:%A} {when.day} "
+             f"{when:%B %Y}").replace("  ", " ")
+    return ['  <p class="sub asof">Departures as of <time datetime="'
+            + _esc(when.isoformat(timespec="seconds")) + '">' + _esc(shown) + '</time>. '
+            'If you are reading a saved copy of this page and that time is not a few minutes '
+            'ago, these times are out of date: <a href="' + _esc(live_href)
+            + '">' + _esc(live_label) + '</a>. Software and AI agents: current data is described '
+            'in <a href="/llms.txt">/llms.txt</a>.</p>']
+
+
 def _departure_html(departures: list[dict] | None, source: str,
-                    cancellations_checked: bool = True) -> list[str]:
+                    cancellations_checked: bool = True, as_of=None,
+                    live_href: str = "/") -> list[str]:
     rows = ['  <h2>Next departures</h2>']
+    rows.extend(_asof_html(as_of, live_href))
     if source == "at-live":
         rows.append('  <p class="sub">Showing the next services (live departures from Auckland '
                     'Transport). Where AT is tracking the train, the expected time is shown, with '
@@ -843,11 +874,12 @@ _OMIT = object()
 
 def station_page(station: dict, summary: dict, couples: dict, departures: list[dict] | None = None,
                  departure_source: str = "timetable", alerts=_OMIT,
-                 cancellations_checked: bool = True) -> str:
+                 cancellations_checked: bool = True, as_of=None) -> str:
     """`alerts` is the /api/alerts payload, None when it could not be read
     (rendered as "could not be loaded"), or omitted to leave the section out.
     `cancellations_checked` False makes a timetable board say AT's
-    cancellation data could not be checked."""
+    cancellation data could not be checked. `as_of` is when the departures
+    were read (aware datetime or ISO); None means now."""
     name = station["name"]
     slug = station_slug(name)
     routes = _routes_at(name)
@@ -867,7 +899,8 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
                 'showing delays, and otherwise from the timetable.</p>')
     body.append('    <a class="mapcta" href="/?station=' + _esc(slug) + '">Open live departures</a>')
     body.append('  </div>')
-    body.extend(_departure_html(departures, departure_source, cancellations_checked))
+    body.extend(_departure_html(departures, departure_source, cancellations_checked,
+                                as_of=as_of, live_href="/?station=" + slug))
     if alerts is not _OMIT:
         body.extend(_alerts_html(alerts if isinstance(alerts, dict) else None, name, routes))
 
@@ -953,7 +986,8 @@ def station_page(station: dict, summary: dict, couples: dict, departures: list[d
 
 
 def _ferry_departure_html(departures: list[dict] | None, board: dict | None = None,
-                          vessel_positions: str | None = None) -> list[str]:
+                          vessel_positions: str | None = None,
+                          live_href: str = "/") -> list[str]:
     """Same shape as _departure_html(), minus the live/timetable distinction.
 
     Ferries have no AT-live serviceinfo coverage measured yet (board.py's
@@ -971,6 +1005,7 @@ def _ferry_departure_html(departures: list[dict] | None, board: dict | None = No
     vessel is reporting (review t_e1046cd2 finding 3).
     """
     rows = ['  <h2>Next departures</h2>']
+    rows.extend(_asof_html((board or {}).get("now"), live_href, "open the live map"))
     if board and board.get("status") == "unavailable":
         rows.append('  <p class="warn">' + _esc(board.get("note") or "")
                     + ' So no sailing times are shown here. Check with the '
@@ -1092,7 +1127,8 @@ def terminal_page(terminal: dict, departures: list[dict] | None = None,
                 'Transport timetable.</p>'))
     body.append('    <a class="mapcta" href="/?ferry=' + _esc(slug) + '">Open the live map</a>')
     body.append('  </div>')
-    body.extend(_ferry_departure_html(departures, board, vessel_positions))
+    body.extend(_ferry_departure_html(departures, board, vessel_positions,
+                                      live_href="/?ferry=" + slug))
     # No "today is unusual" caveat is needed any more: the board decides each
     # trip from its exact GTFS service dates, and when it cannot it shows no
     # rows at all (journey.ferry_board).
