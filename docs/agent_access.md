@@ -84,6 +84,16 @@ Rate buckets share one table but each row stores its own expiry, so an hourly ch
 - **Scheduled vs live:** vehicles = live (positions may be interpolated, see `meta.positions`); rail departures = `live` when AT's board answered (per row `live` true = AT is tracking a vehicle and the time is AT's expected time; false = the time is AT's scheduled time, including when AT sent an expected time for an untracked service or flagged a service monitored without an expected time; see `board.to_departures`) and `scheduled` for the whole board when it fell back to GTFS (every row `live: false`); ferry departures = always `scheduled` (`vessel_tracked_live` only means a vessel is reporting on that trip); alerts = live. The unit tests cover the labelling with synthetic fixtures constructed to exercise each case; they are not observations from AT's live feed, and how often each case occurs in AT's feed has not been measured.
 - **Retention:** a timer started with the app (every `AGENT_PURGE_INTERVAL`, default 300 s, whether or not `AGENT_ACCESS` is on) purges expired codes, usage over 90 days, revoked keys after 30 days, empty accounts, and expired rate buckets. It no longer depends on someone onboarding.
 
+## Public MCP (no key)
+
+`POST /api/agent/public/mcp` serves the same read-only tools with no key, for AI
+apps that offer only OAuth or no auth (ChatGPT apps, Claude connectors). It is
+throttled before the body is read: `AGENT_PUBLIC_IP_HOURLY` (default 1200, per
+salted-hash IP bucket; AI platforms call from few shared addresses) and
+`AGENT_PUBLIC_GLOBAL_HOURLY` (default 12000). Nothing per caller is stored
+beyond the hourly rate bucket. Kill switch: `AGENT_PUBLIC_MCP=off` (503).
+Independent of `AGENT_ACCESS`. Privacy policy: `/privacy`.
+
 ## Launch status
 
 Agent access is on in production. Hardening items still to confirm here:

@@ -82,7 +82,13 @@ LIMITS = {
     "key_hour": _int_env("AGENT_KEY_HOURLY", 600),
     "key_day": _int_env("AGENT_KEY_DAILY", 5000),
     "rotate_key_day": _int_env("AGENT_ROTATE_DAILY", 10),
+    # Keyless public MCP. Per client-IP bucket AND a global cap: AI platforms
+    # call from a few shared servers, so the per-IP cap is generous and the
+    # global cap is what bounds load. Every tool reads cached state, never AT.
+    "public_ip_hour": _int_env("AGENT_PUBLIC_IP_HOURLY", 1200),
+    "public_global_hour": _int_env("AGENT_PUBLIC_GLOBAL_HOURLY", 12000),
 }
+PUBLIC_MCP_PATH = "/api/agent/public/mcp"
 MAX_BODY = 8192
 MAX_QUERY_VALUE = 80
 NO_STORE = {"Cache-Control": "no-store"}
@@ -98,6 +104,16 @@ def enabled() -> bool:
     and the keyless next.txt boards stay up.
     """
     return os.environ.get("AGENT_ACCESS", "off").strip().lower() == "on"
+
+
+def public_enabled() -> bool:
+    """Keyless public MCP: ON unless AGENT_PUBLIC_MCP=off.
+
+    Independent of AGENT_ACCESS. It serves the same public data as the map
+    and next.txt, read-only and rate-limited, so it needs no key; this is its
+    own kill switch.
+    """
+    return os.environ.get("AGENT_PUBLIC_MCP", "on").strip().lower() != "off"
 
 
 @dataclass
@@ -545,7 +561,7 @@ def parse_json(raw: bytes):
     return msg
 
 
-async def handle_mcp(ctx: Context, msg) -> JSONResponse | Response:
+async def handle_mcp(ctx: Context, msg, public: bool = False) -> JSONResponse | Response:
     if has_invalid_unicode(msg):
         return _rpc_error(None, -32700, "parse error: strings must be valid Unicode", 400)
     if isinstance(msg, list):
@@ -575,7 +591,9 @@ async def handle_mcp(ctx: Context, msg) -> JSONResponse | Response:
                                    "Every tool result has meta.data_kind (live / scheduled / "
                                    "reference), freshness and attribution: keep the AT "
                                    "attribution and never present scheduled times as live. "
-                                   "Docs: " + DOCS_URL)}
+                                   + ("No key needed on this public endpoint; it is "
+                                      "rate-limited. " if public else "")
+                                   + "Docs: " + DOCS_URL)}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -1059,6 +1077,44 @@ def register(app: FastAPI, ctx: Context) -> None:
                 endpoint = "mcp:" + params["name"]
         _record(row, endpoint)
         return await handle_mcp(ctx, msg)
+
+    @app.post(PUBLIC_MCP_PATH)
+    async def agent_public_mcp(request: Request):
+        """Keyless, read-only MCP for AI apps that cannot hold an API key
+        (ChatGPT apps and Claude connectors offer OAuth or no auth only).
+
+        Same tools and payloads as the keyed endpoint. Throttled before the
+        body is read. Stores nothing per caller beyond the salted-hash rate
+        bucket, which expires with its hour.
+        """
+        if not public_enabled():
+            return _json({"error": "the public MCP endpoint is switched off",
+                          "docs": DOCS_URL}, 503)
+        origin = request.headers.get("origin")
+        if origin and origin.rstrip("/") not in (SITE, "https://www.hoki.co.nz"):
+            return _json({"error": "origin not allowed"}, 403)
+        ipb = ctx.bucket(ctx.client_ip(request))
+        if not auth.allow_rate("agent-pub-ip:" + ipb, LIMITS["public_ip_hour"], 3600):
+            return _json({"error": "too many requests from this address, try later"}, 429,
+                         {"Retry-After": "600"})
+        if not auth.allow_rate("agent-pub-global", LIMITS["public_global_hour"], 3600):
+            return _json({"error": "Hoki is busy, try later"}, 429, {"Retry-After": "300"})
+        problem = transport_problem(request)
+        if problem is not None:
+            return _rpc_error(None, -32600, problem[1], problem[0])
+        try:
+            raw = await read_capped(request)
+        except BodyTooLarge:
+            return _rpc_error(None, -32600, "request too large", 413)
+        try:
+            msg = json.loads(raw or b"null")
+        except (ValueError, RecursionError):
+            return _rpc_error(None, -32700, "parse error", 400)
+        return await handle_mcp(ctx, msg, public=True)
+
+    @app.get(PUBLIC_MCP_PATH)
+    async def agent_public_mcp_get() -> Response:
+        return Response(status_code=405, headers={"Allow": "POST", **NO_STORE})
 
     @app.get("/api/agent/mcp")
     async def agent_mcp_get() -> Response:

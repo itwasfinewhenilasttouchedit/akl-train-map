@@ -2407,6 +2407,12 @@ async def ferry_route_page(slug: str) -> Response:
     return _tt_html(pages.ferry_page(*hit))
 
 
+@app.get("/privacy")
+async def privacy() -> Response:
+    # Static text: the shell cache policy, like the timetable pages.
+    return _tt_html(pages.privacy_page())
+
+
 @app.get("/sitemap.xml")
 async def sitemap_xml() -> Response:
     # Built from the station list and LINES, so a new station in a rebuilt

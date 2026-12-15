@@ -619,6 +619,7 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
 {body}
   <footer>
     {footer}
+    <p><a href="/privacy">Privacy</a></p>
   </footer>
 </main>
 </body>
@@ -1846,6 +1847,76 @@ def timetables_index() -> str:
                   jsonld=jsonld, footer=TT_FOOTER)
 
 
+def privacy_page() -> str:
+    """What Hoki collects. Every claim here is checked against the code:
+    accesslog.py, feedback.py, auth.py, agent_access.py, agent_api.py and
+    the map's localStorage keys. Change this page when any of those change."""
+    body = """
+  <p class="sub">Last updated 15 December 2026.</p>
+  <p>Hoki is an independent site showing Auckland trains and ferries. It is not
+  affiliated with Auckland Transport. It has no ads, uses no third-party analytics
+  and sells nothing about anyone.</p>
+
+  <h2>Looking at the map and pages</h2>
+  <ul>
+    <li>You do not need an account. Hoki sets no cookies when you view pages.</li>
+    <li>Display settings and favourite stations are kept in your browser&rsquo;s
+    local storage on your device.</li>
+    <li>Our server keeps an access log: time, IP address, page requested, response
+    status and size, referring page and browser name. We use it only for our own
+    traffic statistics, shown on a private dashboard, and to deal with abuse. Log
+    files are rotated by size, so the oldest entries are deleted as new traffic
+    arrives. The statistics built from them, which can include IP addresses, have no
+    fixed expiry.</li>
+    <li>Traffic passes through Cloudflare, which protects and delivers the site and
+    processes IP addresses under
+    <a href="https://www.cloudflare.com/privacypolicy/">its own privacy policy</a>.</li>
+    <li>The map background is loaded by your browser from Esri (ArcGIS), which
+    receives your IP address when it serves those map tiles.</li>
+  </ul>
+
+  <h2>Reports and votes</h2>
+  <ul>
+    <li>Train reports are anonymous. We keep what you enter (train, category,
+    severity, note, carriage, time) and no name or contact details.</li>
+    <li>To stop double votes your browser makes a random token. We store only a salted
+    hash of it.</li>
+  </ul>
+
+  <h2>Fleet accounts</h2>
+  <p>If you sign in to track fleet progress we keep your email address and username.
+  Signing in sets one session cookie, which lasts up to 30 days.</p>
+
+  <h2>AI assistants and apps</h2>
+  <ul>
+    <li>The no-key text boards (<code>/station/&hellip;/next.txt</code>) and the public
+    MCP endpoint need no account. Their requests appear in the access log like any
+    page. The IP address there is usually the AI provider&rsquo;s server, not
+    yours. We do not log what an assistant asks the MCP endpoint, and the IP is held
+    only as a salted hash for up to an hour, for rate limiting.</li>
+    <li>For an agent API key we keep the operator&rsquo;s email address and the
+    agent&rsquo;s name, and delete them 30 days after the last key is revoked. Keys
+    are stored only as hashes. Usage is counted per key per day, without IP addresses,
+    and those counts are deleted after 90 days.</li>
+    <li>Anything you type into an AI assistant is handled by that assistant&rsquo;s
+    provider under its own policy. Hoki receives only the requests the assistant
+    sends to us.</li>
+  </ul>
+
+  <h2>Data we show</h2>
+  <p>Train and ferry data is Auckland Transport&rsquo;s open data, used under
+  <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</p>
+
+  <h2>Questions</h2>
+  <p>Open an issue on
+  <a href="https://github.com/itwasfinewhenilasttouchedit/akl-train-map/issues">GitHub</a>.
+  Issues there are public, so leave out anything personal.</p>
+"""
+    return _shell(title="Privacy | Hoki", desc="What Hoki collects when you use the map, "
+                  "reports, Fleet accounts and AI assistants, and how long it is kept.",
+                  canonical=f"{SITE}/privacy", h1="Privacy", body=body)
+
+
 def timetable_urls() -> list[str]:
     """Every timetable page path, for the sitemap and the tests."""
     urls = ["/timetables"]
@@ -1877,6 +1948,7 @@ def sitemap() -> str:
     urls += [f"{SITE}/line/{s}" for s in LINES]
     urls += [f"{SITE}/station/{station_slug(s['name'])}" for s in stations()]
     urls += [f"{SITE}/terminal/{terminal_slug(t['name'])}" for t in ferry_terminals()]
+    urls.append(f"{SITE}/privacy")
     built = tt.data().get("built") if tt.data() else None
     tt_urls = [f"{SITE}{u}" for u in timetable_urls()] if built else []
     rows = [f"<url><loc>{u}</loc><lastmod>{SITEMAP_LASTMOD}</lastmod><changefreq>"
