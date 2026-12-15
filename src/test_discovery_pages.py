@@ -2375,6 +2375,50 @@ class TestNextTxt(unittest.TestCase):
         self.assertNotIn("It stays off", body)
 
 
+class TestPrivacyAndPublicMcp(unittest.TestCase):
+    """App directories require a privacy policy URL and a keyless MCP server."""
+
+    def test_privacy_page(self):
+        r = TestClient(server.app).get("/privacy")
+        self.assertEqual(r.status_code, 200)
+        b = r.text
+        self.assertIn('<link rel="canonical" href="https://hoki.co.nz/privacy">', b)
+        for fact in ("access log", "Cloudflare", "Esri", "salted hash", "30 days",
+                     "90 days", "MCP endpoint need no account", "uses no third-party analytics"):
+            self.assertIn(fact, re.sub(r"\s+", " ", b), fact)
+        self.assertIn("not affiliated with Auckland Transport", re.sub(r"\s+", " ", b))
+        self.assertEqual(TestClient(server.app).head("/privacy").status_code, 200)
+
+    def test_privacy_linked_and_in_sitemap(self):
+        c = TestClient(server.app)
+        self.assertIn('href="/privacy"', c.get("/timetables").text)
+        self.assertIn("<loc>https://hoki.co.nz/privacy</loc>", c.get("/sitemap.xml").text)
+
+    def test_public_mcp_on_real_app_stores_no_raw_ip(self):
+        import sqlite3, tempfile, auth, pathlib
+        tmp = pathlib.Path(tempfile.mkdtemp()) / "state.db"
+        with patch.object(auth, "DB_PATH", tmp):
+            auth.init_db()
+            self._public_call()
+            with sqlite3.connect(tmp) as db:
+                buckets = [b for (b,) in db.execute("SELECT bucket FROM fleet_rate_limit")]
+        self.assertTrue(any(b.startswith("agent-pub-ip:") for b in buckets), buckets)
+        self.assertFalse(any("203.0.113" in b for b in buckets), "raw IP stored")
+
+    def _public_call(self):
+        c = TestClient(server.app)
+        h = {"Accept": "application/json", "CF-Connecting-IP": "203.0.113.77"}
+        r = c.post("/api/agent/public/mcp", headers=h, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_stations", "arguments": {}}})
+        self.assertEqual(r.status_code, 200)
+        names = {s["name"] for s in r.json()["result"]["structuredContent"]["data"]["stations"]}
+        self.assertIn("Glen Eden", names)
+        key = server._bucket("203.0.113.77")
+        self.assertNotIn("203.0.113", key)
+        self.assertEqual(len(key), 32)
+
+
 class TestSitemapStable(unittest.TestCase):
     def test_same_urls_and_terminals_present(self):
         c = TestClient(server.app)

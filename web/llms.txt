@@ -26,6 +26,16 @@ cannot, tell the person the times are out of date instead of presenting them.
 The HTML station pages (`/station/<station>`) carry the same `Departures as
 of` time.
 
+## Public MCP server (no key)
+
+For AI apps and connectors that cannot hold an API key:
+
+    POST https://hoki.co.nz/api/agent/public/mcp
+
+MCP over Streamable HTTP (JSON responses, no streaming), no authentication.
+Same read-only tools and data as the keyed MCP endpoint below. Rate-limited
+per caller address and overall; on 429, wait for `Retry-After`.
+
 For repeated or bulk use (reminders, vehicles, alerts, many stations) get a
 key and use the API below.
 
@@ -33,7 +43,7 @@ key and use the API below.
 
 Agent API access is on. If it is ever switched off, every keyed endpoint
 answers `503 {"error": "agent access is switched off"}`; the keyless text
-boards above are not affected.
+boards and the public MCP server above are not affected.
 
 ## Get a key (two calls, one human step)
 

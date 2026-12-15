@@ -837,4 +837,73 @@ for secret in [code1, code2, code3, key1, key2, key3, k, "op@example.test", "vic
 check("agent verification email failed: other (RuntimeError)" in logs, "send failure logged by class only")
 check("smtp down" not in logs, "exception text never logged")
 
+# ---- keyless public MCP -----------------------------------------------------------------
+PUB = agent_api.PUBLIC_MCP_PATH
+PJ = {"Accept": "application/json, text/event-stream"}
+
+
+def prpc(method, params=None, rid=1, h=None):
+    msg = {"jsonrpc": "2.0", "id": rid, "method": method}
+    if params is not None:
+        msg["params"] = params
+    return c.post(PUB, json=msg, headers={**PJ, **(h or ip(60))})
+
+
+os.environ["AGENT_ACCESS"] = "off"
+r = prpc("initialize", INIT)
+check(r.status_code == 200 and r.json()["result"]["serverInfo"]["name"] == "hoki",
+      "public MCP works with no key, even with keyed agent access off")
+check("No key needed" in r.json()["result"]["instructions"], "public instructions say keyless")
+check(c.post("/api/agent/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+             headers=PJ).status_code == 503, "keyed MCP still obeys AGENT_ACCESS")
+os.environ["AGENT_ACCESS"] = "on"
+tools = prpc("tools/list").json()["result"]["tools"]
+check({t["name"] for t in tools} == agent_api._TOOL_NAMES
+      and all(t["annotations"]["readOnlyHint"] for t in tools), "public tools are the read-only set")
+r = prpc("tools/call", {"name": "station_departures", "arguments": {"station": "Newmarket"}}).json()["result"]
+check(r["isError"] is False and r["structuredContent"]["meta"]["data_kind"] == "live"
+      and "risk" not in json.dumps(r["structuredContent"]), "public tools/call, no rider risk data")
+check(prpc("tools/call", {"name": "station_departures", "arguments": {}}).json()["result"]["isError"],
+      "public bad args are isError")
+check(prpc("tools/call", {"name": "delete_everything", "arguments": {}}).json()["error"]["code"] == -32602,
+      "public unknown tool")
+r = c.post(PUB, content=b"{not json", headers={**PJ, "content-type": "application/json", **ip(60)})
+check(r.json()["error"]["code"] == -32700, "public parse error")
+check(c.post(PUB, content=b"x" * (agent_api.MAX_BODY + 1),
+             headers={**PJ, "content-type": "application/json", **ip(60)}).status_code == 413,
+      "public body cap")
+check(c.post(PUB, content=b"{}", headers={"content-type": "text/plain", **ip(60)}).status_code == 415,
+      "public content-type enforced")
+check(c.post(PUB, json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+             headers={**PJ, "Origin": "https://evil.example", **ip(60)}).status_code == 403,
+      "public origin guard")
+check(c.get(PUB).status_code == 405, "public GET is 405")
+check(prpc("ping").headers.get("cache-control") == "no-store", "public responses no-store")
+
+# Per-address cap: one address is cut off, another still served.
+old = dict(agent_api.LIMITS)
+agent_api.LIMITS["public_ip_hour"] = 3
+codes = [prpc("ping", h=ip(61)).status_code for _ in range(5)]
+check(codes[:3] == [200] * 3 and codes[3:] == [429, 429], "public per-address limit: %s" % codes)
+check(prpc("ping", h=ip(61)).headers.get("retry-after"), "429 carries Retry-After")
+check(prpc("ping", h=ip(62)).status_code == 200, "other address unaffected")
+# Global cap bounds total load whatever the address.
+agent_api.LIMITS["public_ip_hour"] = 10 ** 6
+agent_api.LIMITS["public_global_hour"] = 0
+check(prpc("ping", h=ip(63)).status_code == 429, "public global limit")
+agent_api.LIMITS.update(old)
+
+# A throttled caller costs no body read.
+agent_api.LIMITS["public_ip_hour"] = 0
+check(c.post(PUB, content=b"{not json", headers={**PJ, "content-type": "application/json",
+                                                **ip(64)}).status_code == 429,
+      "throttled before parsing")
+agent_api.LIMITS.update(old)
+
+os.environ["AGENT_PUBLIC_MCP"] = "off"
+r = prpc("ping", h=ip(65))
+check(r.status_code == 503 and "switched off" in r.json()["error"], "public kill switch")
+os.environ.pop("AGENT_PUBLIC_MCP")
+check(agent_api.public_enabled() is True, "public MCP defaults ON")
+
 print(f"test_agent_access: {n_ok} checks passed")

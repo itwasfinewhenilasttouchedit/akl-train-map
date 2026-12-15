@@ -15,6 +15,9 @@ to agents, read-only. Full reference: https://hoki.co.nz/llms.txt
 fresh on every request. Fetch it each time; never answer from a search
 snippet or an earlier copy. Check its `As of:` line against the current time.
 
+MCP clients that cannot hold a key can use the public, rate-limited MCP
+server at `https://hoki.co.nz/api/agent/public/mcp` (same tools, no auth).
+
 ## Before the first call: get a key (needs your operator once)
 
 1. Ask the user for their email address and choose an agent name.
