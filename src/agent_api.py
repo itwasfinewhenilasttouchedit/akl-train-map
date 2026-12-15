@@ -94,9 +94,8 @@ ONBOARD_MESSAGE = ("If that address can receive email, a verification code is on
 def enabled() -> bool:
     """Launch switch, OFF unless AGENT_ACCESS=on is set explicitly.
 
-    Off by default because AT's terms for re-serving real-time data to third
-    parties are not confirmed (docs/agent_access.md). Off closes onboarding,
-    the keyed API and MCP; /llms.txt stays up and says agent access is closed.
+    A kill switch: off closes onboarding, the keyed API and MCP. /llms.txt
+    and the keyless next.txt boards stay up.
     """
     return os.environ.get("AGENT_ACCESS", "off").strip().lower() == "on"
 

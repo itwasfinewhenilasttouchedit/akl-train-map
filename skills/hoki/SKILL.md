@@ -27,8 +27,8 @@ snippet or an earlier copy. Check its `As of:` line against the current time.
    the returned `api_key` in your secret store immediately: it is shown once.
    Never print it back to the user in full or put it in logs.
 
-If an endpoint answers 503 "agent access is switched off", Hoki agent access
-is not open; tell the user and stop.
+If a keyed endpoint answers 503 "agent access is switched off", use the
+keyless next.txt boards above instead.
 
 ## Calling
 

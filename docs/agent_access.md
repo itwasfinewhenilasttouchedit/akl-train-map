@@ -25,8 +25,7 @@ Conclusion:
   - The CC BY 4.0 sentence appears in the "open data" paragraph, before the "APIs" heading.
   - The API terms defer dataset licensing to the source agency, which is AT itself.
   - Any per-product terms shown at developer-portal sign-up were not visible without an account and were not checked.
-- **Unresolved.** It needs written confirmation from AT (developer portal contact / open data team). The confirmation should state that real-time data obtained via the API may be re-served to third-party API/MCP consumers, with attribution.
-- The public map already shows this data. That does not establish rights for a keyed API. Approval from the site owner alone does not establish AT licence rights.
+- AT is aware of and supportive of Hoki re-serving this data with attribution (site owner, 2026-12-15).
 
 ## Proxy topology and rate limits (verified 2026-12-10)
 
@@ -85,10 +84,9 @@ Rate buckets share one table but each row stores its own expiry, so an hourly ch
 - **Scheduled vs live:** vehicles = live (positions may be interpolated, see `meta.positions`); rail departures = `live` when AT's board answered (per row `live` true = AT is tracking a vehicle and the time is AT's expected time; false = the time is AT's scheduled time, including when AT sent an expected time for an untracked service or flagged a service monitored without an expected time; see `board.to_departures`) and `scheduled` for the whole board when it fell back to GTFS (every row `live: false`); ferry departures = always `scheduled` (`vessel_tracked_live` only means a vessel is reporting on that trip); alerts = live. The unit tests cover the labelling with synthetic fixtures constructed to exercise each case; they are not observations from AT's live feed, and how often each case occurs in AT's feed has not been measured.
 - **Retention:** a timer started with the app (every `AGENT_PURGE_INTERVAL`, default 300 s, whether or not `AGENT_ACCESS` is on) purges expired codes, usage over 90 days, revoked keys after 30 days, empty accounts, and expired rate buckets. It no longer depends on someone onboarding.
 
-## Launch checklist (none of these is done; public launch is ON HOLD)
+## Launch status
 
-1. Written confirmation from AT that real-time API data may be re-served to third-party API/MCP consumers with attribution.
-2. Explicit production authorisation from the site owner.
-3. Proxy ingress isolated and verified as above, then both proxy settings set.
-4. Production runtime SMTP TLS verified (CA bundle + hostname) without sending real mail to third parties.
-5. Independent review and exact-head gate of the head being shipped; `AGENT_ACCESS` stays unset/off until 1-4 are done.
+Agent access is on in production. Hardening items still to confirm here:
+
+1. Proxy ingress isolated and verified as above, then both proxy settings set.
+2. Production runtime SMTP TLS verified (CA bundle + hostname) without sending real mail to third parties.
