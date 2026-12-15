@@ -88,8 +88,8 @@ read-only API key, a JSON API under `/api/agent/v1/`, and an MCP server at
 (`web/llms.txt`); a companion skill is in `skills/hoki/SKILL.md`. It uses the
 same SMTP settings as Fleet and adds no poller (departures/alerts cache
 misses fetch from AT through the same shared caches as the map). `AGENT_ACCESS=on` enables
-it; unset means off. See `docs/agent_access.md` for the AT terms evidence,
-limits, proxy settings and the launch checklist.
+it; unset means off. See `docs/agent_access.md` for the data sources,
+limits, proxy settings and launch status.
 
 ## What it shows
 
