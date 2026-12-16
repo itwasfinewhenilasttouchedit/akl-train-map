@@ -40,11 +40,13 @@ import re
 import statistics
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import journey   # noqa: E402
 import live      # noqa: E402
 import timetables as tt   # noqa: E402
+import day_trips          # noqa: E402
 
 SITE = "https://hoki.co.nz"
 DISPLAY_NAMES = {"Fruitvale": "Fruitvale Rd", "Waitemata": "Waitematā"}
@@ -668,7 +670,7 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
   <footer>
     {footer}
     <p><a href="/stations">All stations</a> &middot; <a href="/timetables">Timetables</a>
-    &middot; <a href="/privacy">Privacy</a></p>
+    &middot; <a href="/day-trips">Day trips</a> &middot; <a href="/privacy">Privacy</a></p>
   </footer>
 </main>
 </body>
@@ -1952,6 +1954,86 @@ def stations_index() -> str:
                   jsonld=jsonld, footer=TT_FOOTER)
 
 
+def day_trips_index() -> str:
+    title = "Auckland day trips by train and ferry"
+    desc = "Four Auckland day trips by public transport, with train and ferry timetables and sources for each stop."
+    url = f"{SITE}/day-trips"
+    items = [(g['title'], f"{url}/{slug}") for slug, g in day_trips.GUIDES.items()]
+    body = ['<p>Start with one of four Auckland day trips. Check both the journey out and the journey home before you leave.</p>', '<ul>']
+    for slug, g in day_trips.GUIDES.items():
+        body.append(f'<li><a href="/day-trips/{_esc(slug)}">{_esc(g["title"])}</a>'
+                    f' &mdash; {_esc(g["summary"])}</li>')
+    body.append('</ul>')
+    return _shell(title=f"{title} | Hoki", desc=desc, canonical=url, h1=title,
+                  body='\n'.join(body), jsonld=_webpage_ld(title, url, desc, items, title)
+                  + _breadcrumb([('Home', f'{SITE}/'), ('Day trips', url)]))
+
+
+def day_trip_page(slug: str, guide: dict, day) -> str:
+    title, desc = guide['title'], guide['summary']
+    url = f'{SITE}/day-trips/{slug}'
+    route = guide['route']
+    ferry = route not in LINES
+    hit = tt.ferry_by_slug(route) if ferry else None
+    entry = hit[1] if hit else (_line_entry(route) if not ferry else None)
+    overview = f'/ferry/{route}' if hit else (f'/line/{route}#timetables' if entry else '/timetables')
+    origin, dest = guide['origin'], guide['destination']
+    origin_name = 'Downtown Ferry Terminal' if ferry else _disp(origin)
+    dest_name = 'Matiatia' if dest == 'Waiheke' else dest
+    body = [f'<p>{_esc(desc)}</p>', '<h2>Getting there and back</h2>',
+            f'<p>From <a href="{_esc(guide["origin_path"])}">{_esc(origin_name)}</a> '
+            f'to <a href="{_esc(guide["destination_path"])}">{_esc(dest_name)}</a>. '
+            f'Use the <a href="{day_trips.PLANNER}">Auckland Transport journey planner</a> '
+            'for your exact departure, disruptions and local connections to each stop.</p>',
+            f'<form method="get" action="/day-trips/{_esc(slug)}">'
+            f'<label for="trip-date">Travel date (Auckland)</label> '
+            f'<input id="trip-date" name="date" type="date" value="{day.isoformat()}" required> '
+            '<button type="submit">Check date</button></form>']
+    gi, reason = (day_trips.schedule_group(tt.data(), entry, day) if entry else
+                  (None, 'Timetables are not available for this route in this build.'))
+    if gi is None:
+        body.append(f'<p class="warn">{_esc(reason)}</p>')
+    for label, start, end in [('Outbound', origin, dest), ('Return', dest, origin)]:
+        body.append(f'<h3>{label}</h3>')
+        found = False
+        if entry is not None and gi is not None:
+            for direction in entry['dirs']:
+                patterns = day_trips.ride_patterns(direction, gi, start, end)
+                if not patterns:
+                    continue
+                if not ferry:
+                    patterns = {(): set().union(*patterns.values())}
+                found = True
+                group = entry['groups'][gi]
+                href = ferry_url(entry, direction, group) if ferry else line_tt_url(route, direction, group)
+                for via, times in sorted(patterns.items()):
+                    lo, hi = min(times), max(times)
+                    minutes = f'{lo}–{hi}' if lo != hi else str(lo)
+                    pattern = (' via ' + ', '.join(via) if via else ' without intermediate stops') if ferry else ''
+                    body.append(f'<p>{minutes} min scheduled ride{_esc(pattern)}. '
+                                f'<a href="{_esc(href)}">{label} timetable: '
+                                f'{_esc(_disp(direction["from"]))} to {_esc(_disp(direction["to"]))}</a>.</p>')
+        if not found:
+            if gi is not None:
+                body.append('<p>No direct ride is shown in this timetable for this direction and date.</p>')
+            body.append(f'<p><a href="{_esc(overview)}">Route timetables</a> or '
+                        f'<a href="{day_trips.PLANNER}">plan the {label.lower()} trip with Auckland Transport</a>.</p>')
+    if gi is not None:
+        body.append('<p class="sub">Scheduled ride times, not live predictions. Check your exact trip before setting out.</p>')
+    body.append('<h2>Places to visit</h2><ol>')
+    for stop in guide['stops']:
+        source = stop['source_url']
+        body.append(f'<li><h3>{_esc(stop["place"])}</h3><p>{_esc(stop["description"])} '
+                    f'<a href="{_esc(source)}">Source: {_esc(urlsplit(source).hostname)}</a>.</p></li>')
+    body.append(f'</ol><p class="sub">Sources checked <time datetime="{day_trips.CHECKED}">'
+                '16 December 2026</time>. <a href="https://github.com/itwasfinewhenilasttouchedit/akl-train-map/issues">'
+                'Suggest a correction</a>.</p><p><a href="/day-trips">All day trips</a></p>')
+    return _shell(title=f'{title} | Hoki', desc=desc, canonical=url, h1=title, body='\n'.join(body),
+                  jsonld=_breadcrumb([('Home', f'{SITE}/'), ('Day trips', f'{SITE}/day-trips'), (title, url)]),
+                  footer=TT_FOOTER + ' Auckland Transport data: <a href="https://creativecommons.org/licenses/by/4.0/">'
+                  'CC BY 4.0</a>. Hoki is not affiliated with Auckland Transport.')
+
+
 def privacy_page() -> str:
     """What Hoki collects. Every claim here is checked against the code:
     accesslog.py, feedback.py, auth.py, agent_access.py, agent_api.py and
@@ -2062,6 +2144,8 @@ def sitemap() -> str:
             for u in urls]
     rows += [f"<url><loc>{_esc(u)}</loc><lastmod>{_esc(built)}</lastmod>"
              "<changefreq>weekly</changefreq></url>" for u in tt_urls]
+    rows += [f'<url><loc>{SITE}{p}</loc><lastmod>{day_trips.CHECKED}</lastmod></url>'
+             for p in ['/day-trips'] + [f'/day-trips/{slug}' for slug in day_trips.GUIDES]]
     rows = "\n".join(rows)
     return ('<?xml version="1.0" encoding="UTF-8"?>\n'
             '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'

@@ -158,6 +158,7 @@ jobs:
           # redirects; localhost/no-host probes must remain no-ops too.
           ARCHIVE_DB=off python src/test_canonical.py
           python src/test_seo.py
+          python src/test_day_trips.py
           python src/test_timetables.py
           python src/test_station_page.py
           # Terminal sailing summaries, station delays/alerts/cancellations,

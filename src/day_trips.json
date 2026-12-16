@@ -1,0 +1,118 @@
+{
+  "cornwall-park": {
+    "title": "Cornwall Park and One Tree Hill by train",
+    "summary": "Visit Cornwall Park, climb Maungakiekie and finish at Stardome.",
+    "origin": "Waitemata",
+    "destination": "Greenlane",
+    "route": "southern-onehunga",
+    "origin_path": "/station/waitemata",
+    "destination_path": "/station/greenlane",
+    "stops": [
+      {
+        "place": "Cornwall Park",
+        "description": "Start with the park’s lawns, gardens and woodlands.",
+        "source_url": "https://www.aucklandnz.com/explore/cornwall-park",
+        "quote": "with lush lawns, flower gardens, native trees, and woodlands that are perfect for leisurely strolls, picnics, and outdoor sports."
+      },
+      {
+        "place": "Maungakiekie / One Tree Hill",
+        "description": "Continue to the volcanic cone for views across the city and harbour.",
+        "source_url": "https://www.aucklandnz.com/explore/cornwall-park",
+        "quote": "One Tree Hill, a volcanic cone that offers stunning views of the city and harbour."
+      },
+      {
+        "place": "Te Whatu Stardome",
+        "description": "Finish with a planetarium show in the indoor dome.",
+        "source_url": "https://www.aucklandnz.com/explore/stardome-observatory-planetarium",
+        "quote": "you can enjoy live presenter-led shows and films in the state-of-the-art 360-degree indoor dome planetarium"
+      }
+    ]
+  },
+  "newmarket-domain": {
+    "title": "Newmarket and Auckland Domain by train",
+    "summary": "Pair Newmarket with the Domain Wintergardens and Auckland Museum.",
+    "origin": "Waitemata",
+    "destination": "Newmarket",
+    "route": "southern-onehunga",
+    "origin_path": "/station/waitemata",
+    "destination_path": "/station/newmarket",
+    "stops": [
+      {
+        "place": "Newmarket shopping precinct",
+        "description": "Start in Newmarket’s shopping and entertainment precinct.",
+        "source_url": "https://newmarket.co.nz/",
+        "quote": "Auckland’s premier fashion, shopping and entertainment precinct."
+      },
+      {
+        "place": "Domain Wintergardens",
+        "description": "See two glasshouses with temperate and tropical plants and a courtyard with a fishpond.",
+        "source_url": "https://www.aucklandnz.com/explore/auckland-domain",
+        "quote": "These two large glasshouses exhibit temperate or tropical plants and are surrounded by an enclosed courtyard with a fishpond and fountains."
+      },
+      {
+        "place": "Auckland War Memorial Museum",
+        "description": "Visit the exhibitions across three floors in the museum’s heritage building.",
+        "source_url": "https://www.aucklandmuseum.com/visit",
+        "quote": "Housed in one of the country's finest heritage buildings, the Museum's three floors tell the story of New Zealand."
+      }
+    ]
+  },
+  "devonport": {
+    "title": "Devonport village and headlands by ferry",
+    "summary": "Explore Victoria Road, Takarunga and the Torpedo Bay Navy Museum.",
+    "origin": "Downtown",
+    "destination": "Devonport",
+    "route": "devonport-downtown",
+    "origin_path": "/terminal/ferry-terminal-downtown",
+    "destination_path": "/terminal/ferry-terminal-devonport",
+    "stops": [
+      {
+        "place": "Victoria Road",
+        "description": "Browse the village’s shops and galleries or stop for something to eat.",
+        "source_url": "https://www.aucklandnz.com/explore/devonport",
+        "quote": "Shop along Victoria Road for eateries, gift shops, boutiques, home décor stores, and fine-art galleries."
+      },
+      {
+        "place": "Takarunga / Mount Victoria",
+        "description": "Visit Takarunga for views of the coastline and remnants of pā terracing.",
+        "source_url": "https://www.aucklandnz.com/explore/devonport",
+        "quote": "visit Takarunga for breathtaking views of the coastline and remnants of pā terracing and storage pits."
+      },
+      {
+        "place": "Torpedo Bay Navy Museum",
+        "description": "Explore New Zealand’s naval history and memorabilia.",
+        "source_url": "https://www.aucklandnz.com/explore/devonport",
+        "quote": "learn about New Zealand's naval history and memorabilia at the Torpedo Bay Navy Museum."
+      }
+    ]
+  },
+  "waiheke": {
+    "title": "Oneroa art and beaches by ferry",
+    "summary": "Visit the Waiheke Community Art Gallery and explore Oneroa and Little Oneroa.",
+    "origin": "Downtown",
+    "destination": "Waiheke",
+    "route": "waiheke-downtown",
+    "origin_path": "/terminal/ferry-terminal-downtown",
+    "destination_path": "/terminal/ferry-terminal-waiheke",
+    "stops": [
+      {
+        "place": "Waiheke Community Art Gallery",
+        "description": "Start with exhibitions by local artists at the community gallery.",
+        "source_url": "https://www.waihekeartgallery.org.nz/",
+        "quote": "Across our three exhibition spaces we exhibit the work of more than 100 local artists."
+      },
+      {
+        "place": "Oneroa village and beach",
+        "description": "Explore the village’s shops and galleries, then head to the sandy beach below it.",
+        "source_url": "https://www.aucklandnz.com/explore/waiheke-island",
+        "quote": "graced with one kilometre of sprawling sandy beach at its base. The bustling village is filled with lively bars and restaurants, boutique shopping experiences, and a host of art galleries for you to explore."
+      },
+      {
+        "place": "Little Oneroa Beach",
+        "description": "Continue to the neighbouring beach by the track over the hill.",
+        "source_url": "https://www.aucklandnz.com/explore/waiheke-island",
+        "quote": "At low tide, walk next door to Little Oneroa beach, or head up the track over the hill for access."
+      }
+    ]
+  }
+}
