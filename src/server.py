@@ -2442,6 +2442,23 @@ async def stations_index() -> Response:
     return _tt_html(pages.stations_index())
 
 
+@app.get("/day-trips")
+async def day_trips_index() -> Response:
+    return _tt_html(pages.day_trips_index())
+
+
+@app.get("/day-trips/{slug}")
+async def day_trip(slug: str, date: str = "") -> Response:
+    guide = pages.day_trips.GUIDES.get(slug)
+    if guide is None:
+        return Response("Unknown day trip.", status_code=404, media_type="text/plain")
+    day = pages.day_trips.selected_date(date, journey.akl_now().date())
+    if day is None:
+        return Response("Use a travel date in YYYY-MM-DD format.", status_code=400, media_type="text/plain")
+    return Response(pages.day_trip_page(slug, guide, day), media_type="text/html",
+                    headers={"Cache-Control": "no-store"})
+
+
 def _hub_redirect(target: str):
     async def go() -> Response:
         return RedirectResponse(target, status_code=301)
