@@ -223,6 +223,63 @@ class TestSEO(unittest.TestCase):
             self.assertNotRegex(q.desc.lower(), r"ferry (ride|report|carriage)", path)
             self.assertNotRegex(q.desc.lower(), r"(?<!train )ride tracking", path)
 
+    def _loc(self, path):
+        r = self.c.get(path, follow_redirects=False)
+        return r.status_code, r.headers.get("location")
+
+    def test_trailing_slash_is_one_relative_301(self):
+        # Was 307 to an absolute http:// URL (Starlette redirect_slashes behind
+        # the TLS proxy), then 301 to https: two hops, the first insecure.
+        self.assertEqual(self._loc("/station/waitemata/"), (301, "/station/waitemata"))
+        self.assertEqual(self._loc("/line/te-huia/?a=1"), (301, "/line/te-huia?a=1"))
+        self.assertEqual(self._loc("/line/"), (301, "/timetables#trains"))
+        self.assertEqual(self.c.head("/stations/", follow_redirects=False).status_code, 301)
+        self.assertNotEqual(self._loc("/api/health/")[0], 301)   # API untouched
+        self.assertEqual(self.c.get("/").status_code, 200)
+
+    def test_stations_hub_lists_every_station_and_terminal(self):
+        import pages
+        r = self.c.get("/stations")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.c.head("/stations").status_code, 200)
+        for s in pages.stations():
+            self.assertIn(f'href="/station/{pages.station_slug(s["name"])}"', r.text, s["name"])
+        for t in pages.ferry_terminals():
+            self.assertIn(f'href="/terminal/{pages.terminal_slug(t["name"])}"', r.text, t["name"])
+        # Every station shows at least one line, from the same baked timetable
+        # as its own page.
+        self.assertEqual(r.text.count("<tr><td>"), len(pages.stations()))
+        self.assertNotIn("<td>&ndash;</td>", r.text)
+        self.assertIn("/stations", self._sitemap_paths())
+        # Linked from every server-rendered page footer and the timetables hub.
+        self.assertIn('href="/stations"', self.c.get("/station/newmarket").text)
+        self.assertIn('href="/stations"', self.c.get("/timetables").text)
+
+    def test_guessable_urls_301_to_the_right_page(self):
+        cases = {
+            "/terminal/devonport": "/terminal/ferry-terminal-devonport",
+            "/terminal/waiheke": "/terminal/ferry-terminal-waiheke",
+            "/terminal/devonport/next.txt": "/terminal/ferry-terminal-devonport/next.txt",
+            "/ferry/waiheke": "/ferry/waiheke-downtown",
+            "/ferry/devonport": "/ferry/devonport-downtown",
+            "/stations/": "/stations",
+            "/station": "/stations",
+            "/lines": "/timetables#trains",
+            "/ferries": "/timetables#ferries",
+            "/terminals": "/stations#ferry-terminals",
+            "/timetable": "/timetables",
+        }
+        for path, want in cases.items():
+            self.assertEqual(self._loc(path), (301, want), path)
+        # Ambiguous or unknown: no guess, the 404 stands.
+        for path in ("/ferry/kennedy-point", "/ferry/nope", "/terminal/nope"):
+            self.assertEqual(self._loc(path)[0], 404, path)
+        # The hub targets carry the anchors the redirects point at.
+        tt = self.c.get("/timetables").text
+        self.assertIn('id="trains"', tt)
+        self.assertIn('id="ferries"', tt)
+        self.assertIn('id="ferry-terminals"', self.c.get("/stations").text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

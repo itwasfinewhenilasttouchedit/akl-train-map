@@ -297,6 +297,27 @@ _recount_services = service.recount
 app = FastAPI(title="Auckland live train map")
 
 
+@app.middleware("http")
+async def _strip_trailing_slash(request: Request, call_next):
+    """/station/waitemata/ -> 301 /station/waitemata, in one hop.
+
+    Starlette's own redirect_slashes answered 307 with an absolute
+    http:// Location (it builds the URL from the proxied scheme), so a
+    crawler went 307 -> http -> 301 -> https. A relative Location keeps
+    the scheme and host the browser used; 301 says the slash-less URL is
+    the canonical one. Page GET/HEAD only: /api and /static are untouched.
+    """
+    path = request.url.path
+    if (request.method in ("GET", "HEAD") and len(path) > 1 and path.endswith("/")
+            and not path.startswith(("/api/", "/static/"))):
+        target = path.rstrip("/") or "/"
+        target = pages.HUB_REDIRECTS.get(target, target)   # /line/ -> hub in one hop
+        if request.url.query:
+            target += "?" + request.url.query
+        return RedirectResponse(target, status_code=301)
+    return await call_next(request)
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     feedback.init_db()
@@ -2317,6 +2338,8 @@ def _terminal_board(t: dict) -> tuple[dict, str | None]:
 @app.get("/terminal/{slug}/next.txt")
 async def terminal_next_txt(slug: str) -> Response:
     t = pages.ferry_terminal_by_slug(slug)
+    if not t and pages.terminal_alias(slug):
+        return RedirectResponse(f"/terminal/{pages.terminal_alias(slug)}/next.txt", status_code=301)
     if not t:
         known = ", ".join(sorted(pages.terminal_slug(x["name"]) for x in pages.ferry_terminals()))
         return Response(f"Unknown ferry terminal. Known terminals: {known}\n", status_code=404,
@@ -2331,6 +2354,9 @@ async def terminal_next_txt(slug: str) -> Response:
 async def terminal_page(slug: str) -> Response:
     t = pages.ferry_terminal_by_slug(slug)
     if not t:
+        alias = pages.terminal_alias(slug)   # /terminal/devonport
+        if alias:
+            return RedirectResponse(f"/terminal/{alias}", status_code=301)
         return Response("Unknown ferry terminal.", status_code=404,
                         media_type="text/plain")
     board_, vessels = _terminal_board(t)
@@ -2403,8 +2429,27 @@ async def ferry_route_page(slug: str) -> Response:
         by_code = pages.tt.ferry_by_code(slug)
         if by_code:  # /ferry/dev -> /ferry/devonport-...
             return RedirectResponse(pages.ferry_url(by_code[1]), status_code=301)
+        alias = pages.ferry_alias(slug)   # /ferry/waiheke -> its Downtown route
+        if alias:
+            return RedirectResponse(alias, status_code=301)
         return Response("Unknown ferry route.", status_code=404, media_type="text/plain")
     return _tt_html(pages.ferry_page(*hit))
+
+
+@app.get("/stations")
+async def stations_index() -> Response:
+    # Station lines come from the baked timetable: static between deploys.
+    return _tt_html(pages.stations_index())
+
+
+def _hub_redirect(target: str):
+    async def go() -> Response:
+        return RedirectResponse(target, status_code=301)
+    return go
+
+
+for _p, _t in pages.HUB_REDIRECTS.items():
+    app.add_api_route(_p, _hub_redirect(_t), methods=["GET"], include_in_schema=False)
 
 
 @app.get("/privacy")

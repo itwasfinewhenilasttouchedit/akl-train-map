@@ -148,6 +148,54 @@ def ferry_terminal_by_slug(slug: str) -> dict | None:
     return None
 
 
+def terminal_alias(slug: str) -> str | None:
+    """Short place name -> canonical terminal slug, for a 301.
+
+    AT's stop names make the canonical slugs long ("ferry-terminal-devonport");
+    people and assistants type /terminal/devonport. The alias is the slug of
+    the short place name (terminal_names()[1]), used only when exactly one
+    terminal claims it, so an ambiguous place never redirects to a guess.
+    """
+    want = (slug or "").strip().lower()
+    if not want or ferry_terminal_by_slug(want):
+        return None
+    hits = {terminal_slug(t["name"]) for t in ferry_terminals()
+            if terminal_slug(terminal_names(t["name"])[1]) == want}
+    return hits.pop() if len(hits) == 1 else None
+
+
+def ferry_alias(slug: str) -> str | None:
+    """Place name -> ferry route page path, for a 301 (/ferry/waiheke).
+
+    "<place>-downtown" when that route exists (the city route is what a bare
+    place name means: Waiheke has three Downtown routes and this picks AT's
+    plain one). Otherwise only a single route starting from that place. Two
+    or more candidates and no downtown route: no redirect, the 404 stands.
+    """
+    want = (slug or "").strip().lower()
+    if not want or tt.ferry_by_slug(want):
+        return None
+    hit = tt.ferry_by_slug(f"{want}-downtown")
+    if hit:
+        return ferry_url(hit[1])
+    cands = [e for _c, e in tt.ferry_routes() if (e.get("slug") or "").startswith(want + "-")]
+    return ferry_url(cands[0]) if len(cands) == 1 else None
+
+
+# Index-style URLs people guess. Each 301s to the hub that lists it, rather
+# than serving a second page with the same list.
+HUB_REDIRECTS: dict[str, str] = {
+    "/station": "/stations",
+    "/line": "/timetables#trains",
+    "/lines": "/timetables#trains",
+    "/timetable": "/timetables",
+    "/ferry": "/timetables#ferries",
+    "/ferries": "/timetables#ferries",
+    "/terminal": "/stations#ferry-terminals",
+    "/terminals": "/stations#ferry-terminals",
+}
+
+
 def terminal_names(name: str) -> tuple[str, str]:
     """AT terminal stop name -> (display name, short place name).
 
@@ -619,7 +667,8 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
 {body}
   <footer>
     {footer}
-    <p><a href="/privacy">Privacy</a></p>
+    <p><a href="/stations">All stations</a> &middot; <a href="/timetables">Timetables</a>
+    &middot; <a href="/privacy">Privacy</a></p>
   </footer>
 </main>
 </body>
@@ -1784,13 +1833,14 @@ def timetables_index() -> str:
     items: list[tuple[str, str]] = []
     if tt.data():
         body.append(_source_html())
+    body.append('    <p><a href="/stations">Every train station and ferry terminal, A&ndash;Z</a></p>')
     body.append('    <a class="mapcta" href="/">Open the live map</a>')
     body.append('  </div>')
     if not tt.data():
         body.append(_unavailable_html())
     if tt.data() and tt.is_stale(_today()):
         body.append(_stale_html())
-    body.append('  <h2>Trains</h2>')
+    body.append('  <h2 id="trains">Trains</h2>')
     for slug, meta in LINES.items():
         e = _line_entry(slug)
         body.append(f'  <h3><a href="/line/{_esc(slug)}">{_esc(meta["name"])}</a></h3>')
@@ -1806,7 +1856,7 @@ def timetables_index() -> str:
                 items.append((f"{meta['name']}: {_disp(d['from'])} to {_disp(d['to'])}, {g['label']}",
                                f"{SITE}{line_tt_url(slug, d, g)}"))
             body.append('  </ul>')
-    body.append('  <h2>Ferries</h2>')
+    body.append('  <h2 id="ferries">Ferries</h2>')
     routes = tt.ferry_routes()
     if routes:
         body.append('  <ul class="cols">')
@@ -1844,6 +1894,61 @@ def timetables_index() -> str:
               + _breadcrumb([("Home", f"{SITE}/"), ("Timetables", url)]))
     return _shell(title=title, desc=desc, canonical=url,
                   h1="Auckland train and ferry timetables", body="\n".join(body),
+                  jsonld=jsonld, footer=TT_FOOTER)
+
+
+def stations_index() -> str:
+    """/stations: every train station A-Z with the lines calling there, then
+    every ferry terminal. The one crawlable page that links all station and
+    terminal pages; before it a station was only reachable through its line.
+    Line membership comes from the baked timetable (_routes_at), as on the
+    station pages, so it cannot drift from them."""
+    url = f"{SITE}/stations"
+    sts = sorted(stations(), key=lambda s_: _disp(s_["name"]).lower())
+    terms = sorted(ferry_terminals(), key=lambda t: terminal_names(t["name"])[0])
+    title = "Auckland train stations and ferry terminals | Hoki"
+    desc = (f"All {len(sts)} Auckland train stations A–Z with the lines that serve them, "
+            f"plus {len(terms)} ferry terminals. Next departures and timetables for each.")
+    body = ['  <div class="card">',
+            f'    <p>All {len(sts)} Auckland train stations, A&ndash;Z, with the lines that '
+            'call there. Each station page has the next departures (live from Auckland '
+            'Transport when available), timetables and the stations nearby.</p>',
+            '    <a class="mapcta" href="/">Open the live map</a>',
+            '  </div>',
+            '  <h2 id="train-stations">Train stations</h2>',
+            '  <table class="sum"><thead><tr><th scope="col">Station</th>'
+            '<th scope="col">Lines</th></tr></thead><tbody>']
+    items: list[tuple[str, str]] = []
+    for st in sts:
+        slug = station_slug(st["name"])
+        lines = sorted({LINE_OF_ROUTE[r] for r in _routes_at(st["name"]) if r in LINE_OF_ROUTE},
+                       key=lambda l_: LINES[l_]["name"])
+        cell = ", ".join(f'<a href="/line/{_esc(l_)}">{_esc(LINES[l_]["name"])}</a>' for l_ in lines)
+        body.append(f'    <tr><td><a href="/station/{_esc(slug)}">{_esc(_disp(st["name"]))}</a></td>'
+                    f'<td>{cell or "&ndash;"}</td></tr>')
+        items.append((f"{_disp(st['name'])} station", f"{SITE}/station/{slug}"))
+    body.append('  </tbody></table>')
+    if terms:
+        body.append('  <h2 id="ferry-terminals">Ferry terminals</h2>')
+        body.append('  <p class="sub">Next sailings and the routes serving each terminal. '
+                    '<a href="/timetables#ferries">Ferry timetables</a>.</p>')
+        body.append('  <ul class="cols">')
+        for t in terms:
+            name = terminal_names(t["name"])[0]
+            body.append(f'    <li><a class="chip" href="/terminal/{_esc(terminal_slug(t["name"]))}">'
+                        f'{_esc(name)}</a></li>')
+            items.append((name, f"{SITE}/terminal/{terminal_slug(t['name'])}"))
+        body.append('  </ul>')
+    body.append('  <h2>Lines</h2>')
+    body.append('  <ul class="cols">')
+    for s_, meta in LINES.items():
+        body.append(f'    <li><a class="chip" href="/line/{_esc(s_)}">{_esc(meta["name"])}</a></li>')
+    body.append('  </ul>')
+    jsonld = (_webpage_ld("Auckland train stations and ferry terminals", url, desc, items,
+                          "Auckland train stations and ferry terminals")
+              + _breadcrumb([("Home", f"{SITE}/"), ("Stations", url)]))
+    return _shell(title=title, desc=desc, canonical=url,
+                  h1="Auckland train stations and ferry terminals", body="\n".join(body),
                   jsonld=jsonld, footer=TT_FOOTER)
 
 
@@ -1948,6 +2053,7 @@ def sitemap() -> str:
     urls += [f"{SITE}/line/{s}" for s in LINES]
     urls += [f"{SITE}/station/{station_slug(s['name'])}" for s in stations()]
     urls += [f"{SITE}/terminal/{terminal_slug(t['name'])}" for t in ferry_terminals()]
+    urls.append(f"{SITE}/stations")
     urls.append(f"{SITE}/privacy")
     built = tt.data().get("built") if tt.data() else None
     tt_urls = [f"{SITE}{u}" for u in timetable_urls()] if built else []
