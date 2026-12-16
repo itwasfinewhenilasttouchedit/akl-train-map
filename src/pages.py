@@ -669,7 +669,7 @@ def _shell(*, title: str, desc: str, canonical: str, h1: str, body: str,
 {body}
   <footer>
     {footer}
-    <p><a href="/stations">All stations</a> &middot; <a href="/timetables">Timetables</a>
+    <p><a href="/delays">Delays now</a> &middot; <a href="/stations">All stations</a> &middot; <a href="/timetables">Timetables</a>
     &middot; <a href="/day-trips">Day trips</a> &middot; <a href="/privacy">Privacy</a></p>
   </footer>
 </main>
@@ -972,7 +972,8 @@ def _departure_html(departures: list[dict] | None, source: str,
     return rows
 
 
-def _alerts_html(alerts: dict | None, station: str, routes: list[str]) -> list[str]:
+def _alerts_html(alerts: dict | None, station: str, routes: list[str],
+                 scope: str = "this station or its lines", n_up: int = 2) -> list[str]:
     """In-force AT service alerts for this station or a line calling here.
 
     Matched on the same ids as the map (alertsForService in index.html): the
@@ -1000,15 +1001,14 @@ def _alerts_html(alerts: dict | None, station: str, routes: list[str]) -> list[s
                    for r in (a.get("routes") or []) for rt in routes)
 
     now = [a for a in (alerts.get("now") or []) if isinstance(a, dict) and hit(a)]
-    up = [a for a in (alerts.get("upcoming") or []) if isinstance(a, dict) and hit(a)][:2]
+    up = [a for a in (alerts.get("upcoming") or []) if isinstance(a, dict) and hit(a)][:n_up]
     if not now and not up:
         if current:
-            out.append('  <p class="ok">No Auckland Transport service alerts for this station or '
-                       'its lines right now.</p>')
+            out.append(f'  <p class="ok">No Auckland Transport service alerts for {scope} right now.</p>')
         else:
             out.append('  <p class="sub">Auckland Transport service alerts could not be '
                        'confirmed as current just now (the last copy this site has is out of '
-                       'date and lists none for this station or its lines). The '
+                       f'date and lists none for {scope}). The '
                        '<a href="/">live map</a> shows them when available.</p>')
             return out
     else:
@@ -2034,6 +2034,159 @@ def day_trip_page(slug: str, guide: dict, day) -> str:
                   'CC BY 4.0</a>. Hoki is not affiliated with Auckland Transport.')
 
 
+# ------------------------------------------------------------------ delays
+# /delays: the whole rail network's state on one crawlable page. Every number
+# comes from AT's realtime feed as the server already holds it (no new poll):
+# trains running late now, rail trips AT has cancelled today, AT's own rail
+# alerts, and an on-time share from the archive. Nothing is shown as current
+# when the feed is stale; the page says the data could not be checked.
+DELAY_LIST_S = 120     # +-1 min is clock truncation, not a delay (_delay_text)
+DELAY_LATE_S = 300     # the on-time line: under 5 min late
+
+
+def _route_line(route: str) -> tuple[str | None, str]:
+    """AT route id ("E-W-201" or "E-W") -> (line slug, display name)."""
+    code = str(route or "")
+    for r, slug in LINE_OF_ROUTE.items():
+        if code == r or code.startswith(r + "-"):
+            return slug, LINES[slug]["name"]
+    return None, code or "Train"
+
+
+def _line_link(route: str) -> str:
+    slug, name = _route_line(route)
+    return f'<a href="/line/{_esc(slug)}">{_esc(name)}</a>' if slug else _esc(name)
+
+
+def _mins(sec: int) -> str:
+    m = int(sec // 60)   # floor, so "5 min" always means the 5-min line was crossed
+    return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d} min"
+
+
+def delays_page(data: dict | None, alerts: dict | None, punct: dict | None,
+                fresh: bool, now=None) -> str:
+    """Server-rendered network delay board. `fresh` is the caller's verdict
+    that `data` is a current, non-stale snapshot (same test as the station
+    pages' cancellation check)."""
+    when = _asof_when(now)
+    url = f"{SITE}/delays"
+    title = "Auckland train delays now: late and cancelled trains | Hoki"
+    desc = ("Auckland trains running late right now, rail trips cancelled today, Auckland "
+            "Transport alerts and today's on-time share, from AT's live feed.")
+    body = ['  <div class="card">',
+            f'    <p class="sub">Page generated at {_esc(when.strftime("%-I:%M %p").lower())} '
+            f'{_esc(when.strftime("%a %-d %b"))}, Auckland time. Refreshes when you reload.</p>']
+    trains = ((data or {}).get("trains") or []) if fresh else []
+    running: dict[str, dict] = {}
+    for t in trains:
+        if t.get("in_service") and t.get("trip_id") and t.get("delay_s") is not None:
+            running.setdefault(str(t["trip_id"]), t)     # a 6-car reports twice
+    late = sorted((t for t in running.values() if t["delay_s"] >= DELAY_LIST_S),
+                  key=lambda t: -t["delay_s"])
+    today = when.strftime("%Y%m%d")
+    canc = []
+    for tid, c in (((data or {}).get("cancellations") or {}).items() if fresh else []):
+        rid = str(c.get("route_id") or "")
+        if not any(rid == r or rid.startswith(r + "-") for r in LINE_OF_ROUTE):
+            continue
+        if str(c.get("start_date") or "") != today:
+            continue
+        if c.get("cancelled") or c.get("skipped"):
+            canc.append((tid, c))
+    canc.sort(key=lambda x: str(x[1].get("start_time") or ""))
+    if not fresh:
+        body.append('    <p class="warn">Live train data could not be checked just now, so this '
+                    'page cannot say which trains are late or cancelled. Try again in a minute, or '
+                    'open the <a href="/">live map</a>.</p>')
+    else:
+        n5 = sum(1 for t in running.values() if t["delay_s"] >= DELAY_LATE_S)
+        full = sum(1 for _t, c in canc if c.get("cancelled"))
+        if running:
+            body.append(f'    <p><strong>{len(running)}</strong> trains in service with a live time. '
+                        f'<strong>{len(late)}</strong> running 2 minutes or more late, '
+                        f'<strong>{n5}</strong> of them 5 minutes or more.</p>')
+        else:
+            body.append('    <p>There are no in-service trains with a live time to check for delays.</p>')
+        body.append(f'    <p><strong>{full}</strong> rail trip{"" if full == 1 else "s"} cancelled today in AT&rsquo;s live feed.</p>')
+    body.append('    <a class="mapcta" href="/">Open the live map</a>')
+    body.append('  </div>')
+
+    body.append('  <h2 id="late">Running late now</h2>')
+    if fresh and late:
+        body.append('  <table class="sum"><thead><tr><th scope="col">Line</th><th scope="col">To</th>'
+                    '<th scope="col">Between</th><th scope="col">Late by</th></tr></thead><tbody>')
+        for t in late:
+            between = " &rarr; ".join(_esc(_disp(x)) for x in (t.get("from"), t.get("to")) if x)
+            body.append(f'    <tr><td>{_line_link(t.get("route"))}</td><td>{_esc(_disp(t.get("dest") or ""))}</td>'
+                        f'<td>{between or "&ndash;"}</td><td>{_esc(_mins(t["delay_s"]))}</td></tr>')
+        body.append('  </tbody></table>')
+    elif fresh and running:
+        body.append('  <p class="ok">None of the trains with a live time is marked 2 minutes or more late.</p>')
+    elif fresh:
+        body.append('  <p class="sub">Not available: no in-service trains have a live time.</p>')
+    else:
+        body.append('  <p class="sub">Not available: live data could not be checked.</p>')
+
+    body.append('  <h2 id="cancelled">Cancelled today</h2>')
+    if fresh and canc:
+        trips = (live.GEO.get("trips") or {})
+        body.append('  <table class="sum"><thead><tr><th scope="col">Scheduled start</th><th scope="col">Line</th>'
+                    '<th scope="col">Trip</th><th scope="col">Status</th></tr></thead><tbody>')
+        for tid, c in canc:
+            tr = trips.get(tid) or {}
+            calls = tr.get("calls") or []
+            names = [live.station(calls[0][0]), live.station(calls[-1][0])] if calls else []
+            trip = " &rarr; ".join(_esc(_disp(n)) for n in names if n) or "&ndash;"
+            status = ("Cancelled" if c.get("cancelled") else
+                      "Skips " + ", ".join(_esc(_disp(live.station(x) or x)) for x in c.get("skipped") or []))
+            st = str(c.get("start_time") or "")[:5]
+            body.append(f'    <tr><td>{_esc(st) or "&ndash;"}</td><td>{_line_link(c.get("route_id"))}</td>'
+                        f'<td>{trip}</td><td>{status}</td></tr>')
+        body.append('  </tbody></table>')
+    elif fresh:
+        body.append('  <p class="ok">No rail trips are marked cancelled for today in AT&rsquo;s live feed.</p>')
+    else:
+        body.append('  <p class="sub">Not available: live data could not be checked.</p>')
+
+    body.append('  <p class="sub">Only trips with a service date of today in the feed are included; '
+                'trips without a service date are excluded. Start times are scheduled.</p>')
+    body.extend(line.replace(' Rider reports are separate and listed below.', '')
+                for line in _alerts_html(alerts, "", list(LINE_OF_ROUTE), scope="Auckland trains", n_up=5))
+
+    body.append('  <h2 id="on-time">On time today</h2>')
+    if punct and punct.get("trips"):
+        pct = round(100 * punct["on_time"] / punct["trips"])
+        body.append(f'  <p><strong>{pct}%</strong> of {punct["trips"]} train trips so far today were '
+                    'under 5 minutes late at their latest live reading.</p>')
+        body.append('  <ul>')
+        for route, v in sorted(punct.get("routes", {}).items(), key=lambda kv: _route_line(kv[0])[1]):
+            if v["trips"]:
+                body.append(f'    <li>{_line_link(route)}: {round(100 * v["on_time"] / v["trips"])}% '
+                            f'of {v["trips"]} trips</li>')
+        body.append('  </ul>')
+        body.append('  <p class="sub">Hoki&rsquo;s own measure from the vehicle feed, not Auckland '
+                    'Transport&rsquo;s official punctuality figure. Each trip counts by its latest recorded '
+                    'in-service delay reading today, which may precede the end of its run or be out of date. '
+                    'Trips the feed gave no delay for are left out.</p>')
+    else:
+        body.append('  <p class="sub">Not available yet today.</p>')
+
+    body.append('  <h2>Lines</h2>')
+    body.append('  <ul class="cols">')
+    for s_, meta in LINES.items():
+        body.append(f'    <li><a class="chip" href="/line/{_esc(s_)}">{_esc(meta["name"])}</a></li>')
+    body.append('  </ul>')
+    # Breadcrumb only: _webpage_ld stamps the timetable build date as
+    # dateModified, which would be false on a page that changes every poll.
+    jsonld = _breadcrumb([("Home", f"{SITE}/"), ("Delays", url)])
+    footer = ("Live data from Auckland Transport&rsquo;s open realtime feeds, used under "
+              '<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. '
+              "Hoki is not affiliated with Auckland Transport.")
+    return _shell(title=title, desc=desc, canonical=url, h1="Auckland train delays now",
+                  body="\n".join(body), jsonld=jsonld, footer=footer)
+
+
+
 def privacy_page() -> str:
     """What Hoki collects. Every claim here is checked against the code:
     accesslog.py, feedback.py, auth.py, agent_access.py, agent_api.py and
@@ -2136,6 +2289,7 @@ def sitemap() -> str:
     urls += [f"{SITE}/station/{station_slug(s['name'])}" for s in stations()]
     urls += [f"{SITE}/terminal/{terminal_slug(t['name'])}" for t in ferry_terminals()]
     urls.append(f"{SITE}/stations")
+    urls.append(f"{SITE}/delays")
     urls.append(f"{SITE}/privacy")
     built = tt.data().get("built") if tt.data() else None
     tt_urls = [f"{SITE}{u}" for u in timetable_urls()] if built else []

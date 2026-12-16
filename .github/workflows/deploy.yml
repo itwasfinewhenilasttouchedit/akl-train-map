@@ -159,6 +159,8 @@ jobs:
           ARCHIVE_DB=off python src/test_canonical.py
           python src/test_seo.py
           python src/test_day_trips.py
+          # /delays board (live counts, stale handling) + archive on-time share.
+          python src/test_delays.py
           python src/test_timetables.py
           python src/test_station_page.py
           # Terminal sailing summaries, station delays/alerts/cancellations,
