@@ -827,6 +827,40 @@ class Archive:
         except Exception as exc:  # noqa: BLE001
             return {"enabled": True, "error": f"{type(exc).__name__}: {exc}"}
 
+    def trip_punctuality(self, since: int, late_s: int = 300) -> dict | None:
+        """Per-trip on-time count since `since` (epoch), from the feed history.
+
+        A trip's figure is its LATEST live delay reading: the end of the trip
+        for one that has finished, now for one still running. A trip counts
+        as on time when that reading is under `late_s` late. Only in-service
+        rows with a delay reading count; trips the feed never gave a delay
+        for are left out, not assumed on time.
+
+        This is Hoki's own measure from the vehicle feed, NOT Auckland
+        Transport's official punctuality figure, and the page says so.
+
+        `unit_pk IN (SELECT unit_pk FROM unit)` lets SQLite range-scan the
+        (unit_pk, ts) primary key per unit instead of scanning the table.
+        """
+        if self._db is None:
+            return None
+        rows = self._db.execute(
+            "SELECT o.trip_pk, t.route, o.delay_s FROM obs o JOIN trip t USING(trip_pk)"
+            " WHERE o.unit_pk IN (SELECT unit_pk FROM unit) AND o.ts >= ?"
+            " AND o.trip_pk IS NOT NULL AND o.delay_s IS NOT NULL AND (o.flags & ?) != 0"
+            " ORDER BY o.ts", (int(since), F_IN_SERVICE)).fetchall()
+        last: dict[int, tuple[str, int]] = {}
+        for trip_pk, route, delay in rows:
+            last[trip_pk] = (route or "", delay)
+        routes: dict[str, list[int]] = {}
+        for route, delay in last.values():
+            r = routes.setdefault(route, [0, 0])
+            r[0] += 1
+            r[1] += 1 if delay < late_s else 0
+        return {"since": int(since), "late_s": late_s,
+                "trips": len(last), "on_time": sum(r[1] for r in routes.values()),
+                "routes": {k: {"trips": v[0], "on_time": v[1]} for k, v in routes.items()}}
+
     def day_series(self, n: int = 14) -> list[dict]:
         """Per-local-day activity for the last `n` days that HAVE data.
 

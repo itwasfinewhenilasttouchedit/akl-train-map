@@ -2436,6 +2436,41 @@ async def ferry_route_page(slug: str) -> Response:
     return _tt_html(pages.ferry_page(*hit))
 
 
+# On-time share for /delays. Run the range scan off the event loop and cache
+# the completed result so repeat views need not query the archive.
+_PUNCT_CACHE: dict = {"at": 0.0, "day": None, "value": None}
+PUNCT_TTL_S = 120
+
+
+async def _punctuality() -> dict | None:
+    a = archive.get()
+    if a is None:
+        return None
+    now = journey.akl_now()
+    day = now.date().isoformat()
+    if _PUNCT_CACHE["day"] == day and time.time() - _PUNCT_CACHE["at"] < PUNCT_TTL_S:
+        return _PUNCT_CACHE["value"]
+    since = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    try:
+        value = await asyncio.get_running_loop().run_in_executor(None, a.trip_punctuality, since)
+    except Exception as exc:  # noqa: BLE001 -- a page must not 500 on the archive
+        LOG.warning("delays: punctuality query failed: %s", exc)
+        value = None
+    _PUNCT_CACHE.update(at=time.time(), day=day, value=value)
+    return value
+
+
+@app.get("/delays")
+async def delays_page() -> Response:
+    data = STATE.get("data")
+    fresh = _cancellations_checked()
+    body = pages.delays_page(data if isinstance(data, dict) else None,
+                             await _station_alerts(), await _punctuality(), fresh)
+    # Live page: short shared cache, like the terminal pages.
+    return Response(body, media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "max-age=60, must-revalidate"})
+
+
 @app.get("/stations")
 async def stations_index() -> Response:
     # Station lines come from the baked timetable: static between deploys.
