@@ -1437,8 +1437,16 @@ body.pixel {
    grey through a 21-step table (one step per 0.05) so water and land land on
    different colours. Defined as an inline <svg> in index.html (#hikari-map);
    Chrome won't resolve a filter in an external or data: SVG. Still applied to
-   .leaflet-tile-pane only, so no line or marker colour is altered. */
-body.pixel .leaflet-tile-pane { filter: url(#hikari-map); }
+   tiles only, so no line or marker colour is altered.
+
+   Applied per TILE, not on .leaflet-tile-pane. WebKit (Safari and every iOS
+   browser) reports the pane's computed filter as url(#hikari-map) yet paints
+   it unfiltered, because the pane holds translate3d-composited tiles; the
+   map came out raw grey on iPhones. On each <img> tile WebKit honours it.
+   Measured with Playwright WebKit: median basemap chroma 0 on the pane,
+   35 per tile, equal to Chromium's 35. */
+body.pixel .leaflet-tile-pane { filter: none; }  /* drops the older wash above */
+body.pixel .leaflet-tile { filter: url(#hikari-map); }
 /* #map (an id rule in index.html) paints the ground before tiles arrive. */
 body.pixel #map,
 body.pixel .leaflet-container { background: var(--d-water); }
