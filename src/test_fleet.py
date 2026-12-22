@@ -390,18 +390,18 @@ def main() -> int:
        json.dumps(after))
     ck(after and after["ts"] != stale_ts,
        "and the reported record is not the stale row's timestamp")
-    # The mirror: the SAME absurd speed on a FRESH fix must be accepted, or
+    # The mirror: a FAST BUT POSSIBLE speed on a FRESH fix must be accepted, or
     # the assertion above would pass on a filter that rejected everything.
+    # Impossible speeds are covered by test_archive.test_top_speed_cap.
     con.execute(
         "INSERT OR REPLACE INTO obs(ts, unit_pk, speed_dkmh, fix_age_s, flags)"
-        " VALUES(?,?,?,?,0)", (stale_ts + 1, upk, 1554, 4))  # 155.4 km/h, 4s old
+        " VALUES(?,?,?,?,0)", (stale_ts + 1, upk, 1149, 4))  # 114.9 km/h, 4s old
     con.commit()
     after2 = json.loads(asyncio.get_event_loop().run_until_complete(
         server.api_fleet_unit(victim)).body)["archive"]["top_speed"]
-    ck(after2 and abs(after2["kmh"] - 155.4) < 0.01,
-       f"a FRESH fix at the same speed IS reported "
-       f"({after2['kmh'] if after2 else None} km/h) -- the filter is on age, "
-       f"not on magnitude", json.dumps(after2))
+    ck(after2 and abs(after2["kmh"] - 114.9) < 0.01,
+       f"a FRESH, possible speed IS reported "
+       f"({after2['kmh'] if after2 else None} km/h)", json.dumps(after2))
     # Clean up, so the assertions that follow see the real fixture.
     con.execute("DELETE FROM obs WHERE unit_pk=? AND ts IN (?,?)",
                 (upk, stale_ts, stale_ts + 1))
