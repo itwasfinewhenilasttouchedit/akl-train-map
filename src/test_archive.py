@@ -544,6 +544,31 @@ def test_eventfinda_failure_is_distinct_and_does_not_refresh_events():
     print("Eventfinda failure state ok")
 
 
+def test_top_speed_cap():
+    """An impossible GPS speed is never a top speed, but its raw row is kept.
+
+    From the live archive: a parked set reported 0, 137.6, 0 km/h at one spot.
+    """
+    ts = archive._epoch_for("2026-12-22", 12)
+    for speeds, want in (([0.0, 137.6, 0.0], None),
+                         ([80.0, 137.6, 113.2], 113.2),
+                         ([115.0, 115.1], 115.0)):
+        a = _fresh()
+        for i, v in enumerate(speeds):
+            a.record(_payload([_train(speed_kmh=v)], ts=ts + 20 * i))
+        us = a.unit_stats(["AMP 281"])
+        got = {"unit": (us["top_speed"] or {}).get("kmh"),
+               "unit day": us["days"][0]["top_speed_kmh"],
+               "series": a.day_series()[0]["top_speed_kmh"],
+               "day": a.day_summary("2026-12-22")["days"][0]["top_speed_kmh"]}
+        for where, kmh in got.items():
+            assert (kmh or None) == want, (speeds, where, kmh)
+        assert us["obs"] == len(speeds), "raw row dropped"
+        assert max(r["speed_kmh"] for r in a.history("AMP 281")) == max(speeds)
+        a.close()
+    print("top speed cap ok")
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for f in fns:

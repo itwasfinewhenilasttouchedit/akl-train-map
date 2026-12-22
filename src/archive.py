@@ -60,6 +60,14 @@ F_PREDICTED = 8
 POS = {"front": 1, "rear": 2}
 SRC = {"at": 1, "inferred": 2, "latched": 3, "gps": 4, "schedule": 5}
 
+# Fastest speed a top-speed figure may report, in obs.speed_dkmh units.
+# The AM sets are geared for 110 km/h and genuine peaks reach about 113. A
+# parked set once reported a single 137.6 km/h fix and became the day's record.
+# Raw rows are kept; only the "top speed" reads skip anything above this.
+MAX_TOP_SPEED_DKMH = 1150
+TOP_SPEED_SQL = (f"max(CASE WHEN speed_dkmh <= {MAX_TOP_SPEED_DKMH}"
+                 " THEN speed_dkmh END)")
+
 
 def _path() -> Path:
     """Beside the other state, on the volume — never in the image."""
@@ -719,7 +727,7 @@ class Archive:
         args = (day, max_hour)
         n, trips, units, fixage, top = self._db.execute(
             f"SELECT count(*), count(DISTINCT trip_pk), count(DISTINCT unit_pk),"
-            f" round(avg(fix_age_s),1), max(speed_dkmh) FROM obs {where}",
+            f" round(avg(fix_age_s),1), {TOP_SPEED_SQL} FROM obs {where}",
             args).fetchone()
         delays = [r[0] for r in self._db.execute(
             f"SELECT delay_s FROM obs {where} AND delay_s IS NOT NULL", args)]
@@ -881,7 +889,7 @@ class Archive:
             d = f"date(ts,'unixepoch','{self.TZ}')"
             rows = self._db.execute(
                 f"SELECT {d} AS day, count(*), count(DISTINCT unit_pk),"
-                f" count(DISTINCT trip_pk), max(speed_dkmh), min(ts), max(ts)"
+                f" count(DISTINCT trip_pk), {TOP_SPEED_SQL}, min(ts), max(ts)"
                 f" FROM obs GROUP BY 1 ORDER BY 1 DESC LIMIT ?",
                 (max(1, int(n)),)).fetchall()
         except Exception as exc:  # noqa: BLE001
@@ -906,6 +914,8 @@ class Archive:
         modelled, estimated or annualised. In particular:
           * speed comes from `speed_dkmh/10` with `fix_age_s <= 60`, because a
             stale fix attributes a speed to the wrong place and time;
+          * top speeds skip readings above MAX_TOP_SPEED_DKMH, which these
+            trains cannot reach, so a GPS glitch is never a record;
           * the top speed is returned with the coupled partner's speed at the
             SAME second when there is one, because a single GPS outlier is
             indistinguishable from a record until the other half agrees;
@@ -930,7 +940,7 @@ class Archive:
                      "in_service_fixes": r[3],
                      "first_ts": r[4], "last_ts": r[5]}
                     for r in self._db.execute(
-                        f"SELECT {d}, count(*), max(speed_dkmh),"
+                        f"SELECT {d}, count(*), {TOP_SPEED_SQL},"
                         f" sum(CASE WHEN flags & {F_IN_SERVICE} THEN 1 ELSE 0 END),"
                         f" min(ts), max(ts)"
                         f" FROM obs WHERE unit_pk IN ({q})"
@@ -943,7 +953,8 @@ class Archive:
                 f" LEFT JOIN place pf ON pf.place_pk=o.from_pk"
                 f" LEFT JOIN place pt ON pt.place_pk=o.to_pk"
                 f" WHERE o.unit_pk IN ({q}) AND o.fix_age_s IS NOT NULL"
-                f" AND o.fix_age_s <= 60 AND o.speed_dkmh IS NOT NULL"
+                f" AND o.fix_age_s <= 60"
+                f" AND o.speed_dkmh <= {MAX_TOP_SPEED_DKMH}"
                 f" ORDER BY o.speed_dkmh DESC LIMIT 1", pks).fetchone()
         except Exception as exc:  # noqa: BLE001
             LOG.warning("archive: unit_stats failed: %s", exc)
