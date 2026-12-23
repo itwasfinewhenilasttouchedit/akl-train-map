@@ -466,6 +466,12 @@ body.pixel #menubtn {
   bottom: 60px;         /* 44px button + its 8px inset + 8px gap */
   min-width: 190px;
   padding: 6px;
+  /* Short screens (phone sideways): stay on screen and scroll. 80px is the
+     largest `bottom` below (72px) plus an 8px top gap. */
+  box-sizing: border-box;
+  max-height: calc(100% - 80px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: #161c24;
   color: #e8edf2;
   border: 2px solid #626D7E;
