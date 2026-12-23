@@ -471,9 +471,6 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
         elif unmatched:
             out[tid] = {"code": None, "t": None, "delay": None, "seq": None,
                         "unmatched": True, **provenance}
-        elif provenance and tid not in out:
-            out[tid] = {"code": None, "t": None, "delay": None, "seq": None,
-                        **provenance}
     return out
 
 

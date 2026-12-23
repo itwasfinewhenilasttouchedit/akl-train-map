@@ -140,6 +140,24 @@ class LiveSurface(unittest.TestCase):
             self.assertEqual(data['date_unsettled'], 1, kw)
 
 
+class UpdateRecords(unittest.TestCase):
+    def index(self, **stu):
+        entity = {'trip_update': {'trip': {'trip_id': 'T', 'start_date': '20261211'}}}
+        if stu:
+            entity['trip_update']['stop_time_update'] = stu
+        with patch.object(live, 'STOP_IDS', {'sa': 'A'}):
+            return live.index_updates([entity]).get('T')
+
+    def test_provenance_is_kept_and_unplaceable_events_flagged(self):
+        when = {'time': NOW - 60, 'delay': 0}
+        self.assertEqual(self.index(stop_id='sa', departure=when)['start_date'], '20261211')
+        self.assertTrue(self.index(stop_id='nope', departure=when)['unmatched'])
+
+    def test_a_bare_descriptor_adds_no_record(self):
+        # A record counts as a reporting trip (map next stop, feed poll rate).
+        self.assertIsNone(self.index())
+
+
 class Board(unittest.TestCase):
     GEO = {'stops': STOPS, 'routes': {},
            'trips': {'T': {'route': 'S-C', 'dir': 0, 'service': 'S',

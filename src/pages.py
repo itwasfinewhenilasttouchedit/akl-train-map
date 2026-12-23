@@ -1486,8 +1486,7 @@ LINE_OF_ROUTE = {r: slug for slug, m in LINES.items() for r in m["routes"]}
 
 
 def _today():
-    # Auckland civil date, daylight saving included (journey.AKL), not the
-    # fixed UTC+13 of live.NZ, which is an hour fast all winter.
+    # Auckland civil date, daylight saving included (gtfs_time).
     return journey.akl_now().date()
 
 

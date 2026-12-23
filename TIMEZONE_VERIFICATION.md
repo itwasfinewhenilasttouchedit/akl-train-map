@@ -1,33 +1,53 @@
 # Timezone and service-day verification
 
-Tested implementation commit `67d3560`; no deployment or production database change. The new regression files are `src/test_timezone_surface_matrix.py` and `src/test_timezone_browser.cjs`.
+Rebuilt from main `82db832` (the earlier implementation, `67d3560`, was lost).
+Nothing here was deployed and no production database was read or written.
 
-## Automated results
+## What the code does
 
-`PYTHONPATH=src python3 -W ignore::ResourceWarning -m unittest -v test_timezone_surface_matrix test_gtfs_time test_journey_service_date test_live_service_date test_archive_tz` — **37 tests passed** under Python 3.14.9 (the fixture requires locally built `output/rail_geo.json`, `ferry_geo.json` and `timetables.json`; copied from the implementation workspace). This is the targeted suite, not a claim the complete project CI suite passed.
+- `src/gtfs_time.py` is the one helper: IANA `Pacific/Auckland`, GTFS origin at
+  local noon minus 12 elapsed hours, civil midnight for calendar days.
+- A service date is named only when the trip's calendar, realtime `start_date`,
+  stop event and scheduled span leave exactly one candidate. Otherwise map and
+  ferry ETAs are null (`date_unsettled` counts in-service trains affected).
+- The rail board and planner skip dates the calendar says do not run. Where the
+  calendar cannot say (outside the feed window, unverifiable service) they still
+  list the scheduled service, as before.
 
-Each of six explicitly named cross-surface scenarios exercises map ETA computation (`live.next_after`), timetable departure generation, the actual `/api/departures` HTTP route with mocked upstream, agent departure shaping and Auckland-date conversion, report insertion into a temporary SQLite DB with a frozen clock, and archive SQL day/hour bucketing:
+## Automated checks
 
-| Scenario | UTC now → UTC due | Expected Auckland departure |
-|---|---|---|
-| Winter NZST | 2027-07-15 19:50 → 20:00 | 08:00 +12 |
-| Summer NZDT | 2027-01-15 18:50 → 19:00 | 08:00 +13 |
-| DST start September | 2027-09-25 13:55 → 14:05 | 03:05 +13 (jump over 02:00) |
-| DST end April | 2027-04-03 13:55 → 14:05 | 02:05 +12 (second 02:00 hour) |
-| Before midnight, 24:00 stop | 2027-07-15 11:50 → 12:00 | 00:00 +12 |
-| Prior service after midnight | 2027-07-15 12:05 → 12:15 | 00:15 +12, prior service date |
+Run by CI (`.github/workflows/deploy.yml`, unit step):
+`test_gtfs_time.py`, `test_service_date.py`, `test_timezone_surface_matrix.py`,
+`test_archive_tz.py`. All clocks and realtime records in them are synthetic. The
+matrix reuses one real AT trip id and its 24:00/24:03/24:06 calls; it does not
+assert that the trip ran on those dates.
 
-The actual AT static feed sampled by t_0817d718 (SHA-256 `a8b5c863e8361e901ffdc42a67b12f300bb05fbd446af380503f920d2c687729`) contains rail trip `257-870005-84960-2-A188B201110-afe9f285`, stop sequences 6–8 at `24:00:00`, `24:03:00`, `24:06:00`. The separate test uses these exact IDs/times to check previous-service-day selection and 00:03 ETA on a synthetic December clock. It does not assert that trip actually ran on that date. The six-scenario matrix reuses the trip ID and one 24:00 offset but uses fabricated stops, service dates and clock readings. No real realtime snapshot was obtained; upstream verification reported HTTP 401 without AT credentials.
+Not in CI (needs Playwright): `src/test_timezone_browser.cjs`. Serve `web/` with
+`python3 -m http.server 18766 --bind 127.0.0.1 --directory web`, then
+`node src/test_timezone_browser.cjs`. It uses localhost only and mocks the API.
 
-## Browser observations
+## Rollout notes
 
-Headless Chromium 160 with Playwright 1.66: served the actual map HTML/JS locally, set browser timezone to Pacific/Auckland and froze the **browser JavaScript clock** for each instant above (host system clock was not changed). Intercepted train and departure API requests with synthetic data, blocked external resources, opened the real departure board and the real Leaflet train marker popup. The board DOM displayed respectively **08:00, 08:00, 03:05, 02:05, 00:00, 00:15**, and the marker popup displayed **arrives 10m** in all six. No uncaught page errors were observed. Thus rendering itself was observed, unlike the earlier investigation which only inferred browser display. These are injected API values, not an end-to-end browser test of live server conversion, and the map renders relative minutes rather than an absolute wall time; Python tests exercise server conversion separately. Browser clocks in the execution output advanced less than a second after the specified instants.
+- **Feed service:** `start_date`, `schedule_relationship` and the unplaceable
+  event flag reach the app in feed mode only after `akl-feed` is redeployed.
+  Until then the vehicle descriptor and the schedule span are the evidence.
+- **Geometry:** `rail_geo.json` now carries per-trip `service` and running
+  dates. A last-good file from an older build has none, so no calendar filtering
+  happens with it.
+- **`v_hour`:** opening an archive never replaces an existing view, so a live
+  database keeps its fixed +13 definition. After approval, with a verified
+  backup and a tested rollback:
+  `python -c "import archive; a=archive.Archive('/data/archive.db'); a.open(); a.replace_v_hour()"`.
+  The new view spells out DST transitions for 2025-2045; rebuild it if the zone
+  rules change.
+- **Historic rows** (`obs.eta_s` one day high, `trip_delay` dedupe gaps) are not
+  repaired by this change.
 
-Browser rerun: install Playwright 1.66 and its Chromium in a writable browser directory; start `python3 -m http.server 18766 --bind 127.0.0.1 --directory web` from repo root, then run `node src/test_timezone_browser.cjs` with `PLAYWRIGHT_BROWSERS_PATH` set to that directory. The script uses localhost only and mocks all API calls. Do not run against production.
+## Not verified
 
-## Gaps
-
-* Browser was not tested with a non-Auckland timezone; some UI date formatting uses the viewer's browser timezone. The above does not establish consistent Auckland wall times for overseas users.
-* The actual map `/api/trains` network-to-GTFS pipeline, authenticated agent HTTP route, live AT SIRI board, and browser-to-real-backend flow were not exercised end to end. The matrix directly exercises agent logic and map ETA helper; it does not validate actual AT realtime descriptors, start-date availability or calendar exceptions. Existing rail timetable board calendar-variant limitation remains.
-* Report tests cover the default occurred-at timestamp, not every user-entered ambiguous/nonexistent local time. Archive SQL bucketing is checked, with broader existing tests including a synthetic SQLite archive and DST repeated/skipped hours; this is not an assessment of historical data. Existing production fixed-offset `v_hour` remains unchanged until separately approved migration. Refer to t_55ce3ed3 for historic assessment and migration approvals.
-* No changes to production systems, no migration, and no claim that historic data is safe.
+- No real AT realtime snapshot: how often AT sends `start_date`, and whether the
+  event tolerances (10 min with a delay, 3 h maximum age) suit its data, are
+  unknown. Watch `date_unsettled` after deploy.
+- Browser with a non-Auckland timezone; live AT SIRI board; end-to-end browser
+  against a real backend; Docker image build and credentialed render gates.
+- Eventfinda's naive timestamps are still read as UTC.

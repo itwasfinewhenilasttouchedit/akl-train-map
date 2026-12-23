@@ -384,10 +384,10 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             if best["delay"] is None:
                 best["delay"] = num(tu.get("delay"))
             out[tid] = {**best, **provenance}
-        elif (unmatched or provenance) and tid not in out:
+        elif unmatched and tid not in out:
             out[tid] = {"code": None, "t": None, "delay": None, "seq": None,
-                        "route_id": trip.get("route_id"), **provenance,
-                        **({"unmatched": True} if unmatched else {})}
+                        "route_id": trip.get("route_id"), "unmatched": True,
+                        **provenance}
     return out
 
 
