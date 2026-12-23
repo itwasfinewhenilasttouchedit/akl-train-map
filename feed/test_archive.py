@@ -148,6 +148,14 @@ def test_unplaceable_events_are_flagged_only_when_they_are_the_evidence():
   STOP_IDS['sa'] = 'A'
   assert live.index_updates([entity('nope')])['T']['unmatched'] is True
   for extra in ({}, label):
+   # The delay is real even when the stop is unknown: the event's, else the trip's.
+   late = entity('nope', delay=60, **extra)
+   assert live.index_updates([late])['T']['delay'] == 60
+   late['trip_update']['stop_time_update'] = [
+    {'stop_id': 'x', 'departure': {'time': 200, 'delay': 1800}},
+    {'stop_id': 'y', 'departure': {'time': 100, 'delay': 90}}]
+   assert live.index_updates([late])['T']['delay'] == 1800
+  for extra in ({}, label):
    for pair in ([entity('sa'), entity('nope', **extra)], [entity('nope', **extra), entity('sa')]):
     rec = live.index_updates(pair)['T']
     assert rec['code'] == 'A' and 'unmatched' not in rec, (extra, rec)

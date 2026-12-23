@@ -420,7 +420,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             continue
         stu = tu.get("stop_time_update")
         items = stu if isinstance(stu, list) else [stu] if stu else []
-        best, unmatched = None, False
+        best, unmatched, lost = None, False, None
         desc = tu.get("trip") or {}
         provenance = {k: desc[k] for k in ("start_date", "schedule_relationship")
                       if desc.get(k) not in (None, "", 0, "0")}
@@ -436,11 +436,18 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                 # An event we cannot place. Not the same as no event: it must
                 # not fall back to guessing the date from the timetable.
                 unmatched = bool(STOP_IDS)
+                if lost is None or t > lost[0]:
+                    lost = (t, num(ev.get("delay")))
                 continue
             cand = {"code": code, "t": t, "delay": num(ev.get("delay")),
                     "seq": s.get("stop_sequence")}
             if best is None or cand["t"] > best["t"]:      # latest event seen
                 best = cand
+        # The stop is unknown but the delay is still AT's own: keep it, or a
+        # late train would be placed on the bare timetable.
+        lag = lost[1] if lost else None
+        if lag is None:
+            lag = num(tu.get("delay"))
         # The vehicle label, when tripupdates carries one. This matters well
         # beyond delays: tripupdates knows a vehicle for roughly 2.5x as many
         # rail trips as vehiclelocations does (measured 28 vs 11), because a
@@ -460,7 +467,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                                            "delay": None, "seq": None})
                 rec.update(provenance, unit=lab)
                 if unmatched and rec["code"] is None:
-                    rec["unmatched"] = True
+                    rec.update(unmatched=True, delay=lag)
                 continue
             best["unit"] = lab
         if best:
@@ -469,7 +476,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                 best["delay"] = num(tu.get("delay"))
             out[tid] = {**best, **provenance}
         elif unmatched and tid not in out:
-            out[tid] = {"code": None, "t": None, "delay": None, "seq": None,
+            out[tid] = {"code": None, "t": None, "delay": lag, "seq": None,
                         "unmatched": True, **provenance}
     return out
 
@@ -858,9 +865,11 @@ async def collect() -> dict:
             if day is None:
                 unsettled += 1
         # An event AT reported at a stop we cannot place says nothing about
-        # where the train is; fall back to position, and to the timetable for
-        # the ETA when the date is settled.
-        if p and p.get("unmatched") and not p.get("unit"):
+        # where the train is; fall back to position, and to the timetable plus
+        # AT's delay for the ETA when the date is settled. Without a delay (or a
+        # date) that is not a live prediction, so it must not be marked as one.
+        lag = p.get("delay") if p and p.get("unmatched") else None
+        if p and p.get("unmatched") and (lag is None or day is None):
             p = None
         if p and sched and not p.get("unmatched"):
             # .get(), not ["..."]: a label-only prediction record is a normal
@@ -877,8 +886,14 @@ async def collect() -> dict:
                 prev_code = None
                 due = None
         elif sched:
-            prev_code, nxt_code, due, prog = next_call(sched, lat, lon, now,
-                                                       service_date=day)
+            # A train `lag` late is where the timetable had it `lag` ago.
+            prev_code, nxt_code, due, prog = next_call(
+                sched, lat, lon, now - (lag or 0), service_date=day)
+            if lag is not None:
+                delay = int(lag)
+                if due is not None:
+                    due += lag
+                    with_pred += 1
 
         trains.append({
             "id": tid or (v.get("vehicle") or {}).get("id") or unit or "?",

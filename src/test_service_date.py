@@ -100,7 +100,8 @@ class LiveSurface(unittest.TestCase):
             _, nxt, due, _ = live.next_call(TRIP, -36.8, 174.7, NOW, service_date=None)
             self.assertEqual((nxt, due), ('B', None))
 
-    def collect(self, start_date=None, stop_id='sa', event_iso='2026-12-12T00:02:00+13:00'):
+    def collect(self, start_date=None, stop_id='sa', event_iso='2026-12-12T00:02:00+13:00',
+                delay=120, trip_delay=None, label=None, sched=TRIP):
         now = time.time()
         trip = {'trip_id': 'T', 'route_id': 'S-C-201'}
         if start_date:
@@ -109,8 +110,14 @@ class LiveSurface(unittest.TestCase):
                                  'position': {'latitude': -36.8, 'longitude': 174.7},
                                  'timestamp': now}}]
         when = datetime.fromisoformat(event_iso).timestamp()
-        updates = [{'trip_update': {'trip': {'trip_id': 'T'}, 'stop_time_update': {
-            'stop_id': stop_id, 'departure': {'time': when, 'delay': 120}}}}]
+        event = {'time': when, **({} if delay is None else {'delay': delay})}
+        update = {'trip': {'trip_id': 'T'}, 'stop_time_update': {
+            'stop_id': stop_id, 'departure': event}}
+        if trip_delay is not None:
+            update['delay'] = trip_delay
+        if label:
+            update['vehicle'] = {'label': label}
+        updates = [{'trip_update': update}]
 
         async def fetch(_key):
             return vehicles, updates
@@ -120,7 +127,7 @@ class LiveSurface(unittest.TestCase):
             def time():
                 return NOW
         vehicles[0]['vehicle']['timestamp'] = NOW
-        with patch.object(live, 'STOPS', STOPS), patch.object(live, 'TRIPS', {'T': TRIP}), \
+        with patch.object(live, 'STOPS', STOPS), patch.object(live, 'TRIPS', {'T': sched}), \
              patch.object(live, 'GEO', DAILY), patch.object(live, 'STOP_IDS', {'sa': 'A'}), \
              patch.object(live, 'time', Clock), patch.object(live, 'api_key', return_value='k'), \
              patch.object(live, 'fetch_both', fetch), \
@@ -133,13 +140,40 @@ class LiveSurface(unittest.TestCase):
         self.assertEqual(data['date_unsettled'], 0)
 
     def test_named_date_survives_an_unplaceable_event(self):
-        # AT names the date and the calendar agrees: keep the timetable ETA.
-        data = self.collect('20261211', stop_id='unknown')
-        self.assertEqual(data['trains'][0]['eta_s'], 600)      # 00:20 - 00:10
-        self.assertEqual(data['date_unsettled'], 0)
+        # AT names the date and the calendar agrees: same ETA as at a known
+        # stop, AT's delay included, with or without a unit label.
+        for label in (None, 'AMP 701'):
+            data = self.collect('20261211', stop_id='unknown', label=label)
+            train = data['trains'][0]
+            self.assertEqual((train['eta_s'], train['delay_s'], train['predicted']),
+                             (720, 120, True), label)
+            self.assertEqual(data['date_unsettled'], 0)
         # A named date the calendar or clock refuses still gives no ETA.
         data = self.collect('20261212', stop_id='unknown')
         self.assertIsNone(data['trains'][0]['eta_s'])
+
+    def test_late_train_at_an_unplaceable_stop_keeps_its_next_stop(self):
+        # 30 min late, standing at A: B is next, due 23:43 + 30 min. On the bare
+        # timetable the clock has already passed B and C and would pick D.
+        sched = {**TRIP, 'calls': [['A', 85200], ['B', 85380], ['C', 86400], ['D', 87600]]}
+        stops = {**STOPS, 'C': {'name': 'Charlie 1', 'lat': -36.82, 'lon': 174.72},
+                 'D': {'name': 'Delta 1', 'lat': -36.83, 'lon': 174.73}}
+        with patch.dict(STOPS, stops):
+            for label in (None, 'AMP 701'):
+                for source in ({'delay': 1800}, {'delay': None, 'trip_delay': 1800}):
+                    for stop_id in ('sa', 'unknown'):
+                        train = self.collect('20261211', stop_id=stop_id, label=label, sched=sched,
+                                             event_iso='2026-12-12T00:10:00+13:00',
+                                             **source)['trains'][0]
+                        self.assertEqual(
+                            (train['to'], train['eta_s'], train['delay_s'], train['predicted']),
+                            ('Bravo', 180, 1800, True), (label, source, stop_id))
+
+    def test_unplaceable_event_without_a_delay_is_not_a_live_prediction(self):
+        for label in (None, 'AMP 701'):
+            train = self.collect('20261211', stop_id='unknown', delay=None, label=label)['trains'][0]
+            self.assertEqual((train['eta_s'], train['delay_s'], train['predicted']),
+                             (600, None, False), label)
 
     def test_map_eta_is_none_when_unsettled(self):
         for kw in ({'start_date': '20261212'}, {'stop_id': 'unknown'},
@@ -168,6 +202,16 @@ class UpdateRecords(unittest.TestCase):
             'stop_id': 'sa', 'departure': {'time': NOW - 60, 'delay': 0}}}}
         with patch.object(live, 'STOP_IDS', {}):
             self.assertEqual(live.index_updates([entity]), {})
+
+    def test_unplaceable_record_keeps_the_latest_delay(self):
+        events = [{'stop_id': 'x', 'departure': {'time': NOW - 60, 'delay': 300}},
+                  {'stop_id': 'y', 'departure': {'time': NOW - 600, 'delay': 90}}]
+        for label in ({}, {'vehicle': {'label': 'AMP 701'}}):
+            for order in (events, events[::-1]):
+                entity = {'trip_update': {'trip': {'trip_id': 'T'}, 'delay': 5,
+                                          'stop_time_update': order, **label}}
+                with patch.object(live, 'STOP_IDS', {'sa': 'A'}):
+                    self.assertEqual(live.index_updates([entity])['T']['delay'], 300)
 
     def test_unplaceable_update_does_not_spoil_a_good_one(self):
         def entity(stop_id, **extra):

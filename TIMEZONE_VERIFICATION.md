@@ -11,7 +11,9 @@ Nothing here was deployed and no production database was read or written.
   stop event and scheduled span leave exactly one candidate. Otherwise map and
   ferry ETAs are null (`date_unsettled` counts in-service trains affected).
 - A rail stop event at a stop we cannot place blanks the ETA only when AT names no
-  `start_date`. With a named date the calendar confirms, the timetable ETA stays.
+  `start_date`. With a named date the calendar confirms, the ETA is the
+  timetable plus AT's delay; if AT sent no delay it is the bare timetable and is
+  not marked as a live prediction.
   With no stop table loaded, no event is flagged.
 - The rail board and planner skip dates the calendar says do not run. Where the
   calendar cannot say (outside the feed window, unverifiable service) they still

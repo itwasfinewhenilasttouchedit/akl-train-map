@@ -337,7 +337,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             continue
         stu = tu.get("stop_time_update")
         items = stu if isinstance(stu, list) else [stu] if stu else []
-        best, unmatched = None, False
+        best, unmatched, lost = None, False, None
         provenance = {k: trip[k] for k in ("start_date", "schedule_relationship")
                       if trip.get(k) not in (None, "", 0, "0")}
         for s in items:
@@ -352,12 +352,19 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                 # An event we cannot place. With no stop table at all that is
                 # our gap, not evidence about the trip.
                 unmatched = bool(STOP_IDS)
+                if lost is None or t > lost[0]:
+                    lost = (t, num(ev.get("delay")))
                 continue
             cand = {"code": code, "t": t, "delay": num(ev.get("delay")),
                     "seq": s.get("stop_sequence"),
                     "route_id": trip.get("route_id")}
             if best is None or cand["t"] > best["t"]:      # latest event seen
                 best = cand
+        # The stop is unknown but the delay is still AT's own: keep it, or a
+        # late train would be placed on the bare timetable.
+        lag = lost[1] if lost else None
+        if lag is None:
+            lag = num(tu.get("delay"))
         # The vehicle label, when tripupdates carries one. This matters well
         # beyond delays: the combined feed knows a vehicle for roughly 2.5x as many
         # rail trips as the position stream does (measured 28 vs 11), because a
@@ -378,7 +385,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                                            "route_id": trip.get("route_id")})
                 rec.update(provenance, unit=lab)
                 if unmatched and rec["code"] is None:
-                    rec["unmatched"] = True
+                    rec.update(unmatched=True, delay=lag)
                 continue
             best["unit"] = lab
         if best:
@@ -387,7 +394,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                 best["delay"] = num(tu.get("delay"))
             out[tid] = {**best, **provenance}
         elif unmatched and tid not in out:
-            out[tid] = {"code": None, "t": None, "delay": None, "seq": None,
+            out[tid] = {"code": None, "t": None, "delay": lag, "seq": None,
                         "route_id": trip.get("route_id"), "unmatched": True,
                         **provenance}
     return out
