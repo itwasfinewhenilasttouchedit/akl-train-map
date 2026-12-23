@@ -3,3 +3,5 @@ starlette==1.10.0
 uvicorn[standard]==0.34.0
 httpx==0.28.1
 protobuf==5.29.6
+# Pacific/Auckland rules for zoneinfo in live.py.
+tzdata

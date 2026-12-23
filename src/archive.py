@@ -38,14 +38,16 @@ inference will be mined years later as if it were all measured.
 """
 from __future__ import annotations
 
-import calendar
 import hashlib
 import json
 import logging
 import os
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
+
+import gtfs_time
 
 LOG = logging.getLogger("archive")
 
@@ -269,12 +271,19 @@ LEFT JOIN place pf ON pf.place_pk=COALESCE(a.from_pk, b.from_pk)
 LEFT JOIN place pt ON pt.place_pk=COALESCE(a.to_pk, b.to_pk)
 WHERE a.partner_no IS NULL OR a.unit_no < a.partner_no;
 
--- Hour-by-hour delay with the alerts that were in force, so "why was 16:00
--- bad" is one query instead of an afternoon of correlation by hand. Local time
--- is NZDT-fixed (+13): good enough for bucketing, and the raw ts is still there.
+"""
+
+# Auckland-local bucketing in SQL; `ts` stays the truth.
+_sql_day, _sql_hour = gtfs_time.sql_day, gtfs_time.sql_hour
+
+# Hour-by-hour delay with the alerts that were in force, so "why was 16:00 bad"
+# is one query instead of an afternoon of correlation by hand. Day and hour are
+# Auckland local. CREATE IF NOT EXISTS only: an existing view, whatever its
+# text, is replaced solely by Archive.replace_v_hour().
+V_HOUR = f"""
 CREATE VIEW IF NOT EXISTS v_hour AS
-SELECT date(ts,'unixepoch','+13 hours')                            AS day,
-       CAST(strftime('%H', ts, 'unixepoch', '+13 hours') AS INTEGER) AS hour,
+SELECT {_sql_day('ts')} AS day,
+       {_sql_hour('ts')} AS hour,
        count(*)                                                    AS fixes,
        count(DISTINCT unit_pk)                                     AS units,
        count(DISTINCT trip_pk)                                     AS trips,
@@ -309,7 +318,7 @@ class Archive:
         # and one lost 20 s poll in an archive is not worth fsync per write.
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
-        db.executescript(SCHEMA)
+        db.executescript(SCHEMA + V_HOUR)
         db.commit()
         self._db = db
         self._migrate()
@@ -354,12 +363,28 @@ class Archive:
                     added += 1
         if added:
             # Views were created against the old column list.
-            for v in ("v_obs_unit", "v_train", "v_hour"):
+            # v_hour is deliberately not here: replacing it is an approved,
+            # explicit step (replace_v_hour), never a side effect of opening.
+            for v in ("v_obs_unit", "v_train"):
                 self._db.execute(f"DROP VIEW IF EXISTS {v}")
             self._db.commit()
             self._db.executescript(SCHEMA)
             LOG.info("archive: migrated, %d columns added, views rebuilt", added)
         self._db.commit()
+
+    def replace_v_hour(self) -> None:
+        """Drop and recreate v_hour with the current definition, atomically.
+
+        A schema change to a live database: run it only as part of an approved
+        migration with a verified backup. Nothing in the app calls this.
+        """
+        assert self._db is not None
+        self._db.commit()
+        try:
+            self._db.executescript("BEGIN; DROP VIEW IF EXISTS v_hour;" + V_HOUR + "COMMIT;")
+        except Exception:
+            self._db.rollback()
+            raise
 
     def close(self) -> None:
         if self._db is not None:
@@ -716,13 +741,11 @@ class Archive:
             return []
 
     # -- reads -------------------------------------------------------------
-    TZ = "+13 hours"   # NZDT. Bucketing only; `ts` is always the truth.
-
     def _day_rows(self, day: str, max_hour: int) -> dict:
         """Punctuality aggregates for one local day, clipped to < max_hour."""
         assert self._db is not None
-        d = f"date(ts,'unixepoch','{self.TZ}')"
-        h = f"CAST(strftime('%H',ts,'unixepoch','{self.TZ}') AS INTEGER)"
+        d = _sql_day("ts")
+        h = _sql_hour("ts")
         where = f"WHERE {d}=? AND {h}<?"
         args = (day, max_hour)
         n, trips, units, fixage, top = self._db.execute(
@@ -748,9 +771,9 @@ class Archive:
                       f" round(100.0*sum(CASE WHEN o.delay_s>300 THEN 1 ELSE 0 END)"
                       f" /nullif(count(o.delay_s),0),2)"
                       f" FROM obs o JOIN trip t USING(trip_pk)"
-                      f" WHERE date(o.ts,'unixepoch','{self.TZ}')=?"
-                      f" AND CAST(strftime('%H',o.ts,'unixepoch','{self.TZ}')"
-                      f" AS INTEGER)<? GROUP BY 1 ORDER BY 3 DESC", args)]
+                      f" WHERE {_sql_day('o.ts')}=?"
+                      f" AND {_sql_hour('o.ts')}<?"
+                      f" GROUP BY 1 ORDER BY 3 DESC", args)]
         polls, ok, pavg, pmax = self._db.execute(
             f"SELECT count(*), sum(ok), round(avg(poll_ms)), max(poll_ms)"
             f" FROM poll {where}", args).fetchone()
@@ -783,8 +806,7 @@ class Archive:
         if self._db is None:
             return {"enabled": False}
         try:
-            today = time.strftime(
-                "%Y-%m-%d", time.gmtime(time.time() + 13 * 3600))
+            today = gtfs_time.local(time.time()).date().isoformat()
             day = day or today
             days = [day] + ([vs] if vs else [])
             # Clip both days to the hours BOTH have, or an in-progress day is
@@ -796,14 +818,13 @@ class Archive:
             if vs:
                 for d in days:
                     r = self._db.execute(
-                        f"SELECT max(CAST(strftime('%H',ts,'unixepoch','{self.TZ}')"
-                        f" AS INTEGER)) FROM obs"
-                        f" WHERE date(ts,'unixepoch','{self.TZ}')=?",
+                        f"SELECT max({_sql_hour('ts')}) FROM obs"
+                        f" WHERE {_sql_day('ts')}=?",
                         (d,)).fetchone()
                     if r and r[0] is not None:
                         max_hour = min(max_hour, int(r[0]))
             out = {"enabled": True, "clipped_to_hour": max_hour,
-                   "timezone": "NZDT (+13)",
+                   "timezone": "Pacific/Auckland",
                    "days": [self._day_rows(d, max_hour) for d in days]}
             # Attach causes to the primary day's abnormal hours.
             prim = out["days"][0]
@@ -818,10 +839,13 @@ class Archive:
                         continue
                     start = _epoch_for(prim["day"], hr["hour"])
                     hr = dict(hr)
+                    # Two hours long for the hour repeated at DST's end.
+                    width = (_epoch_for(prim["day"], hr["hour"] + 1) - start
+                             if hr["hour"] < 23 else 3600)
                     hr["alerts"] = [
                         {k: a[k] for k in ("header", "effect", "cause",
                                            "routes", "first_seen", "last_seen")}
-                        for a in self.alerts_at(start, 3600)]
+                        for a in self.alerts_at(start, width or 3600)]
                     flagged.append(hr)
                 prim["median_hourly_avg_s"] = med
             prim["flagged_hours"] = flagged
@@ -886,7 +910,7 @@ class Archive:
         if self._db is None:
             return []
         try:
-            d = f"date(ts,'unixepoch','{self.TZ}')"
+            d = _sql_day("ts")
             rows = self._db.execute(
                 f"SELECT {d} AS day, count(*), count(DISTINCT unit_pk),"
                 f" count(DISTINCT trip_pk), {TOP_SPEED_SQL}, min(ts), max(ts)"
@@ -934,7 +958,7 @@ class Archive:
             n, t0, t1, nt = self._db.execute(
                 f"SELECT count(*), min(ts), max(ts), count(DISTINCT trip_pk)"
                 f" FROM obs WHERE unit_pk IN ({q})", pks).fetchone()
-            d = f"date(ts,'unixepoch','{self.TZ}')"
+            d = _sql_day("ts")
             days = [{"day": r[0], "fixes": r[1],
                      "top_speed_kmh": (r[2] / 10.0) if r[2] else None,
                      "in_service_fixes": r[3],
@@ -1061,8 +1085,8 @@ class Archive:
         try:
             t0, t1, calendar_days = self._db.execute(
                 f"SELECT min(ts), max(ts), "
-                f"CAST(julianday(date(max(ts),'unixepoch','{self.TZ}')) "
-                f"- julianday(date(min(ts),'unixepoch','{self.TZ}')) AS INTEGER) + 1 "
+                f"CAST(julianday({_sql_day('max(ts)')}) "
+                f"- julianday({_sql_day('min(ts)')}) AS INTEGER) + 1 "
                 "FROM obs").fetchone()
         except Exception:  # noqa: BLE001
             return {"first_ts": None, "last_ts": None, "span_hours": None,
@@ -1194,15 +1218,12 @@ class Archive:
 
 
 def _epoch_for(day: str, hour: int) -> int:
-    """Local NZDT (day, hour) -> UTC epoch seconds.
+    """Auckland (day, hour) -> UTC epoch seconds, whatever the host timezone.
 
-    Deliberately fixed-offset arithmetic rather than time.mktime(), which
-    interprets the struct in the HOST's timezone. The container runs UTC, so
-    mktime would place a "16:00" bucket 13 hours away from the rows it is
-    meant to describe and silently attach the wrong alerts to it.
+    The repeated hour at the end of daylight saving gives its first occurrence.
     """
     y, m, d = (int(x) for x in day.split("-"))
-    return calendar.timegm((y, m, d, hour, 0, 0, 0, 0, 0)) - 13 * 3600
+    return int(datetime(y, m, d, hour, tzinfo=gtfs_time.AKL).timestamp())
 
 
 def clock_synced() -> bool:

@@ -40,32 +40,18 @@ import re
 import logging
 from datetime import datetime, timedelta, timezone
 
+import gtfs_time
+
 LOG = logging.getLogger("akl.journey")
 
 
-def _akl_tz():
-    """Auckland civil time, daylight saving included.
-
-    GTFS service days and the ferry board's "which date is it" decision are
-    Auckland dates, and NZ is UTC+12 in winter: the fixed UTC+13 used by
-    live.NZ/feedback.NZ puts 23:30 on a June Friday into Saturday (review
-    t_35579c71). The tzdata pip package (requirements.txt) backs this up in
-    an image without system zoneinfo; AKL_EXACT says whether it loaded.
-    """
-    try:
-        from zoneinfo import ZoneInfo
-        return ZoneInfo("Pacific/Auckland"), True
-    except Exception:  # noqa: BLE001
-        LOG.warning("Pacific/Auckland zone data missing; using fixed UTC+13")
-        return timezone(timedelta(hours=13)), False
-
-
-AKL, AKL_EXACT = _akl_tz()
+AKL, AKL_EXACT = gtfs_time.AKL, True
+service_day_origin = gtfs_time.service_day_origin
 
 
 def akl_now() -> datetime:
     """The current Auckland civil time, as an aware datetime."""
-    return datetime.now(AKL)
+    return gtfs_time.now()
 
 # Imported lazily in _geo() so this module can be imported by tests without
 # paying for live.py's 12 MB geometry load.
@@ -77,7 +63,10 @@ def _geo() -> dict:
     if not _G:
         import live
         _G = {"stops": live.STOPS, "trips": live.TRIPS,
-              "routes": live.GEO.get("routes", {})}
+              "routes": live.GEO.get("routes", {}),
+              **{k: live.GEO[k] for k in ("service_dates", "calendar_window",
+                                          "service_unknown", "calendar_problems")
+                 if k in live.GEO}}
     return _G
 
 
@@ -114,8 +103,20 @@ def _station_index() -> dict[str, set[str]]:
     return {s["name"]: set(s["ids"]) for s in stations()}
 
 
-def _secs_now(now: datetime) -> int:
-    return now.hour * 3600 + now.minute * 60 + now.second
+def _aware(now: datetime) -> datetime:
+    """A naive `now` is Auckland wall-clock time."""
+    return now.replace(tzinfo=AKL) if now.tzinfo is None else now.astimezone(AKL)
+
+
+def _wall_secs(at: datetime) -> int:
+    return at.hour * 3600 + at.minute * 60 + at.second
+
+
+def _service_days(geo: dict, now: datetime) -> list:
+    """Every service date a departure near `now` could belong to."""
+    last = max((c[1] for t in geo["trips"].values() for c in (t.get("calls") or [])),
+               default=0)
+    return [now.date() + timedelta(days=k) for k in range(-(int(last) // 86400 + 1), 2)]
 
 
 def _fmt(secs: int) -> str:
@@ -143,10 +144,13 @@ def plan(origin: str, dest: str, now: datetime, limit: int = 4,
     if origin == dest:
         raise ValueError("origin and destination are the same station")
 
-    t0 = _secs_now(now)
+    now = _aware(now)
+    t0 = now.timestamp()
     horizon = t0 + window_h * 3600
+    geo = _geo()
+    days = [(d, gtfs_time.instant(d, 0)) for d in _service_days(geo, now)]
     out: list[dict] = []
-    for tid, t in _geo()["trips"].items():
+    for tid, t in geo["trips"].items():
         calls = t.get("calls") or []
         oi = di = None
         for i, (sid, _s) in enumerate(calls):
@@ -158,21 +162,25 @@ def plan(origin: str, dest: str, now: datetime, limit: int = 4,
         if oi is None or di is None or di <= oi:
             continue
         dep, arr = calls[oi][1], calls[di][1]
-        # Compare in raw GTFS seconds so a 24:30 service still sorts after
-        # 23:50 instead of wrapping to 00:30 and looking like yesterday.
-        if dep < t0 or dep > horizon:
-            continue
-        out.append({
-            "trip_id": tid,
-            "route": t.get("route"),
-            "headsign": (calls[-1] and _base(_geo()["stops"].get(calls[-1][0], {}).get("name", ""))) or t.get("head"),
-            "dep_s": dep, "arr_s": arr,
-            "dep": _fmt(dep), "arr": _fmt(arr),
-            "mins_away": max(0, (dep - t0) // 60),
-            "duration_min": max(0, (arr - dep) // 60),
-            "stops": di - oi,
-        })
-    out.sort(key=lambda d: d["dep_s"])
+        for day, origin in days:
+            at = origin + dep
+            # A calendar that cannot say (None) does not hide the service.
+            if at < t0 or at > horizon or gtfs_time.runs_on(geo, t, day) is False:
+                continue
+            wall = _wall_secs(gtfs_time.local(at))
+            out.append({
+                "trip_id": tid,
+                "route": t.get("route"),
+                "headsign": (calls[-1] and _base(geo["stops"].get(calls[-1][0], {}).get("name", ""))) or t.get("head"),
+                "dep_s": wall, "arr_s": wall + (arr - dep),
+                "dep": _fmt(wall), "arr": gtfs_time.local(origin + arr).strftime("%H:%M"),
+                "service_date": day.isoformat(),
+                "mins_away": max(0, int(at - t0) // 60),
+                "duration_min": max(0, (arr - dep) // 60),
+                "stops": di - oi,
+                "_at": at,
+            })
+    out.sort(key=lambda d: d["_at"])
     # GTFS carries one trip per service calendar, so the same real departure
     # appears 2-3 times with different trip_ids (weekday/saturday/holiday
     # variants). Showing "08:04, 08:04, 08:04" makes the planner look broken.
@@ -193,13 +201,15 @@ def plan(origin: str, dest: str, now: datetime, limit: int = 4,
     seen: dict[tuple, dict] = {}
     uniq: list[dict] = []
     for d in out:
-        k = (d["dep_s"], d["arr_s"], d["route"])
+        k = (d["_at"], d["duration_min"], d["route"])
         if k in seen:
             seen[k]["trip_ids"].append(d["trip_id"])
             continue
         d["trip_ids"] = [d["trip_id"]]
         seen[k] = d
         uniq.append(d)
+    for d in uniq:
+        del d["_at"]
     return {"origin": origin, "dest": dest,
             "departures": uniq[:max(1, min(limit, 10))]}
 
@@ -216,7 +226,9 @@ def departures_at(name: str, now: datetime, limit: int = 8) -> list[dict]:
     ids = idx.get(name)
     if not ids:
         raise ValueError(f"unknown station: {name}")
-    secs = _secs_now(now)
+    now = _aware(now)
+    t0 = now.timestamp()
+    days = [(d, gtfs_time.instant(d, 0)) for d in _service_days(geo, now)]
     out: list[dict] = []
     for tid, tr in geo["trips"].items():
         calls = tr.get("calls") or []
@@ -227,21 +239,26 @@ def departures_at(name: str, now: datetime, limit: int = 8) -> list[dict]:
             # boards a train that terminates here.
             if i >= len(calls) - 1:
                 break
-            if t < secs - 60 or t > secs + 7200:
-                break
-            out.append({
-                "trip_id": tid,
-                "dep": _fmt(t),
-                "dep_s": t,
-                "mins_away": max(0, round((t - secs) / 60)),
-                "route": tr.get("route"),
-                "dest": _base(geo["stops"].get(calls[-1][0], {}).get("name", "")),
-                "platform": (geo["stops"].get(sid, {}).get("name", "") or "")[-1:],
-                "stop_id": sid,
-                "dir": tr.get("dir"),
-            })
+            for day, origin in days:
+                at = origin + t
+                if at < t0 - 60 or at > t0 + 7200 or gtfs_time.runs_on(geo, tr, day) is False:
+                    continue
+                wall = _wall_secs(gtfs_time.local(at))
+                out.append({
+                    "trip_id": tid,
+                    "dep": _fmt(wall),
+                    "dep_s": wall,
+                    "service_date": day.isoformat(),
+                    "mins_away": max(0, round((at - t0) / 60)),
+                    "route": tr.get("route"),
+                    "dest": _base(geo["stops"].get(calls[-1][0], {}).get("name", "")),
+                    "platform": (geo["stops"].get(sid, {}).get("name", "") or "")[-1:],
+                    "stop_id": sid,
+                    "dir": tr.get("dir"),
+                    "_at": at,
+                })
             break
-    out.sort(key=lambda d: d["dep_s"])
+    out.sort(key=lambda d: d["_at"])
     # Dedupe to ONE PHYSICAL TRAIN per (time, platform, direction).
     #
     # This is stricter than plan()'s dedupe and it has to be. Measured at
@@ -266,7 +283,7 @@ def departures_at(name: str, now: datetime, limit: int = 8) -> list[dict]:
     # sees. Trip ids from both are retained, so whichever gets the vehicle
     # still resolves.
     for d in out:
-        k = (d["dep_s"] // 60, d["stop_id"], d["dir"])
+        k = (int(d["_at"] // 60), d["stop_id"], d["dir"])
         if k in seen:
             s = seen[k]
             s["trip_ids"].append(d["trip_id"])
@@ -284,6 +301,7 @@ def departures_at(name: str, now: datetime, limit: int = 8) -> list[dict]:
         uniq.append(d)
     for d in uniq:
         d.pop("_votes", None)
+        d.pop("_at", None)
     return uniq[:max(1, min(limit, 12))]
 
 
@@ -336,21 +354,6 @@ def ferry_terminal_by_code(code: str) -> dict | None:
         return None
     return {"code": code, "name": t["name"], "lat": t["lat"], "lon": t["lon"],
             "piers": t.get("piers") or [code]}
-
-
-def service_day_origin(day) -> datetime:
-    """The instant GTFS times on service date `day` count from.
-
-    GTFS defines a stop time as seconds after "noon minus 12h" of the service
-    day, in the agency's zone -- which is midnight except on a daylight-saving
-    change day, when it is 23:00 or 01:00. Using it puts 24:30 on Thursday's
-    service at 00:30 Friday, and keeps every time right across DST changes.
-    """
-    noon = datetime(day.year, day.month, day.day, 12, 0, tzinfo=AKL)
-    # Arithmetic in UTC: Python adds timedeltas to an aware datetime on the
-    # WALL clock (and subtracts same-zone datetimes the same way), which is
-    # an hour out across a daylight-saving change.
-    return noon.astimezone(timezone.utc) - timedelta(hours=12)
 
 
 # The board looks this far ahead (unchanged from the original board).

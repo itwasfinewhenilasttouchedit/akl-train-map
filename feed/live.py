@@ -30,6 +30,7 @@ import logging
 import asyncio
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -56,7 +57,7 @@ RAIL_UNIT_PREFIXES = ("AMP", "AMA")
 STOP_IDS: dict[str, str] = GEO.get("stop_ids", {})
 if not STOP_IDS:
     LOG.warning("rail geometry missing or has no stop_ids: %s", GEO_PATH)
-NZ = timezone(timedelta(hours=13))        # NZDT; GTFS times are local service time
+NZ = ZoneInfo("Pacific/Auckland")
 
 # Rail units identify themselves by label prefix. Verified against a full feed
 # snapshot: of 1400+ vehicles, exactly 85 carried an AMP label and every one of
@@ -336,14 +337,19 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             continue
         stu = tu.get("stop_time_update")
         items = stu if isinstance(stu, list) else [stu] if stu else []
-        best = None
+        best, unmatched = None, False
+        provenance = {k: trip[k] for k in ("start_date", "schedule_relationship")
+                      if trip.get(k) not in (None, "", 0, "0")}
         for s in items:
             if not isinstance(s, dict):
                 continue
             code = STOP_IDS.get(s.get("stop_id") or "")
             ev = s.get("departure") or s.get("arrival") or {}
             t = num(ev.get("time"))
-            if not code or t is None:
+            if t is None:
+                continue
+            if not code:
+                unmatched = True          # an event we cannot place
                 continue
             cand = {"code": code, "t": t, "delay": num(ev.get("delay")),
                     "seq": s.get("stop_sequence"),
@@ -365,16 +371,23 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             # KeyError: 'delay', which aborted the whole poll and left the map
             # serving cached data behind an error banner.
             if best is None:
-                out.setdefault(tid, {"code": None, "t": None,
-                                     "delay": None, "seq": None,
-                                     "route_id": trip.get("route_id")})["unit"] = lab
+                rec = out.setdefault(tid, {"code": None, "t": None,
+                                           "delay": None, "seq": None,
+                                           "route_id": trip.get("route_id")})
+                rec.update(provenance, unit=lab)
+                if unmatched:
+                    rec["unmatched"] = True
                 continue
             best["unit"] = lab
         if best:
             # trip-level delay is a useful fallback when the stop event omits it
             if best["delay"] is None:
                 best["delay"] = num(tu.get("delay"))
-            out[tid] = best
+            out[tid] = {**best, **provenance}
+        elif (unmatched or provenance) and tid not in out:
+            out[tid] = {"code": None, "t": None, "delay": None, "seq": None,
+                        "route_id": trip.get("route_id"), **provenance,
+                        **({"unmatched": True} if unmatched else {})}
     return out
 
 

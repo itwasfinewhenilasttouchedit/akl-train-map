@@ -2511,7 +2511,7 @@ function applyFilter() {
   }
 }
 
-const mmss = s => (s<0 ? 'due' : s<60 ? s+'s' : Math.round(s/60)+'m');
+const mmss = s => (s==null ? '—' : s<0 ? 'due' : s<60 ? s+'s' : Math.round(s/60)+'m');
 
 // ---------------------------------------------------------------- feedback
 // Rider reports are keyed on the SET NUMBER, not the car label: an AM-class
