@@ -41,6 +41,7 @@ fall back.
 """
 from __future__ import annotations
 
+import gtfs_time
 import json
 import os
 import time
@@ -226,14 +227,13 @@ def to_departures(movements_: list[dict], trip_ids: list[str], geo: dict,
                 if last:
                     dest = last
 
-        NZT = _dt.timezone(_dt.timedelta(hours=13))
-        nz = when.astimezone(NZT)
+        nz = when.astimezone(gtfs_time.AKL)
 
         # The scheduled time must be converted too, not sliced out of the raw
         # ISO string. AT returns UTC ("...T10:59:00.000Z"), so slicing gave
         # "sched 10:59" next to a 23:59 departure — a 13-hour discrepancy that
         # reads as a badly broken board.
-        sched = scheduled.astimezone(NZT).strftime("%H:%M") if scheduled else None
+        sched = scheduled.astimezone(gtfs_time.AKL).strftime("%H:%M") if scheduled else None
 
         out.append({
             "dep": nz.strftime("%H:%M"),

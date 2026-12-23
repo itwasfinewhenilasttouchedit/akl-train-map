@@ -29,11 +29,12 @@ import time
 import logging
 import asyncio
 from pathlib import Path
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 import httpx
 
 import feed_client
+import gtfs_time
 
 LOG = logging.getLogger("akl.live")
 
@@ -75,7 +76,7 @@ UPDATES_TTL_S = 60
 _updates_cache: list = [0.0, None]
 RAIL_ROUTE_IDS = {"S-C-201", "E-W-201", "O-W-201", "HUIA-404"}
 STOP_IDS: dict[str, str] = GEO.get("stop_ids", {})
-NZ = timezone(timedelta(hours=13))        # NZDT; GTFS times are local service time
+NZ = gtfs_time.AKL                        # Pacific/Auckland
 
 # Rail units identify themselves by label prefix. Verified against a full feed
 # snapshot: of 1400+ vehicles, exactly 85 carried an AMP label and every one of
@@ -221,10 +222,25 @@ def num(v) -> float | None:
         return None
 
 
-def service_seconds(now: float) -> float:
-    """Seconds since local midnight, which is how GTFS stop_times are expressed."""
-    d = datetime.fromtimestamp(now, NZ)
-    return d.hour * 3600 + d.minute * 60 + d.second
+def service_seconds(now: float, service_date=None) -> float:
+    """`now` as seconds on a service date's GTFS clock (default: the Auckland
+    civil date). See gtfs_time.service_day_origin."""
+    return now - gtfs_time.service_day_origin(
+        service_date or gtfs_time.local(now).date()).timestamp()
+
+
+def resolve_service_date(trip: dict, now: float, *, start_dates=(), event=None,
+                         relationship=None, calendar: dict | None = None):
+    """The service date this run of `trip` belongs to, or None when the
+    calendar and realtime evidence do not settle it. `calendar` defaults to the
+    rail geometry; ferries pass FERRY_GEO."""
+    return gtfs_time.resolve_service_date(
+        trip.get("calls") or [], now, trip=trip,
+        calendar=GEO if calendar is None else calendar,
+        start_dates=start_dates, event=event, relationship=relationship)
+
+
+_RESOLVE = object()       # "work the date out from the schedule alone"
 
 
 def preceding(trip: dict, nxt_code: str, lat: float, lon: float):
@@ -245,19 +261,23 @@ def preceding(trip: dict, nxt_code: str, lat: float, lon: float):
     return prev_code, min(max(done / total, 0.0), 1.0)
 
 
-def next_after(trip: dict, last_code: str, lat: float, lon: float, now: float, delay: float):
+def next_after(trip: dict, last_code: str, lat: float, lon: float, now: float,
+               delay: float, service_date=_RESOLVE):
     """Next stop after the one just departed, with a delay-adjusted ETA.
 
     (prev_code, next_code, due_ts, progress). `delay` comes from the live trip
     update and is added to the timetable, which is what makes the ETA honest.
+    With service_date None (unsettled) due_ts is None.
     """
+    if service_date is _RESOLVE:
+        service_date = resolve_service_date(trip, now)
     calls = trip.get("calls") or []
     i = next((k for k, c in enumerate(calls) if c[0] == last_code), None)
     if i is None or i + 1 >= len(calls):
         return last_code, None, None, None
     prev_code, nxt_code = calls[i][0], calls[i + 1][0]
-    midnight = datetime.fromtimestamp(now, NZ).replace(hour=0, minute=0, second=0, microsecond=0)
-    due = midnight.timestamp() + calls[i + 1][1] + (delay or 0)
+    due = None if service_date is None else (
+        gtfs_time.instant(service_date, calls[i + 1][1]) + (delay or 0))
     a, b = STOPS.get(prev_code), STOPS.get(nxt_code)
     prog = None
     if a and b:
@@ -268,7 +288,7 @@ def next_after(trip: dict, last_code: str, lat: float, lon: float, now: float, d
 
 
 def next_call(trip: dict, lat: float, lon: float, now: float,
-              stops: dict | None = None):
+              stops: dict | None = None, service_date=_RESOLVE):
     """Which station this train is heading for, and when it is due.
 
     Uses the schedule for its trip: find where the train is along the trip's
@@ -277,7 +297,12 @@ def next_call(trip: dict, lat: float, lon: float, now: float,
 
     `stops` is the code -> {lat, lon} table the trip's calls refer to: rail
     STOPS by default; ferries pass their pier table (FERRY_GEO["stops"]).
+
+    With service_date None (unsettled) the next stop comes from position alone
+    and due_ts is None.
     """
+    if service_date is _RESOLVE:
+        service_date = resolve_service_date(trip, now)
     STOPS_ = STOPS if stops is None else stops
     calls = trip.get("calls") or []
     if not calls:
@@ -289,12 +314,12 @@ def next_call(trip: dict, lat: float, lon: float, now: float,
         return haversine((lat, lon), (c["lat"], c["lon"])) if c else 1e12
 
     near = min(range(len(calls)), key=dist_to)
-    secs = service_seconds(now)
+    secs = None if service_date is None else service_seconds(now, service_date)
 
     # The next call is the first one still ahead in time; if the schedule has
     # run out (late-running trip), fall back to the stop after the nearest.
     nxt_i = None
-    for i in range(len(calls)):
+    for i in range(len(calls) if secs is not None else 0):
         if calls[i][1] >= secs - 60:
             nxt_i = i
             break
@@ -306,9 +331,7 @@ def next_call(trip: dict, lat: float, lon: float, now: float,
 
     prev_i = max(nxt_i - 1, 0)
     prev_code, nxt_code = calls[prev_i][0], calls[nxt_i][0]
-    # Scheduled time -> today's timestamp (handles trips that run past midnight).
-    midnight = datetime.fromtimestamp(now, NZ).replace(hour=0, minute=0, second=0, microsecond=0)
-    due = midnight.timestamp() + calls[nxt_i][1]
+    due = None if service_date is None else gtfs_time.instant(service_date, calls[nxt_i][1])
 
     a, b = STOPS_.get(prev_code), STOPS_.get(nxt_code)
     prog = None
@@ -397,19 +420,34 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             continue
         stu = tu.get("stop_time_update")
         items = stu if isinstance(stu, list) else [stu] if stu else []
-        best = None
+        best, unmatched, lost = None, False, None
+        desc = tu.get("trip") or {}
+        provenance = {k: desc[k] for k in ("start_date", "schedule_relationship")
+                      if desc.get(k) not in (None, "", 0, "0")}
         for s in items:
             if not isinstance(s, dict):
                 continue
             code = STOP_IDS.get(s.get("stop_id") or "")
             ev = s.get("departure") or s.get("arrival") or {}
             t = num(ev.get("time"))
-            if not code or t is None:
+            if t is None:
+                continue
+            if not code:
+                # An event we cannot place. Not the same as no event: it must
+                # not fall back to guessing the date from the timetable.
+                unmatched = bool(STOP_IDS)
+                if lost is None or t > lost[0]:
+                    lost = (t, num(ev.get("delay")))
                 continue
             cand = {"code": code, "t": t, "delay": num(ev.get("delay")),
                     "seq": s.get("stop_sequence")}
             if best is None or cand["t"] > best["t"]:      # latest event seen
                 best = cand
+        # The stop is unknown but the delay is still AT's own: keep it, or a
+        # late train would be placed on the bare timetable.
+        lag = lost[1] if lost else None
+        if lag is None:
+            lag = num(tu.get("delay"))
         # The vehicle label, when tripupdates carries one. This matters well
         # beyond delays: tripupdates knows a vehicle for roughly 2.5x as many
         # rail trips as vehiclelocations does (measured 28 vs 11), because a
@@ -425,15 +463,21 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             # KeyError: 'delay', which aborted the whole poll and left the map
             # serving cached data behind an error banner.
             if best is None:
-                out.setdefault(tid, {"code": None, "t": None,
-                                     "delay": None, "seq": None})["unit"] = lab
+                rec = out.setdefault(tid, {"code": None, "t": None,
+                                           "delay": None, "seq": None})
+                rec.update(provenance, unit=lab)
+                if unmatched and rec["code"] is None:
+                    rec.update(unmatched=True, delay=lag)
                 continue
             best["unit"] = lab
         if best:
             # trip-level delay is a useful fallback when the stop event omits it
             if best["delay"] is None:
                 best["delay"] = num(tu.get("delay"))
-            out[tid] = best
+            out[tid] = {**best, **provenance}
+        elif unmatched and tid not in out:
+            out[tid] = {"code": None, "t": None, "delay": lag, "seq": None,
+                        "unmatched": True, **provenance}
     return out
 
 
@@ -537,6 +581,8 @@ def index_ferry_updates(entities: list[dict], now: float | None = None) -> dict[
                     forecast = {**cand, "observed": False}
         best = observed or forecast
         if best:
+            if trip.get("start_date"):
+                best["start_date"] = trip["start_date"]
             out[str(tid)] = best
     return out
 
@@ -563,7 +609,7 @@ def ferry_pier_no(pier: str | None) -> str | None:
 
 
 def ferry_trip_progress(tid: str, upd: dict | None, lat: float, lon: float,
-                        now: float) -> dict:
+                        now: float, start_date=None) -> dict:
     """Origin, terminus, next stop and ETA for one ferry, from the baked
     timetable (FERRY_GEO["trips"]) plus a trip update when AT published one.
 
@@ -576,6 +622,7 @@ def ferry_trip_progress(tid: str, upd: dict | None, lat: float, lon: float,
       eta_live         True when a live delay/forecast went into eta_s,
                        False when it is the bare timetable
       delay_s          AT's delay in seconds (absent unless AT gave one)
+    A timetable ETA needs a settled service date; without one there is none.
     """
     out: dict = {}
     trip = (FERRY_GEO.get("trips") or {}).get(tid) or {}
@@ -590,8 +637,10 @@ def ferry_trip_progress(tid: str, upd: dict | None, lat: float, lon: float,
     if terminus:
         out["terminus"] = terminus
 
-    midnight = datetime.fromtimestamp(now, NZ).replace(
-        hour=0, minute=0, second=0, microsecond=0).timestamp()
+    observed = upd if upd and upd.get("observed") and upd.get("code") else None
+    day = resolve_service_date(
+        trip, now, calendar=FERRY_GEO, event=observed,
+        start_dates=(start_date, (upd or {}).get("start_date")))
     codes = [c[0] for c in calls]
     nxt_i, due, live_eta = None, None, False
     if upd and upd.get("code") in codes:
@@ -601,13 +650,15 @@ def ferry_trip_progress(tid: str, upd: dict | None, lat: float, lon: float,
             if i + 1 >= len(calls):
                 return out                    # reached its terminus: no next stop
             nxt_i = i + 1
-            due = midnight + calls[nxt_i][1] + (upd.get("delay") or 0)
-            live_eta = upd.get("delay") is not None
+            if day is not None:
+                due = gtfs_time.instant(day, calls[nxt_i][1]) + (upd.get("delay") or 0)
+                live_eta = upd.get("delay") is not None
         else:                                 # non-zero forecast for this call
             nxt_i, due, live_eta = i, upd["t"], True
     else:
         _, nxt_code, due, _ = next_call(trip, lat, lon, now,
-                                        stops=FERRY_GEO.get("stops") or {})
+                                        stops=FERRY_GEO.get("stops") or {},
+                                        service_date=day)
         if nxt_code is None:
             return out
         nxt_i = codes.index(nxt_code)
@@ -681,7 +732,8 @@ def ferry_positions(entities: list[dict], now: float | None = None,
         if isinstance(occ, (int, float)) and not isinstance(occ, bool):
             row["occupancy"] = int(occ)
         if tid:
-            row.update(ferry_trip_progress(tid, updates.get(tid), lat, lon, now))
+            row.update(ferry_trip_progress(tid, updates.get(tid), lat, lon, now,
+                                           start_date=trip.get("start_date")))
         # The GTFS service date the vessel says it is running, when AT sends
         # one: lets the terminal board match a vessel to the right day's
         # sailing (trip ids repeat every service day).
@@ -724,6 +776,7 @@ async def collect() -> dict:
     now = time.time()
     ferries = ferry_positions(entities, now, ferry_upd)
     trains, stale, no_trip, with_pred, oos = [], 0, 0, 0, 0
+    unsettled = 0        # in-service trains shown without an ETA for want of a date
 
     for e in entities:
         v = e.get("vehicle") or {}
@@ -796,21 +849,51 @@ async def collect() -> dict:
         delay = None
         p = pred.get(tid)
         prev_code = nxt_code = due = prog = None
-        if p and sched:
+        day = None
+        if sched:
+            seen = p or {}
+            dates = [d for d in (trip.get("start_date"), seen.get("start_date"))
+                     if str(d or "").strip()]
+            # An event we cannot place is unread evidence: only a date AT names
+            # outright (and the calendar confirms) outranks it.
+            day = None if seen.get("unmatched") and not dates else resolve_service_date(
+                sched, now,
+                start_dates=dates,
+                event=seen if seen.get("code") else None,
+                relationship=seen.get("schedule_relationship")
+                or trip.get("schedule_relationship"))
+            if day is None:
+                unsettled += 1
+        # An event AT reported at a stop we cannot place says nothing about
+        # where the train is; fall back to position, and to the timetable plus
+        # AT's delay for the ETA when the date is settled. Without a delay (or a
+        # date) that is not a live prediction, so it must not be marked as one.
+        lag = p.get("delay") if p and p.get("unmatched") else None
+        if p and p.get("unmatched") and (lag is None or day is None):
+            p = None
+        if p and sched and not p.get("unmatched"):
             # .get(), not ["..."]: a label-only prediction record is a normal
             # state, not an error, and one malformed entry must never take the
             # whole poll down with it.
             pdelay = p.get("delay")
             delay = int(pdelay) if pdelay is not None else None
             prev_code, nxt_code, due, prog = next_after(
-                sched, p.get("code"), lat, lon, now, pdelay or 0)
+                sched, p.get("code"), lat, lon, now, pdelay or 0,
+                service_date=day)
             if nxt_code:
                 with_pred += 1
             else:                                   # terminus: no stop after this
                 prev_code = None
                 due = None
         elif sched:
-            prev_code, nxt_code, due, prog = next_call(sched, lat, lon, now)
+            # A train `lag` late is where the timetable had it `lag` ago.
+            prev_code, nxt_code, due, prog = next_call(
+                sched, lat, lon, now - (lag or 0), service_date=day)
+            if lag is not None:
+                delay = int(lag)
+                if due is not None:
+                    due += lag
+                    with_pred += 1
 
         trains.append({
             "id": tid or (v.get("vehicle") or {}).get("id") or unit or "?",
@@ -885,6 +968,7 @@ async def collect() -> dict:
         "with_prediction": with_pred,
         "stale_dropped": stale,
         "unknown_trip": no_trip,
+        "date_unsettled": unsettled,
         "count": len(trains),
         "in_service": len(trains) - oos,
         "out_of_service": oos,

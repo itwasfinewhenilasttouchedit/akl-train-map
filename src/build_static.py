@@ -24,6 +24,7 @@ from pathlib import Path
 from collections import Counter, defaultdict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gtfs_time  # noqa: E402
 import timetable_build  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "output"
@@ -634,6 +635,25 @@ def build_ferry_geo(routes: dict, ferry_trips: list[dict], stop_times_rows,
     return out
 
 
+def rail_calendar(z, rows, service_ids: set[str]) -> dict:
+    """Running dates of the rail services, so a realtime trip_id can be tied to
+    a service date (gtfs_time.runs_on). Same GTFS rules and keys as the ferry
+    payload."""
+    cal, cal_dates, info = read_ferry_calendar(zip_table_reader(z))
+    if cal is None and cal_dates is None:
+        return {}
+    problems = ferry_calendar_problems(cal, cal_dates, service_ids)
+    if problems:
+        for p in problems:
+            print(f"RAIL CALENDAR INVALID: {p}", file=sys.stderr)
+        return {"calendar_problems": problems}
+    sdates, window, unknown = ferry_service_dates(service_ids, cal or [], cal_dates or [], info)
+    if not window:
+        return {}
+    return {"service_dates": sdates, "calendar_window": window,
+            "service_unknown": unknown}
+
+
 def sanity_check(route_meta: dict, web_stops: dict) -> list[str]:
     """Return problems that indicate a collapsed rail map."""
     problems = [f"missing required rail line {line}" for line in REQUIRED_LINES
@@ -788,13 +808,8 @@ def write_timetables(z: zipfile.ZipFile, rows, routes: dict) -> None:
     trips = [t for t in rows("trips.txt") if t["route_id"] in rids]
     stops_all = {s["stop_id"]: s for s in rows("stops.txt")}
     agencies = {a.get("agency_id", ""): a for a in rows("agency.txt")}
-    # GTFS service days are Auckland days; the build host may be UTC. Docker
-    # slim images can lack tzdata, so fall back to NZDT like live.NZ does.
-    try:
-        today = datetime.now(ZoneInfo("Pacific/Auckland")).date()
-    except Exception:
-        from datetime import timedelta as _td
-        today = datetime.now(timezone(_td(hours=13))).date()
+    # GTFS service days are Auckland days; the build host may be UTC.
+    today = gtfs_time.now().date()
     try:
         tt = timetable_build.build_timetables(
             routes=routes, trips=trips, stop_times=rows("stop_times.txt"),
@@ -1170,6 +1185,7 @@ def main() -> None:
             "dir": t.get("direction_id", "0"),
             "shape": t.get("shape_id") or "",
             "calls": calls,
+            "service": t.get("service_id") or "",
         }
     print("trips with schedules:", len(trips_rt))
 
@@ -1183,6 +1199,7 @@ def main() -> None:
             # GTFS stop_id -> stop_code. The realtime trip-updates feed reports
             # stop_id, while everything else here is keyed by code.
             "stop_ids": id_to_code}
+    data.update(rail_calendar(z, rows, {tr["service"] for tr in trips_rt.values()}))
     p = OUT / "rail_geo.json"
     p.write_text(json.dumps(data))
     print("wrote", p, p.stat().st_size, "bytes")

@@ -81,7 +81,8 @@ jobs:
           python -m py_compile \
             src/server.py src/live.py src/alerts.py \
             src/feedback.py src/consist_at.py src/board.py \
-            src/auth.py src/agent_access.py src/agent_api.py
+            src/auth.py src/agent_access.py src/agent_api.py \
+            src/gtfs_time.py src/journey.py src/archive.py
 
       - name: Static gates
         # Brace/tag balance, no CJK, no Google-font host in live rules, and the
@@ -172,6 +173,12 @@ jobs:
           # containing a double quote must not desynchronise the log parser.
           ARCHIVE_DB=off python src/test_accesslog.py
           python src/test_gtfs_sanity.py
+          # Auckland time and service dates: the helper (DST, >24h), the
+          # reconciliation rules, the cross-surface matrix and the v_hour rule.
+          python src/test_gtfs_time.py
+          python src/test_service_date.py
+          ARCHIVE_DB=off python src/test_timezone_surface_matrix.py
+          python src/test_archive_tz.py
           # /api/fleet merges the archive's unit table with service.py's live
           # services[]. Neither half is testable in the browser: the dev
           # server has no AT key (no live units) and the CI container's

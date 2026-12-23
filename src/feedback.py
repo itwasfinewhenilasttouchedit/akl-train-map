@@ -15,6 +15,7 @@ bind-mounted output/ directory.
 """
 from __future__ import annotations
 
+import gtfs_time
 import re
 import json
 import os
@@ -24,7 +25,7 @@ import secrets
 import sqlite3
 import logging
 from pathlib import Path
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 LOG = logging.getLogger("akl.feedback")
 
@@ -36,7 +37,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # 12 MB rail_geo.json baked in at build time and break the map entirely.
 DB_PATH = Path(os.environ.get("FEEDBACK_DB")
                or (ROOT / "output" / "feedback.db"))
-NZ = timezone(timedelta(hours=13))
+NZ = gtfs_time.AKL
 
 # Categories a rider can pick. Kept short and concrete: a free-text-only form
 # gets you a pile of prose nobody can aggregate.

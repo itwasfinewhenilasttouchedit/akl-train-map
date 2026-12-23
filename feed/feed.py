@@ -140,7 +140,10 @@ def process_tripupdates(entities):
     raw_updates = index_updates(entities); cancelled = index_cancellations(entities)
     raw_updates = {tid: item for tid, item in raw_updates.items() if item.get("route_id") in RAIL_ROUTE_IDS or str(item.get("unit") or "").upper().startswith(RAIL_UNIT_PREFIXES)}
     cancelled = {tid: item for tid, item in cancelled.items() if item.get("route_id") in RAIL_ROUTE_IDS or str(item.get("unit") or "").upper().startswith(RAIL_UNIT_PREFIXES)}
-    updates = {tid: {k: item.get(k) for k in ("code", "t", "delay", "seq", "unit")} for tid, item in raw_updates.items()}
+    updates = {tid: {**{k: item.get(k) for k in ("code", "t", "delay", "seq", "unit")},
+                     # Service-date evidence, only where AT sent it.
+                     **{k: item[k] for k in ("start_date", "schedule_relationship", "unmatched") if k in item}}
+               for tid, item in raw_updates.items()}
     payload = {"trips": updates, "cancelled": cancelled, "count": len(updates), "fetched_at": time.time()}
     save_snapshot("tripupdates", payload, True)
     ARCHIVE.record_tripupdates(updates, cancelled)
