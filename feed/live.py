@@ -349,7 +349,9 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             if t is None:
                 continue
             if not code:
-                unmatched = True          # an event we cannot place
+                # An event we cannot place. With no stop table at all that is
+                # our gap, not evidence about the trip.
+                unmatched = bool(STOP_IDS)
                 continue
             cand = {"code": code, "t": t, "delay": num(ev.get("delay")),
                     "seq": s.get("stop_sequence"),
@@ -375,7 +377,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                                            "delay": None, "seq": None,
                                            "route_id": trip.get("route_id")})
                 rec.update(provenance, unit=lab)
-                if unmatched:
+                if unmatched and rec["code"] is None:
                     rec["unmatched"] = True
                 continue
             best["unit"] = lab

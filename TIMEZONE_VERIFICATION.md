@@ -10,6 +10,9 @@ Nothing here was deployed and no production database was read or written.
 - A service date is named only when the trip's calendar, realtime `start_date`,
   stop event and scheduled span leave exactly one candidate. Otherwise map and
   ferry ETAs are null (`date_unsettled` counts in-service trains affected).
+- A rail stop event at a stop we cannot place blanks the ETA only when AT names no
+  `start_date`. With a named date the calendar confirms, the timetable ETA stays.
+  With no stop table loaded, no event is flagged.
 - The rail board and planner skip dates the calendar says do not run. Where the
   calendar cannot say (outside the feed window, unverifiable service) they still
   list the scheduled service, as before.
@@ -28,6 +31,10 @@ Not in CI (needs Playwright): `src/test_timezone_browser.cjs`. Serve `web/` with
 
 ## Rollout notes
 
+- **Order: app first, then feed.** The app before this change drops the next stop
+  and ETA of any train whose record carries the unplaceable flag, so do not
+  deploy the new feed first, and roll the feed back before the app. Check the
+  feed's mounted `rail_geo.json` exists and is current before redeploying it.
 - **Feed service:** `start_date`, `schedule_relationship` and the unplaceable
   event flag reach the app in feed mode only after `akl-feed` is redeployed.
   Until then the vehicle descriptor and the schedule span are the evidence.
@@ -45,9 +52,11 @@ Not in CI (needs Playwright): `src/test_timezone_browser.cjs`. Serve `web/` with
 
 ## Not verified
 
-- No real AT realtime snapshot: how often AT sends `start_date`, and whether the
-  event tolerances (10 min with a delay, 3 h maximum age) suit its data, are
-  unknown. Watch `date_unsettled` after deploy.
+- No live AT snapshot was run through this code. The sample in
+  `docs/api_census.json` has `start_date` on every trip descriptor. Unknown:
+  whether the event tolerances (10 min with a delay, 3 h maximum age) suit AT's
+  data, and which date AT sends for a trip after midnight. Watch
+  `date_unsettled` after deploy.
 - Browser with a non-Auckland timezone; live AT SIRI board; end-to-end browser
   against a real backend; Docker image build and credentialed render gates.
 - Eventfinda's naive timestamps are still read as UTC.

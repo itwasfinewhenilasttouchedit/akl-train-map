@@ -162,8 +162,8 @@ def plan(origin: str, dest: str, now: datetime, limit: int = 4,
         if oi is None or di is None or di <= oi:
             continue
         dep, arr = calls[oi][1], calls[di][1]
-        for day, origin in days:
-            at = origin + dep
+        for day, day0 in days:
+            at = day0 + dep
             # A calendar that cannot say (None) does not hide the service.
             if at < t0 or at > horizon or gtfs_time.runs_on(geo, t, day) is False:
                 continue
@@ -173,7 +173,7 @@ def plan(origin: str, dest: str, now: datetime, limit: int = 4,
                 "route": t.get("route"),
                 "headsign": (calls[-1] and _base(geo["stops"].get(calls[-1][0], {}).get("name", ""))) or t.get("head"),
                 "dep_s": wall, "arr_s": wall + (arr - dep),
-                "dep": _fmt(wall), "arr": gtfs_time.local(origin + arr).strftime("%H:%M"),
+                "dep": _fmt(wall), "arr": gtfs_time.local(day0 + arr).strftime("%H:%M"),
                 "service_date": day.isoformat(),
                 "mins_away": max(0, int(at - t0) // 60),
                 "duration_min": max(0, (arr - dep) // 60),
@@ -239,8 +239,8 @@ def departures_at(name: str, now: datetime, limit: int = 8) -> list[dict]:
             # boards a train that terminates here.
             if i >= len(calls) - 1:
                 break
-            for day, origin in days:
-                at = origin + t
+            for day, day0 in days:
+                at = day0 + t
                 if at < t0 - 60 or at > t0 + 7200 or gtfs_time.runs_on(geo, tr, day) is False:
                     continue
                 wall = _wall_secs(gtfs_time.local(at))

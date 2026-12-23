@@ -435,7 +435,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             if not code:
                 # An event we cannot place. Not the same as no event: it must
                 # not fall back to guessing the date from the timetable.
-                unmatched = True
+                unmatched = bool(STOP_IDS)
                 continue
             cand = {"code": code, "t": t, "delay": num(ev.get("delay")),
                     "seq": s.get("stop_sequence")}
@@ -459,7 +459,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
                 rec = out.setdefault(tid, {"code": None, "t": None,
                                            "delay": None, "seq": None})
                 rec.update(provenance, unit=lab)
-                if unmatched:
+                if unmatched and rec["code"] is None:
                     rec["unmatched"] = True
                 continue
             best["unit"] = lab
@@ -468,7 +468,7 @@ def index_updates(entities: list[dict]) -> dict[str, dict]:
             if best["delay"] is None:
                 best["delay"] = num(tu.get("delay"))
             out[tid] = {**best, **provenance}
-        elif unmatched:
+        elif unmatched and tid not in out:
             out[tid] = {"code": None, "t": None, "delay": None, "seq": None,
                         "unmatched": True, **provenance}
     return out
@@ -845,16 +845,21 @@ async def collect() -> dict:
         day = None
         if sched:
             seen = p or {}
-            day = None if seen.get("unmatched") else resolve_service_date(
+            dates = [d for d in (trip.get("start_date"), seen.get("start_date"))
+                     if str(d or "").strip()]
+            # An event we cannot place is unread evidence: only a date AT names
+            # outright (and the calendar confirms) outranks it.
+            day = None if seen.get("unmatched") and not dates else resolve_service_date(
                 sched, now,
-                start_dates=(trip.get("start_date"), seen.get("start_date")),
+                start_dates=dates,
                 event=seen if seen.get("code") else None,
                 relationship=seen.get("schedule_relationship")
                 or trip.get("schedule_relationship"))
             if day is None:
                 unsettled += 1
         # An event AT reported at a stop we cannot place says nothing about
-        # where the train is; fall back to position, with no ETA.
+        # where the train is; fall back to position, and to the timetable for
+        # the ETA when the date is settled.
         if p and p.get("unmatched") and not p.get("unit"):
             p = None
         if p and sched and not p.get("unmatched"):

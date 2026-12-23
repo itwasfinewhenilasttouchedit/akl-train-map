@@ -132,6 +132,15 @@ class LiveSurface(unittest.TestCase):
         self.assertEqual(data['trains'][0]['eta_s'], 720)      # 00:20 + 2 min - 00:10
         self.assertEqual(data['date_unsettled'], 0)
 
+    def test_named_date_survives_an_unplaceable_event(self):
+        # AT names the date and the calendar agrees: keep the timetable ETA.
+        data = self.collect('20261211', stop_id='unknown')
+        self.assertEqual(data['trains'][0]['eta_s'], 600)      # 00:20 - 00:10
+        self.assertEqual(data['date_unsettled'], 0)
+        # A named date the calendar or clock refuses still gives no ETA.
+        data = self.collect('20261212', stop_id='unknown')
+        self.assertIsNone(data['trains'][0]['eta_s'])
+
     def test_map_eta_is_none_when_unsettled(self):
         for kw in ({'start_date': '20261212'}, {'stop_id': 'unknown'},
                    {'event_iso': '2026-12-11T00:02:00+13:00'}):
@@ -153,6 +162,26 @@ class UpdateRecords(unittest.TestCase):
         self.assertEqual(self.index(stop_id='sa', departure=when)['start_date'], '20261211')
         self.assertTrue(self.index(stop_id='nope', departure=when)['unmatched'])
 
+    def test_no_stop_table_flags_nothing(self):
+        # Without a stop table every event is unplaceable: our gap, not AT's.
+        entity = {'trip_update': {'trip': {'trip_id': 'T'}, 'stop_time_update': {
+            'stop_id': 'sa', 'departure': {'time': NOW - 60, 'delay': 0}}}}
+        with patch.object(live, 'STOP_IDS', {}):
+            self.assertEqual(live.index_updates([entity]), {})
+
+    def test_unplaceable_update_does_not_spoil_a_good_one(self):
+        def entity(stop_id, **extra):
+            return {'trip_update': {'trip': {'trip_id': 'T'}, 'stop_time_update': {
+                'stop_id': stop_id, 'departure': {'time': NOW - 60, 'delay': 0}}, **extra}}
+        labelled = {'vehicle': {'label': 'AMP 701'}}
+        for extra in ({}, labelled):
+            for order in (('sa', 'nope'), ('nope', 'sa')):
+                with patch.object(live, 'STOP_IDS', {'sa': 'A'}):
+                    rec = live.index_updates([
+                        entity(s, **(extra if s == 'nope' else {})) for s in order])['T']
+                self.assertEqual(rec['code'], 'A', (extra, order))
+                self.assertNotIn('unmatched', rec, (extra, order))
+
     def test_a_bare_descriptor_adds_no_record(self):
         # A record counts as a reporting trip (map next stop, feed poll rate).
         self.assertIsNone(self.index())
@@ -168,6 +197,11 @@ class Board(unittest.TestCase):
             when = datetime.fromisoformat(now)
             return (journey.departures_at('Alpha', when),
                     journey.plan('Alpha', 'Bravo', when)['departures'])
+
+    def test_plan_echoes_the_stations_asked_for(self):
+        with patch.object(journey, '_G', {**self.GEO, **cal(D11)}):
+            plan = journey.plan('Alpha', 'Bravo', datetime.fromisoformat('2026-12-11T23:50:00+13:00'))
+        self.assertEqual((plan['origin'], plan['dest']), ('Alpha', 'Bravo'))
 
     def test_rail_board_and_planner_follow_the_calendar(self):
         for rows in self.rows(cal(D11)):
