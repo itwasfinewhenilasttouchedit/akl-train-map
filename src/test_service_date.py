@@ -1,0 +1,163 @@
+"""Service-date reconciliation: a date is named only when the evidence settles it.
+
+All clocks, calendars and realtime records here are synthetic.
+"""
+import asyncio
+import os
+import time
+import unittest
+from datetime import date, datetime
+from unittest.mock import patch
+
+os.environ['ARCHIVE_DB'] = 'off'
+
+import gtfs_time
+import journey
+import live
+
+D11, D12 = date(2026, 12, 11), date(2026, 12, 12)
+CALLS = [['A', 86400], ['B', 87600]]                      # 24:00, 24:20
+TRIP = {'calls': CALLS, 'service': 'S', 'route': 'S-C', 'head': 'B'}
+STOPS = {'A': {'name': 'Alpha 1', 'lat': -36.80, 'lon': 174.70},
+         'B': {'name': 'Bravo 1', 'lat': -36.81, 'lon': 174.71},
+         'Z': {'name': 'Zulu 1', 'lat': -36.90, 'lon': 174.80}}
+NOW = datetime.fromisoformat('2026-12-12T00:10:00+13:00').timestamp()
+
+
+def cal(*days, window=('2026-12-01', '2026-12-31'), unknown=()):
+    return {'service_dates': {'S': [d.isoformat() for d in days]},
+            'calendar_window': list(window), 'service_unknown': list(unknown)}
+
+
+DAILY = cal(*[date(2026, 12, n) for n in range(1, 32)])
+
+
+def resolve(now=NOW, calendar=DAILY, trip=TRIP, **kw):
+    return live.resolve_service_date(trip, now, calendar=calendar, **kw)
+
+
+def event(code='A', at='2026-12-12T00:02:00+13:00', delay=120):
+    return {'code': code, 't': datetime.fromisoformat(at).timestamp(), 'delay': delay}
+
+
+class Reconcile(unittest.TestCase):
+    def test_span_alone_picks_the_previous_service_day(self):
+        self.assertEqual(resolve(), D11)
+
+    def test_matching_descriptor(self):
+        self.assertEqual(resolve(start_dates=['20261211']), D11)
+
+    def test_descriptor_for_next_day_instance_is_refused(self):
+        self.assertIsNone(resolve(start_dates=['20261212']))
+
+    def test_malformed_or_conflicting_descriptors(self):
+        self.assertIsNone(resolve(start_dates=['2026-12-11']))
+        self.assertIsNone(resolve(start_dates=['20261211', '20261212']))
+
+    def test_inactive_service_date(self):
+        calendar = cal(date(2026, 12, 10), D12)           # not the 11th
+        self.assertIsNone(resolve(calendar=calendar))
+        self.assertIsNone(resolve(calendar=calendar, start_dates=['20261211']))
+        self.assertIsNone(resolve(calendar=calendar, event=event()))
+
+    def test_exception_only_addition(self):
+        self.assertEqual(resolve(calendar=cal(D11)), D11)
+
+    def test_unverifiable_calendar(self):
+        self.assertIsNone(resolve(calendar=cal(D11, unknown=('S',))))
+        self.assertIsNone(resolve(calendar=cal(D11, window=('2026-12-12', '2026-12-31'))))
+        self.assertIsNone(resolve(calendar={'calendar_problems': ['broken']}))
+
+    def test_event_on_the_trip(self):
+        self.assertEqual(resolve(event=event()), D11)
+
+    def test_event_stop_not_on_the_trip(self):
+        self.assertIsNone(resolve(event=event(code='Z')))
+
+    def test_event_time_that_matches_no_instance(self):
+        self.assertIsNone(resolve(event=event(at='2026-12-11T22:00:00+13:00', delay=0)))
+
+    def test_stale_event_from_yesterdays_run(self):
+        self.assertIsNone(resolve(event=event(at='2026-12-11T00:02:00+13:00')))
+
+    def test_event_disagrees_with_descriptor(self):
+        self.assertIsNone(resolve(event=event(), start_dates=['20261210']))
+
+    def test_added_and_unscheduled_trips(self):
+        for relationship in (1, '2', 'ADDED'):
+            self.assertIsNone(resolve(relationship=relationship), relationship)
+
+    def test_outside_every_scheduled_span(self):
+        noon = datetime.fromisoformat('2026-12-12T12:00:00+13:00').timestamp()
+        self.assertIsNone(resolve(now=noon))
+
+
+class LiveSurface(unittest.TestCase):
+    def test_next_after_and_next_call_give_no_eta_without_a_date(self):
+        with patch.object(live, 'STOPS', STOPS):
+            prev, nxt, due, _ = live.next_after(TRIP, 'A', -36.8, 174.7, NOW, 0, service_date=None)
+            self.assertEqual((prev, nxt, due), ('A', 'B', None))
+            _, nxt, due, _ = live.next_call(TRIP, -36.8, 174.7, NOW, service_date=None)
+            self.assertEqual((nxt, due), ('B', None))
+
+    def collect(self, start_date=None, stop_id='sa', event_iso='2026-12-12T00:02:00+13:00'):
+        now = time.time()
+        trip = {'trip_id': 'T', 'route_id': 'S-C-201'}
+        if start_date:
+            trip['start_date'] = start_date
+        vehicles = [{'vehicle': {'trip': trip, 'vehicle': {'label': 'AMP 701'},
+                                 'position': {'latitude': -36.8, 'longitude': 174.7},
+                                 'timestamp': now}}]
+        when = datetime.fromisoformat(event_iso).timestamp()
+        updates = [{'trip_update': {'trip': {'trip_id': 'T'}, 'stop_time_update': {
+            'stop_id': stop_id, 'departure': {'time': when, 'delay': 120}}}}]
+
+        async def fetch(_key):
+            return vehicles, updates
+
+        class Clock:
+            @staticmethod
+            def time():
+                return NOW
+        vehicles[0]['vehicle']['timestamp'] = NOW
+        with patch.object(live, 'STOPS', STOPS), patch.object(live, 'TRIPS', {'T': TRIP}), \
+             patch.object(live, 'GEO', DAILY), patch.object(live, 'STOP_IDS', {'sa': 'A'}), \
+             patch.object(live, 'time', Clock), patch.object(live, 'api_key', return_value='k'), \
+             patch.object(live, 'fetch_both', fetch), \
+             patch.object(live.feed_client, 'enabled', return_value=False):
+            return asyncio.run(live.collect())
+
+    def test_map_eta_when_settled(self):
+        data = self.collect('20261211')
+        self.assertEqual(data['trains'][0]['eta_s'], 720)      # 00:20 + 2 min - 00:10
+        self.assertEqual(data['date_unsettled'], 0)
+
+    def test_map_eta_is_none_when_unsettled(self):
+        for kw in ({'start_date': '20261212'}, {'stop_id': 'unknown'},
+                   {'event_iso': '2026-12-11T00:02:00+13:00'}):
+            data = self.collect(**kw)
+            self.assertIsNone(data['trains'][0]['eta_s'], kw)
+            self.assertEqual(data['date_unsettled'], 1, kw)
+
+
+class Board(unittest.TestCase):
+    GEO = {'stops': STOPS, 'routes': {},
+           'trips': {'T': {'route': 'S-C', 'dir': 0, 'service': 'S',
+                           'calls': [['A', 86400], ['B', 87600]]}}}
+
+    def rows(self, calendar, now='2026-12-11T23:50:00+13:00'):
+        with patch.object(journey, '_G', {**self.GEO, **calendar}):
+            when = datetime.fromisoformat(now)
+            return (journey.departures_at('Alpha', when),
+                    journey.plan('Alpha', 'Bravo', when)['departures'])
+
+    def test_rail_board_and_planner_follow_the_calendar(self):
+        for rows in self.rows(cal(D11)):
+            self.assertEqual([(r['dep'], r['service_date'], r['mins_away']) for r in rows],
+                             [('00:00', '2026-12-11', 10)])
+        for rows in self.rows(cal(D12)):
+            self.assertEqual(rows, [])
+
+
+if __name__ == '__main__':
+    unittest.main()
